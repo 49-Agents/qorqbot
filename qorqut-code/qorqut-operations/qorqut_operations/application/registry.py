@@ -1,5 +1,3 @@
-"""Known operation metadata and installed, typed domain implementations."""
-
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -15,41 +13,38 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import best_match
 
-from qorqut_operations.contracts import DomainError, OPERATION_NAME, canonical_bytes, freeze, plain
+from qorqut_operations.contracts import DomainError, OPERATION_NAME, _check, _convert, canonical_bytes, freeze, plain
 
-# Schemas that already passed the Draft 2020-12 metaschema, least recently used first. Only successes are kept.
 SCHEMA_CHECK_CACHE_LIMIT = 2048
+# Hashes of the schemas that passed the metaschema, least recently used first.
 _CHECKED_SCHEMAS: OrderedDict[bytes, None] = OrderedDict()
 _CHECKED_SCHEMAS_LOCK = threading.Lock()
-_CHECKED_SCHEMAS_PID = os.getpid()
+
+
+def _forget_checked_schemas():
+    global _CHECKED_SCHEMAS, _CHECKED_SCHEMAS_LOCK
+    _CHECKED_SCHEMAS, _CHECKED_SCHEMAS_LOCK = OrderedDict(), threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    # In a child the lock may belong to a thread that does not exist there.
+    os.register_at_fork(after_in_child=_forget_checked_schemas)
 
 
 def _load_cache_enabled() -> bool:
-    """``QORQUT_DISABLE_LOAD_CACHE=1`` turns this cache off, so every schema is checked again.
-
-    The value is read per call so a test can turn the cache on and off inside one process."""
     return os.environ.get("QORQUT_DISABLE_LOAD_CACHE") != "1"
 
 
 def check_schema_cached(schema) -> None:
-    """Raise unless ``schema`` is a valid Draft 2020-12 schema, checking each distinct schema once per process.
-
-    The key is the schema's complete canonical JSON, never its identity or an operation name, so a changed schema is
-    a different key and an equivalent one built elsewhere is a hit. A miss validates a value decoded from the key
-    itself; an invalid schema is checked, and rejected, every time. ``QORQUT_DISABLE_LOAD_CACHE=1`` checks every
-    schema every time, exactly as an empty cache does.
-    """
+    """Raises for an invalid Draft 2020-12 schema. A valid one is checked once per process, however often it is built."""
     canonical = canonical_bytes(schema)
     key = hashlib.sha256(canonical).digest()
     if _load_cache_enabled():
-        _reset_schema_cache_after_fork()
         with _CHECKED_SCHEMAS_LOCK:
             if key in _CHECKED_SCHEMAS:
-                _CHECKED_SCHEMAS.move_to_end(key)
-                return
+                return _CHECKED_SCHEMAS.move_to_end(key)
     Draft202012Validator.check_schema(json.loads(canonical))
     if _load_cache_enabled():
-        _reset_schema_cache_after_fork()
         with _CHECKED_SCHEMAS_LOCK:
             _CHECKED_SCHEMAS[key] = None
             _CHECKED_SCHEMAS.move_to_end(key)
@@ -57,13 +52,36 @@ def check_schema_cached(schema) -> None:
                 _CHECKED_SCHEMAS.popitem(last=False)
 
 
-def _reset_schema_cache_after_fork() -> None:
-    """Discard inherited checks and replace a lock that may belong to a vanished thread."""
-    global _CHECKED_SCHEMAS, _CHECKED_SCHEMAS_LOCK, _CHECKED_SCHEMAS_PID
-    if _CHECKED_SCHEMAS_PID != os.getpid():
-        _CHECKED_SCHEMAS = OrderedDict()
-        _CHECKED_SCHEMAS_LOCK = threading.Lock()
-        _CHECKED_SCHEMAS_PID = os.getpid()
+def schema_errors(schema, value):
+    """``value`` is plain JSON."""
+    return Draft202012Validator(plain(schema), format_checker=FormatChecker()).iter_errors(value)
+
+
+def _innermost(error):
+    """The most telling error among the alternatives of a oneOf or anyOf."""
+    while error.context:
+        nested = best_match([error])
+        if nested is error:  # its alternatives rank equal
+            depth = max(len(item.absolute_path) for item in error.context)
+            nested = best_match(item for item in error.context if len(item.absolute_path) == depth)
+        error = nested
+    return error
+
+
+def _cut(message):
+    return message[:297] + "..." if len(message) > 300 else message
+
+
+def _error_text(error):
+    """The message without a long value in it."""
+    shown, given = repr(error.instance), error.instance
+    if isinstance(given, (dict, list)):
+        return _cut(error.message.replace(shown, "an object" if isinstance(given, dict) else "an array"))
+    return _cut(error.message.replace(shown, "the value") if isinstance(given, str) and len(shown) > 200 else error.message)
+
+
+def _default(*names):
+    return field(default_factory=lambda: frozenset(names))
 
 
 @dataclass(frozen=True)
@@ -71,23 +89,18 @@ class CatalogEntry:
     name: str
     supports_signoff: bool
     effect_kind: str
-    exposure: frozenset[str] = field(default_factory=lambda: frozenset({"mcp", "dashboard", "worker"}))
+    exposure: frozenset[str] = _default("mcp", "dashboard", "worker")
     owner_only: bool = False
-    # A successful result of this operation proves that the thing it is about was changed, so its receipt gets a public ID
-    # (``records/receipt_ids.py``). This flag is the only place that says so; an operation that records what its caller
-    # says (a comment, a note on what was done) is never proof.
+    # A success proves that the thing it is about was changed, so its receipt gets a public id. Never for an operation that
+    # only records what its caller says.
     proof: bool = False
 
     def __post_init__(self):
-        if not OPERATION_NAME.fullmatch(self.name):
-            raise ValueError("Operation names must be snake_case")
-        if self.effect_kind not in ("read", "records", "files", "job", "compound"):
-            raise ValueError("Unknown operation effect kind")
-        if self.effect_kind == "read" and self.supports_signoff:
-            raise ValueError("Read operations cannot require signoff")
-        if self.owner_only and "mcp" in self.exposure:
-            raise ValueError("Owner-only operations cannot be agent tools")
-        object.__setattr__(self, "exposure", frozenset(self.exposure))
+        _check(OPERATION_NAME.fullmatch(self.name), "Operation names must be snake_case")
+        _check(self.effect_kind in ("read", "records", "files", "job", "compound"), "Unknown operation effect kind")
+        _check(self.effect_kind != "read" or not self.supports_signoff, "Read operations cannot require signoff")
+        _check(not self.owner_only or "mcp" not in self.exposure, "Owner-only operations cannot be agent tools")
+        _convert(self, frozenset, "exposure")
 
 
 @dataclass(frozen=True)
@@ -101,231 +114,155 @@ class OperationDescriptor:
     alias_bindings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     effect_kind: str = "records"
     supports_signoff: bool = True
-    scope_kinds: frozenset[str] = field(default_factory=lambda: frozenset({"project"}))
-    exposure: frozenset[str] = field(default_factory=lambda: frozenset({"mcp", "dashboard", "worker"}))
+    scope_kinds: frozenset[str] = _default("project")
+    exposure: frozenset[str] = _default("mcp", "dashboard", "worker")
     owner_only: bool = False
-    # The human installation owner may name a record of an ARCHIVED project in this operation's plan (to keep or release it). Every
-    # other operation leaves archived projects out of the owner's reach.
+    # The installation owner may name a record of an archived project in the plan.
     owner_reaches_archived: bool = False
-    # Selected dashboard/worker routes may be callable through the
-    # authenticated owner route without becoming ordinary agent MCP tools.
+    # Callable through the authenticated owner session without being an agent tool.
     owner_session: bool = False
     plugin_requirement: str | None = None
     global_capability: str | None = None
     derived_effects: tuple[str, ...] = ()
     signoff_category: str = "internal_change"
     description: str = ""
-    read: Callable | None = None
-    prepare: Callable | None = None
-    apply: Callable | None = None
-    validate_targets: Callable | None = None
-    # ``validate_targets`` reads this installation only, never a provider, so waiting approvals are checked with it too.
+    read: Callable | None = None  # (context, arguments, options, uow)
+    prepare: Callable | None = None  # (context, arguments, options, uow) -> ChangeSet
+    apply: Callable | None = None  # (context, plan, uow)
+    validate_targets: Callable | None = None  # (context, plan, uow)
+    # ``validate_targets`` asks no provider, so it also runs for a Signoff that only waits.
     local_check: bool = False
-    # Optional owner amendment: rebuild a pending plan, never apply or approve it.
+    # What the owner may amend in a waiting plan, and what rebuilds it.
     editable_fields: tuple[str, ...] = ()
     revise: Callable | None = None
-    # The owner may reject this operation's Signoff without a note (normally a rejection needs one).
     rejection_note_optional: bool = False
-    # Provider calls run after authorization, outside any transaction, before apply's short write transaction.
+    # (context, plan), before the applying transaction and outside any: a provider call, or the delivery of a record change.
     external: Callable | None = None
-    # Optional delivery phase for a prepared record action, called outside write transactions before apply.
     deliver: Callable | None = None
-    # Identity rows this operation re-derives in full inside validate_targets, so
-    # the engine must not also compare their revision counters.  Declaring a type
-    # here is a statement that approval re-checks the same facts from current
-    # state; an operation that only reads such a row while deciding must not.
-    rederived_basis: frozenset[str] = field(default_factory=frozenset)
-    resolve_namespace: Callable | None = None
-    # Optional, for every caller except an internal worker: ``(context, arguments, uow) -> (arguments, namespace | None)``. Finds the owning
-    # namespace of the record an argument names when the caller selected no project, before namespace resolution,
-    # authorization and idempotency hashing (see ``Application._locate``). ``None`` keeps the caller's own selection; it
-    # may refuse. The arguments it returns may differ from the caller's in two ways only: the identifier it looked up in
-    # its stored form, and, for an operation that selects Global through an argument, that argument stating the Global
-    # scope it found (the Signoff tools' ``scope``), returned with namespace ``global``. Never consulted for a prepared plan.
+    # Resource types that ``validate_targets`` derives again in full, so that a newer revision of one is no conflict.
+    rederived_basis: frozenset[str] = _default()
+    resolve_namespace: Callable | None = None  # (context, arguments)
+    # (context, arguments, uow) -> (arguments, namespace or None): where the named record is, when the caller selects no project.
+    # Neither it nor ``complete_references`` is asked for a prepared plan.
     locate_scope: Callable | None = None
-    # Optional, for every caller: ``(application, context, arguments, uow) -> arguments``. Writes the project into each
-    # record reference in the arguments that names none (``records/references.py``), before ``locate_scope``, namespace
-    # resolution, authorization and idempotency hashing, so the call is the one with full references in every respect.
-    # It changes nothing else and never refuses. Never consulted for a prepared plan.
+    # (application, context, arguments, uow) -> arguments: adds the project to each record reference without one; never refuses.
     complete_references: Callable | None = None
-    # Optional: ``(arguments, field_errors) -> str | None``. The operation's own one-line explanation of a schema
-    # rejection it can state more plainly than "Operation arguments are invalid", naming the field to fix by its
-    # argument path (the generic path keeps the field in ``field_errors`` and loses it in the message). ``None`` keeps
-    # the generic message, and so does a refusal the explanation does not recognise.
+    # (arguments, field_errors) -> a plainer message for a schema refusal, or None.
     describe_refusal: Callable | None = None
-    # Optional current-authority check run before a saved idempotency receipt is returned: (context, arguments, result, uow).
-    # It may only refuse; a replay never reapplies the mutation. Absent for operations whose receipts carry no private data.
+    # (context, arguments, result, uow): may refuse to return a saved result.
     replay_validator: Callable | None = None
     external_read: bool = False
-    # Optional second entry point for a read: ``(context, arguments, options)``. With it set the engine closes the
-    # read unit before calling it, so a provider call holds no pooled connection; ``read`` stays required and is
-    # unchanged for the callers that read inside a unit of their own.
+    # (context, arguments, options): runs in place of ``read`` once the unit is closed, so a provider call holds no connection.
     read_outside: Callable | None = None
     transport_only: bool = False
-    # How many times the server itself runs the call again when storage was busy or a stored revision moved under it. The
-    # failed attempt rolled back whole. Never set on an operation with a provider call.
+    # Further attempts after a busy store or a moved revision; not for an operation that calls a provider.
     server_retries: int = 0
-    # False for a write that never reads ``expected_revision``: the tool schema then does not offer that option.
+    # False for a write that never reads ``expected_revision``, which its tool then does not offer.
     takes_revision: bool = True
-    # The operation queues one job that sends a message or an email, so the call may say before which time it must not go
-    # out (``InvocationOptions.not_before``).
+    # Queues one job that sends a message, so the call may give ``not_before``.
     sends: bool = False
-    # Read-only widening of the Global gate. A caller in the global namespace is admitted when it holds
-    # ``global_capability`` OR one capability named here. The primary stays required of every declaration (it is what
-    # project policy, catalogs and bindings continue to name); an empty set, the default, leaves a descriptor exactly as
-    # before. Allowed only on a plain read with no composed effects, never on a mutation or platform action.
-    global_read_capability_alternatives: frozenset[str] = field(default_factory=frozenset)
-    # The standing mode an operation takes when neither the agent's explicit override nor its role default names it.
-    # Only a provider package that is selected for the installation declares this for its own operations; access
-    # still requires every other gate (plugin grant, global capability, scope), so it never grants by itself.
+    # Any of these admits a Global caller to a plain read as ``global_capability`` does.
+    global_read_capability_alternatives: frozenset[str] = _default()
+    # The mode without an override or a role default; declared only by a provider package for its own operations.
     default_mode: str | None = None
-    # Compatibility aliases are normalized before hashing, authorization and plan binding.
     normalize_arguments: Callable | None = None
-    # Public vocabulary only: called after execution/replay, never on durable receipts or plans.
+    # The answer in public words; receipts and plans keep the original.
     project_result: Callable | None = None
-    # Optional, for a staged operation: ``(context, plan, error, uow)``, called in the unit that records a failed
-    # application, after the applying transaction rolled back. It writes what must survive that rollback and returns True
-    # when the effect may exist; if it raises, its own writes are undone and the failure is still recorded.
+    # (context, plan, error, uow) after a staged plan failed and was rolled back; True when its effect may exist.
     apply_failed: Callable | None = None
-    # The catalog flag of an operation that no ``CatalogEntry`` declares beforehand (``CatalogEntry.proof``).
     proof: bool = False
 
     def __post_init__(self):
         CatalogEntry(self.name, self.supports_signoff, self.effect_kind, self.exposure, self.owner_only)
-        if type(self.version) is not int or self.version < 1:
-            raise ValueError("Operation version must be positive")
-        if self.external is not None and self.supports_signoff:
-            raise ValueError("External provider phases cannot be staged for signoff")
-        if self.deliver is not None and (self.effect_kind != "records" or self.transport_only or self.external is not None):
-            raise ValueError("Delivery phases require a local record mutation without an external phase")
+        reads, signoff, platform = self.effect_kind == "read", self.supports_signoff, self.signoff_category == "platform_action"
+        _check(type(self.version) is int and self.version > 0, "Operation version must be positive")
+        _check(self.external is None or not signoff, "External provider phases cannot be staged for signoff")
+        _check(self.deliver is None or self.effect_kind == "records" and not self.transport_only and self.external is None,
+               "Delivery phases require a local record mutation without an external phase")
         if self.transport_only:
-            if (self.exposure != {"mcp"} or self.supports_signoff or self.effect_kind != "compound"
-                    or any(handler is not None for handler in (self.read, self.prepare, self.apply))):
-                raise ValueError("Transport-only descriptors require MCP-only compound metadata without domain handlers or blanket signoff")
-        elif self.effect_kind == "read":
-            if self.read is None or self.prepare is not None or self.apply is not None:
-                raise ValueError("Read descriptors require only a read handler")
-        elif self.prepare is None or self.apply is None or self.read is not None:
-            raise ValueError("Mutation descriptors require prepare and apply handlers")
-        if self.read_outside is not None and self.effect_kind != "read":
-            raise ValueError("Only a read operation may run its handler outside the database unit")
-        if self.signoff_category not in {"internal_change", "platform_action"}:
-            raise ValueError("Unknown Signoff category")
-        if self.signoff_category == "platform_action" and (not self.supports_signoff or self.effect_kind == "read"):
-            raise ValueError("Platform proposals require exact-change Signoff support")
+            _check(self.exposure == {"mcp"} and not signoff and self.effect_kind == "compound"
+                   and self.read is self.prepare is self.apply is None,
+                   "Transport-only descriptors require MCP-only compound metadata without domain handlers or blanket signoff")
+        elif reads:
+            _check(self.read is not None and self.prepare is self.apply is None, "Read descriptors require only a read handler")
+        else:
+            _check(self.read is None and self.prepare is not None and self.apply is not None,
+                   "Mutation descriptors require prepare and apply handlers")
+        _check(reads or self.read_outside is None, "Only a read operation may run its handler outside the database unit")
+        _check(platform or self.signoff_category == "internal_change", "Unknown Signoff category")
+        _check(not platform or signoff and not reads, "Platform proposals require exact-change Signoff support")
         schema = plain(self.input_schema)
-        if schema.get("type") != "object":
-            raise ValueError("Operation inputs must be objects")
-        if schema.get("additionalProperties", False) is not False:
-            raise ValueError("Operation inputs must reject unknown top-level fields")
-        schema["additionalProperties"] = False
+        _check(schema.get("type") == "object", "Operation inputs must be objects")
+        _check(schema.setdefault("additionalProperties", False) is False, "Operation inputs must reject unknown top-level fields")
         check_schema_cached(schema)
-        check_schema_cached(plain(self.output_schema))
-        object.__setattr__(self, "input_schema", freeze(schema))
-        object.__setattr__(self, "output_schema", freeze(self.output_schema))
-        for name in ("scope_kinds", "exposure"):
-            object.__setattr__(self, name, frozenset(getattr(self, name)))
-        for name in ("aliases", "derived_effects"):
-            object.__setattr__(self, name, tuple(getattr(self, name)))
-        if set(self.plugin_aliases) - set(self.aliases) or set(self.alias_bindings) - set(self.aliases):
-            raise ValueError("Alias grants and bindings must refer to declared aliases")
-        object.__setattr__(self, "plugin_aliases", freeze(self.plugin_aliases))
-        object.__setattr__(self, "alias_bindings", freeze(self.alias_bindings))
-        if not self.scope_kinds or not self.scope_kinds <= {"project", "global", "agent_workspace"}:
-            raise ValueError("Unknown operation scope kind")
+        check_schema_cached(self.output_schema)
+        object.__setattr__(self, "input_schema", schema)
         alternatives = self.global_read_capability_alternatives
-        if isinstance(alternatives, (str, bytes)):
-            raise ValueError("Alternative global capabilities are a set of names")
-        alternatives = frozenset(alternatives)
-        if alternatives:
-            if (self.effect_kind != "read" or self.read is None or self.supports_signoff or self.derived_effects
-                    or self.signoff_category != "internal_change" or self.owner_only or self.transport_only):
-                raise ValueError("Alternative global capabilities are allowed only on plain read operations")
-            if not self.global_capability or "global" not in self.scope_kinds:
-                raise ValueError("Alternative global capabilities require the primary capability on a Global-capable operation")
-            if any(not isinstance(item, str) or not item or item == self.global_capability for item in alternatives):
-                raise ValueError("Alternative global capabilities must be other, nonempty names")
-        object.__setattr__(self, "global_read_capability_alternatives", alternatives)
-        if self.default_mode is not None:
-            if self.default_mode not in {"allow", "signoff", "deny"}:
-                raise ValueError("Unknown default permission mode")
-            if self.default_mode == "signoff" and not self.supports_signoff:
-                raise ValueError("A default signoff mode requires exact-change Signoff support")
-            if self.owner_only and self.default_mode != "deny":
-                raise ValueError("Owner-only operations cannot default to an agent grant")
+        _convert(self, frozenset, "scope_kinds", "exposure")
+        _convert(self, tuple, "aliases", "derived_effects")
+        _check({*self.plugin_aliases, *self.alias_bindings} <= {*self.aliases}, "Alias grants and bindings must refer to declared aliases")
+        _convert(self, freeze, "input_schema", "output_schema", "plugin_aliases", "alias_bindings")
+        _check(self.scope_kinds and self.scope_kinds <= {"project", "global", "agent_workspace"}, "Unknown operation scope kind")
+        _check(not isinstance(alternatives, (str, bytes)), "Alternative global capabilities are a set of names")
+        _convert(self, frozenset, "global_read_capability_alternatives")
+        if self.global_read_capability_alternatives:
+            _check(reads and not (self.derived_effects or self.owner_only),
+                   "Alternative global capabilities are allowed only on plain read operations")
+            _check(self.global_capability and "global" in self.scope_kinds,
+                   "Alternative global capabilities require the primary capability on a Global-capable operation")
+            _check(all(isinstance(name, str) and name and name != self.global_capability
+                       for name in self.global_read_capability_alternatives),
+                   "Alternative global capabilities must be other, nonempty names")
+        _check(self.default_mode in (None, "allow", "signoff", "deny"), "Unknown default permission mode")
+        _check(self.default_mode != "signoff" or signoff, "A default signoff mode requires exact-change Signoff support")
+        _check(not self.owner_only or self.default_mode in (None, "deny"), "Owner-only operations cannot default to an agent grant")
 
     @property
     def metadata(self) -> CatalogEntry:
         return CatalogEntry(self.name, self.supports_signoff, self.effect_kind, self.exposure, self.owner_only, self.proof)
 
     def global_capability_selected(self, granted) -> str | None:
-        """The one declared capability that admits a caller holding ``granted``: the primary when held, otherwise the
-        first (by name) held alternative, else ``None``. The single eligibility rule shared by namespace validation,
-        policy resolution and discovery; composed effects and mutations only ever honour the primary."""
-        if self.global_capability in granted:
-            return self.global_capability
-        return next((item for item in sorted(self.global_read_capability_alternatives) if item in granted), None)
+        """The declared capability that admits a holder of ``granted``: the primary one before any alternative."""
+        declared = self.global_capability, *sorted(self.global_read_capability_alternatives)
+        return next((name for name in declared if name in granted), None)
 
     def global_capability_evidence(self, granted) -> dict[str, Any]:
-        """Policy-binding evidence of the capability gate; alternatives appear only on descriptors that declare them."""
-        evidence: dict[str, Any] = {"global_capability": self.global_capability}
+        evidence = {"global_capability": self.global_capability}
         if self.global_read_capability_alternatives:
-            evidence["global_capability_alternatives"] = sorted(self.global_read_capability_alternatives)
-            evidence["global_capability_selected"] = self.global_capability_selected(granted)
+            evidence |= {"global_capability_alternatives": sorted(self.global_read_capability_alternatives),
+                         "global_capability_selected": self.global_capability_selected(granted)}
         return evidence
 
     @cached_property
     def project_policy(self):
-        """Reuse immutable operation metadata; authority is still resolved per call."""
-        return (replace(self, global_capability=None, global_read_capability_alternatives=frozenset())
-                if self.global_capability else self)
+        """The operation as policy sees it inside a project, where no Global capability counts."""
+        if not self.global_capability:
+            return self
+        return replace(self, global_capability=None, global_read_capability_alternatives=frozenset())
 
     def validate(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
         try:
             arguments = plain(arguments)
         except ValueError as exc:
             raise DomainError("validation_error", str(exc)) from exc
-        errors = sorted(Draft202012Validator(plain(self.input_schema), format_checker=FormatChecker()).iter_errors(arguments),
-                        key=lambda e: tuple(str(x) for x in e.absolute_path))
-        if errors:
-            fields = {}
-            for error in errors:
-                while error.context:
-                    nested = best_match([error])
-                    if nested is error:
-                        # best_match leaves equal-ranked alternatives at the enclosing oneOf/anyOf.
-                        depth = max(len(item.absolute_path) for item in error.context)
-                        nested = best_match(item for item in error.context if len(item.absolute_path) == depth)
-                    error = nested
-                path = '.'.join(str(x) for x in error.absolute_path) or '$'
-                message = error.message
-                if isinstance(error.instance, (dict, list)):
-                    message = message.replace(repr(error.instance), 'an object' if isinstance(error.instance, dict) else 'an array')
-                elif isinstance(error.instance, str) and len(repr(error.instance)) > 200:
-                    message = message.replace(repr(error.instance), 'the value')
-                fields.setdefault(path, []).append(message[:297] + '...' if len(message) > 300 else message)
-            # Required/extra-field errors share the same object path. A dict
-            # comprehension silently kept only the final missing field.
-            fields = {path: '; '.join(messages) for path, messages in fields.items()}
-            # The operation may say its own refusal in one line, naming the field to fix (``describe_refusal``).
-            refusal = self.describe_refusal(arguments, fields) if self.describe_refusal is not None else None
-            raise DomainError("validation_error", refusal or "Operation arguments are invalid", field_errors={
-                path: message[:297] + '...' if len(message) > 300 else message for path, message in fields.items()})
+        fields = {}
+        for error in sorted(schema_errors(self.input_schema, arguments), key=lambda error: [str(part) for part in error.absolute_path]):
+            error = _innermost(error)
+            fields.setdefault(".".join(map(str, error.absolute_path)) or "$", []).append(_error_text(error))
+        if fields:
+            fields = {path: "; ".join(messages) for path, messages in fields.items()}
+            refusal = self.describe_refusal and self.describe_refusal(arguments, fields)
+            raise DomainError("validation_error", refusal or "Operation arguments are invalid",
+                              field_errors={path: _cut(message) for path, message in fields.items()})
         return arguments
 
     def validate_output(self, result):
-        if result.status not in ("ok", "accepted") or result.data is None:
-            return result
-        errors = list(Draft202012Validator(plain(self.output_schema), format_checker=FormatChecker()).iter_errors(plain(result.data)))
-        if errors:
+        if result.status in ("ok", "accepted") and result.data is not None and any(schema_errors(self.output_schema, plain(result.data))):
             raise DomainError("invalid_result", "Operation result violates its registered output contract")
         return result
 
 
 class OperationRegistry:
-    """Trusted operation metadata and handlers. Registration belongs to assembly code, never to a caller:
-    ``freeze`` ends it, so nothing can be declared or installed once the application serves traffic."""
-
     def __init__(self, entries=()):
         self._entries: dict[str, CatalogEntry] = {}
         self._descriptors: dict[str, OperationDescriptor] = {}
@@ -342,53 +279,41 @@ class OperationRegistry:
         self._frozen = True
         return self
 
-    def _require_open(self) -> None:
-        if self._frozen:
-            raise ValueError("Operation registry is frozen; registration belongs to trusted assembly")
+    def _require_open(self):
+        _check(not self._frozen, "Operation registry is frozen; registration belongs to trusted assembly")
+
+    def _free(self, name):
+        return OPERATION_NAME.fullmatch(name) and not self.known(name)
 
     def declare(self, entry: CatalogEntry) -> None:
         self._require_open()
-        old = self._entries.get(entry.name)
-        if old is not None and old != entry:
-            raise ValueError(f"Operation metadata conflict: {entry.name}")
-        self._entries[entry.name] = entry
+        _check(self._entries.setdefault(entry.name, entry) == entry, f"Operation metadata conflict: {entry.name}")
 
     def register(self, descriptor: OperationDescriptor) -> None:
         self._require_open()
-        if descriptor.name in self._descriptors:
-            raise ValueError(f"Operation already installed: {descriptor.name}")
-        if descriptor.name in self._aliases:
-            raise ValueError("Operation name conflicts with an alias")
-        old = self._entries.get(descriptor.name)
-        if old is not None and (old.supports_signoff != descriptor.supports_signoff
-                                or old.owner_only != descriptor.owner_only
-                                or not descriptor.exposure <= old.exposure):
-            raise ValueError(f"Operation registration changes its authority metadata: {descriptor.name}")
+        name, declared = descriptor.name, self._entries.get(descriptor.name)
+        _check(name not in self._descriptors, f"Operation already installed: {name}")
+        _check(name not in self._aliases, "Operation name conflicts with an alias")
+        _check(declared is None or descriptor.exposure <= declared.exposure
+               and (declared.supports_signoff, declared.owner_only) == (descriptor.supports_signoff, descriptor.owner_only),
+               f"Operation registration changes its authority metadata: {name}")
         for alias in descriptor.aliases:
-            if not OPERATION_NAME.fullmatch(alias) or alias in self._aliases or alias in self._entries:
-                raise ValueError(f"Invalid or duplicate operation alias: {alias}")
-        self._entries[descriptor.name] = replace(descriptor.metadata, proof=descriptor.proof or bool(old and old.proof))
-        self._descriptors[descriptor.name] = descriptor
-        self._aliases.update({alias: descriptor.name for alias in descriptor.aliases})
+            _check(self._free(alias), f"Invalid or duplicate operation alias: {alias}")
+        self._entries[name] = replace(descriptor.metadata, proof=descriptor.proof or bool(declared and declared.proof))
+        self._descriptors[name] = descriptor
+        self._aliases.update(dict.fromkeys(descriptor.aliases, name))
 
     def add_retired_name(self, old: str, canonical: str) -> None:
-        """Make ``old``, the name an installed operation had before it was renamed, resolve to that operation.
-
-        Only ``known``, ``canonical_name``, ``get`` and what they serve see it: a stored plan, a queued job or a call that
-        still names the old operation runs the installed one. It is declared by no descriptor, so it is never an alias a
-        caller is offered, and it can take the place of no name the registry already has."""
+        """Stored plans and jobs that name ``old`` run ``canonical``; no caller is offered the old name."""
         self._require_open()
-        if canonical not in self._descriptors:
-            raise ValueError(f"Operation is not installed: {canonical}")
-        if not OPERATION_NAME.fullmatch(old) or old in self._entries or old in self._aliases:
-            raise ValueError(f"Invalid or duplicate retired operation name: {old}")
+        _check(canonical in self._descriptors, f"Operation is not installed: {canonical}")
+        _check(self._free(old), f"Invalid or duplicate retired operation name: {old}")
         self._aliases[old] = canonical
 
     def canonical_name(self, name: str) -> str:
-        canonical = self._aliases.get(name, name)
-        if canonical not in self._entries:
+        if not self.known(name):
             raise DomainError("operation_unavailable", "Unknown operation")
-        return canonical
+        return self._aliases.get(name, name)
 
     def metadata(self, name: str) -> CatalogEntry:
         return self._entries[self.canonical_name(name)]
@@ -397,36 +322,29 @@ class OperationRegistry:
         return name in self._entries or name in self._aliases
 
     def get(self, name: str) -> OperationDescriptor:
-        name = self.canonical_name(name)
-        if name not in self._descriptors:
-            raise DomainError("operation_unavailable", "Operation is not installed")
-        return self._descriptors[name]
+        if descriptor := self._descriptors.get(self.canonical_name(name)):
+            return descriptor
+        raise DomainError("operation_unavailable", "Operation is not installed")
 
     def required_plugin_for(self, name: str) -> str | None:
         descriptor = self.get(name)
         return descriptor.plugin_aliases.get(name, descriptor.plugin_requirement)
 
     def bind_arguments(self, name: str, arguments, *, translate=None):
-        """The call's arguments as the operation receives them: alias bindings, then ``translate`` (which the application
-        sets to the public-id translation, so what validates, hashes and plans is always the internal id), then the
-        operation's own validation and normalization."""
+        """The arguments as the operation gets them. ``translate`` sees them with the alias bindings and before validation."""
         descriptor = self.get(name)
         if not isinstance(arguments, Mapping):
             return descriptor.validate(arguments)
         arguments = plain(arguments)
-        for key, value in descriptor.alias_bindings.get(name, {}).items():
-            if key in arguments and arguments[key] != plain(value):
+        for key, value in plain(descriptor.alias_bindings.get(name, {})).items():
+            if arguments.setdefault(key, value) != value:
                 raise DomainError("validation_error", "Alias has a fixed operation binding", field_errors={key: "fixed by alias"})
-            arguments[key] = plain(value)
-        if translate is not None:
-            arguments = translate(arguments)
-        arguments = descriptor.validate(arguments)
+        arguments = descriptor.validate(translate(arguments) if translate else arguments)
         return descriptor.normalize_arguments(arguments) if descriptor.normalize_arguments else arguments
 
     def schema_for(self, name: str):
         descriptor = self.get(name)
-        schema = plain(descriptor.input_schema)
-        fixed = descriptor.alias_bindings.get(name, {})
+        schema, fixed = plain(descriptor.input_schema), descriptor.alias_bindings.get(name, {})
         for key in fixed:
             schema.get("properties", {}).pop(key, None)
         if "required" in schema:
@@ -434,10 +352,7 @@ class OperationRegistry:
         return schema
 
     def entries(self) -> tuple[CatalogEntry, ...]:
-        return tuple(self._entries[name] for name in sorted(self._entries))
+        return tuple(entry for _, entry in sorted(self._entries.items()))
 
     def installed(self) -> tuple[OperationDescriptor, ...]:
-        return tuple(self._descriptors[name] for name in sorted(self._descriptors))
-
-
-Registry = OperationRegistry
+        return tuple(descriptor for _, descriptor in sorted(self._descriptors.items()))

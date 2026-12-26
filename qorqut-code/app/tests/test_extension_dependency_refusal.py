@@ -77,9 +77,8 @@ def close_files(runtime):
     runtime.database.close()
     layers = (runtime.agentic_layer, runtime.agentic_view.layer)
     for layer in {id(layer): layer for layer in layers}.values():
-        store = layer._ctx.store
-        connection = store._version_conn
-        store._version_conn = None
+        watch = layer._ctx.store._watch
+        connection, watch.conn = watch.conn, None
         if connection is not None:
             connection.close()
 

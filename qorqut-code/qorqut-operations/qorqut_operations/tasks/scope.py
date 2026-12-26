@@ -1,31 +1,29 @@
-"""Which owning namespace a Task operation works in, and the context that implies."""
-
 from __future__ import annotations
 
 from dataclasses import replace
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.global_agents import is_global_agent
+from qorqut_operations.project_lifecycle import is_installation_owner
 
 
 def task_namespace(ctx, args):
-    if args.get("scope") == "global" or (not ctx.project_id and args.get("scope") != "project"):
-        return "global"
-    return "project:" + (ctx.project_id or "")
+    scope = args.get("scope")
+    return "global" if scope == "global" or not ctx.project_id and scope != "project" else "project:" + (ctx.project_id or "")
+
+
+SCOPE = {"scope": {"enum": ["project", "global"]}}
+# What the operations on Tasks share.
+COMMON = {"scope_kinds": frozenset({"project", "global"}), "global_capability": "read_global_context", "resolve_namespace": task_namespace}
 
 
 def global_tasks_allowed(ctx, uow) -> bool:
-    """Whether this caller may use Global Tasks at all: the owner or an authorized global agent, with ``read_global_context``."""
-    if ctx.principal_kind == "human":
-        installation = uow.repository("installation").get("service")
-        allowed = installation and installation["owner_principal_id"] == ctx.principal_id
-    else:
-        allowed = ctx.principal_kind == "agent" and is_global_agent(uow.connection, ctx.principal_id)
-    return bool(allowed) and "read_global_context" in ctx.global_capabilities
+    known = {"human": is_installation_owner, "agent": is_global_agent}.get(ctx.principal_kind)
+    return "read_global_context" in ctx.global_capabilities and known is not None and bool(known(uow.connection, ctx.principal_id))
 
 
 def task_context(ctx, args, uow):
-    """The context a Task operation runs in: unchanged for a project, restricted for Global (owner or granted global agent)."""
+    """The context a Task operation runs in; Global is only for the owner and authorized global agents."""
     if task_namespace(ctx, args) != "global":
         return ctx
     if not global_tasks_allowed(ctx, uow):

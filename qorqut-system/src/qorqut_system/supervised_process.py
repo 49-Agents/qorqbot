@@ -1,13 +1,7 @@
-"""What a supervisor needs to know about the one process it started: how to start it, whether it is still the same
-process, how it stops itself, and whether a lock file it would hold is free.
-
-Nothing here looks for a process by name or in a list, and nothing here signals a process the caller names: the only
-process this module stops is the one that calls it. An observation that cannot be made raises
-``ObservationUnavailable``; it is never reported as gone, free or busy.
-"""
-
+"""An observation that cannot be made raises ``ObservationUnavailable``: never reported as gone, free or busy."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 import errno
@@ -27,19 +21,17 @@ _CREATE_NO_WINDOW = 0x08000000
 
 
 class ObservationUnavailable(LayerError):
-    """The process or the lock could not be read or verified, so nothing is known about it."""
+    pass
 
 
 class NotThisProcess(LayerError):
-    """The process asked to stop itself is not the one the caller confirmed."""
+    pass
 
 
 class BirthState(Enum):
-    """What became of a process whose birth was recorded."""
-
     LIVE = "live"
     GONE = "gone"
-    DIFFERENT = "different"     # the process id now belongs to another process
+    DIFFERENT = "different"     # the pid belongs to another process now
 
 
 def _check_pid(pid):
@@ -51,8 +43,6 @@ def _check_pid(pid):
 
 @dataclass(frozen=True)
 class ProcessBirth:
-    """One process and no later one with its id: the id, and the text ``processes.identity`` gives for it."""
-
     pid: int
     identity: str
 
@@ -66,112 +56,88 @@ class ProcessBirth:
 
 @dataclass(frozen=True)
 class LockProbe:
-    """A lock file as it was at one moment. ``identity`` is its ``(device, inode)``."""
+    """``identity`` is the lock file's ``(device, inode)``."""
 
     identity: tuple[int, int]
     free: bool
 
 
 def launch_options() -> dict:
-    """The ``subprocess.Popen`` options for a supervised process.
-
-    On Unix there are none, so the process stays in the caller's process group and ends with it. On Windows it gets a
-    process group of its own and no console window."""
+    """For ``subprocess.Popen``: on Unix the process stays in the caller's group and ends with it."""
     return {"creationflags": _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW} if _WINDOWS else {}
 
 
-def _confirmed_gone(pid) -> bool:
-    """Whether the system itself says there is no such process. A missing ``/proc`` entry does not say so, because
-    ``/proc`` can hide a process. This sends no signal. The Windows layer reports a process that is gone itself."""
-    if _WINDOWS:
-        return False
-    try:
-        os.getsid(pid)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        pass
+def _confirmed_gone(pid):
+    # A missing /proc entry is no proof, because /proc can hide a process. Windows reports a gone one itself.
+    if not _WINDOWS:
+        try:
+            os.getsid(pid)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
     return False
 
 
 def read_birth(pid) -> ProcessBirth:
-    """The birth of the live process ``pid``.
-
-    ``ProcessLookupError`` when it is gone, which includes a process that ended and is not reaped yet;
-    ``ObservationUnavailable`` when it cannot be read, or changed while it was read.
-
-    Limits on Windows: the system may round a process id down to a multiple of four, so an id no process has can answer
-    with the birth of its neighbour; and the boot time in the identity may move when the clock is set, so a live
-    process can then read as ``DIFFERENT``."""
     _check_pid(pid)
     try:
-        before = processes.identity(pid)
+        born = processes.identity(pid)
         ended = processes.is_zombie(pid)
-        after = processes.identity(pid)
+        again = processes.identity(pid)
     except ProcessLookupError:
         raise
-    except Exception as exc:  # noqa: BLE001 - whatever went wrong, the process was not read
+    except Exception as error:
         if _confirmed_gone(pid):
-            raise ProcessLookupError(errno.ESRCH, "The process is gone") from exc
-        raise ObservationUnavailable("The process cannot be read") from exc
+            raise ProcessLookupError(errno.ESRCH, "The process is gone") from error
+        raise ObservationUnavailable("The process cannot be read") from error
     if ended:
         raise ProcessLookupError(errno.ESRCH, "The process has ended")
-    if before != after:
+    if born != again:
         raise ObservationUnavailable("The process changed while it was read")
-    return ProcessBirth(pid, after)
+    return ProcessBirth(pid, again)
 
 
 def own_birth() -> ProcessBirth:
-    """The birth of the calling process. A supervised program records this itself, because the id its supervisor got
-    can be that of a launcher which started the program as its own child."""
     try:
         return read_birth(os.getpid())
-    except ProcessLookupError as exc:
-        raise ObservationUnavailable("This process cannot be read") from exc
+    except ProcessLookupError as error:
+        raise ObservationUnavailable("This process cannot be read") from error
+
+
+def _require_birth(expected):
+    if not isinstance(expected, ProcessBirth):
+        raise TypeError("A recorded process birth is needed")
 
 
 def observe_birth(expected: ProcessBirth) -> BirthState:
-    """What became of the process ``expected`` names; ``ObservationUnavailable`` when that cannot be read.
-
-    ``GONE`` and ``DIFFERENT`` say nothing about a lock the process held. Only ``probe_lock`` does."""
-    if not isinstance(expected, ProcessBirth):
-        raise TypeError("A recorded process birth is needed")
+    _require_birth(expected)
     try:
-        found = read_birth(expected.pid)
+        return BirthState.LIVE if read_birth(expected.pid) == expected else BirthState.DIFFERENT
     except ProcessLookupError:
         return BirthState.GONE
-    return BirthState.LIVE if found == expected else BirthState.DIFFERENT
 
 
 def terminate_self(expected: ProcessBirth) -> None:
-    """Ask the calling process to stop through its own ``SIGTERM`` handler, once it is confirmed to be ``expected``.
-
-    ``NotThisProcess`` when it is another process and ``ObservationUnavailable`` when it cannot tell; neither sends
-    anything. This is a request: the process may still be running when the call returns, so a supervisor checks its
-    exit and its lock separately. With no handler installed the process ends without cleanup: by ``SIGTERM`` on Unix,
-    and with a status that is not zero on Windows."""
-    if not isinstance(expected, ProcessBirth):
-        raise TypeError("A recorded process birth is needed")
+    _require_birth(expected)
     if expected.pid != os.getpid() or own_birth() != expected:
         raise NotThisProcess("The confirmed process is not this one")
     if _WINDOWS:
-        signal.raise_signal(signal.SIGTERM)     # os.kill ends a Windows process at once, without its handler
+        signal.raise_signal(signal.SIGTERM)     # os.kill would end a Windows process without its handler
     else:
         os.kill(os.getpid(), signal.SIGTERM)
 
 
-def _take(handle) -> bool:
-    """Take the exclusive lock without waiting. False only when the lock call itself says another holder has it."""
+def _take(handle):
     if not _WINDOWS:
         try:
             handle.acquire(exclusive=True, wait=False)
-        except BlockingIOError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
-            return False
+        except BlockingIOError as error:
+            if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
         return True
-    # ``LockFile`` locks a byte far past the content on Windows; the programs probed here lock the first one. The C
-    # library's own call gives one error for a held lock and for a refused one, so the system is asked directly.
+    # ``LockFile`` locks a byte far past the content on Windows; the programs probed here lock the first one.
     import ctypes
     from . import locks_windows as windows
     flags = windows._LOCKFILE_EXCLUSIVE_LOCK | windows._LOCKFILE_FAIL_IMMEDIATELY
@@ -185,7 +151,6 @@ def _take(handle) -> bool:
 
 
 def _let_go(handle):
-    """Let go of what ``_take`` took; raises when the system refuses."""
     if not _WINDOWS:
         handle.release()
         return
@@ -197,38 +162,26 @@ def _let_go(handle):
 
 
 def probe_lock(directory, name) -> LockProbe:
-    """Whether the lock file ``name`` in ``directory`` is free, for programs that hold an exclusive ``flock`` on Unix or
-    lock the first byte on Windows, as the email engine does on ``<database>.lock``.
-
-    The file is never created: ``FileNotFoundError`` when it is missing. A file that cannot be opened, locked, unlocked
-    or verified, is not a regular file, is a link, or is no longer the one the name leads to raises
-    ``ObservationUnavailable``, whether the lock was free or busy.
-
-    The answer is for one moment and reserves nothing. A free lock is held for that moment, so a program that starts
-    just then fails to take it: do not probe while starting one. ``identity`` tells files apart only while both exist,
-    because a file made after another was deleted can get the same inode, and a device number can change at a
-    restart (see ``qorqut_system.identity``)."""
+    """A free lock is held for a moment: a program that starts just then fails to take it."""
     if type(name) is not str:
         raise TypeError("A lock file name must be text")
-    if name in ("", ".", "..") or any(mark in name for mark in ("/\0\\:" if _WINDOWS else "/\0")):
+    if name in ("", ".", "..") or not set(name).isdisjoint("/\0\\:" if _WINDOWS else "/\0"):
         raise ValueError("A lock file name must be a plain file name")
     try:
         handle = locks.open_lock(directory, name, create=False, write=True, regular=True, nonblock=True)
     except FileNotFoundError:
         raise
-    except (OSError, LayerError) as exc:
-        raise ObservationUnavailable("The lock file cannot be opened") from exc
+    except (OSError, LayerError) as error:
+        raise ObservationUnavailable("The lock file cannot be opened") from error
     try:
-        try:
-            handle.verify()         # here and not in the open, so a name that vanishes is not taken for a missing file
+        with closing(handle):
+            handle.verify()     # not in the open, where a name that vanishes would read as a missing file
             free = _take(handle)
             try:
                 handle.verify()
             finally:
                 if free:
                     _let_go(handle)
-        finally:
-            handle.close()
-    except (OSError, LayerError) as exc:
-        raise ObservationUnavailable("The lock file cannot be verified") from exc
+    except (OSError, LayerError) as error:
+        raise ObservationUnavailable("The lock file cannot be verified") from error
     return LockProbe(handle.identity, free)

@@ -1,65 +1,7 @@
-"""The driver that starts an agent's runs in a fresh conversation and follows each one to its end.
+"""The driver that starts an agent's runs, each in a conversation of its own, and follows them to their end. ``step`` runs on the
+observer's pass: it is paced, never waits and never raises; what is slow has a thread of its own, whose outcome a later pass writes.
+An agent has one running run over all sources, and its own start in flight and retry pause."""
 
-A run is a record that some kind of work is to be done by one agent in a conversation of its own. This module owns what
-every such run needs and nothing about any one kind: the paced pass (``FreshRuns.step``), the start, the watch and what is
-written when a start or a conversation ends. A ``RunSource`` holds one kind of run: its table, its states, its kickoff text,
-and who may start it and when. Several sources can be registered with one driver.
-
-``step`` runs on every pass of the native Chat backend and is paced to ``step_seconds`` (``STEP_SECONDS`` unless the driver
-is made with another). It never waits and never raises.
-For every agent that has work it does one of three things:
-
-* the agent has a running run: watch it (``_watch``). The run stays running while its conversation runs. One whose
-  conversation has been gone for ``STALL`` is started once more in another fresh conversation, then given up.
-* the agent has a waiting run that its source lets start: start it (``_start``) once the agent is switched on, its host
-  answers and its conversation is idle (or it has none). The run is marked running in one transaction, then the idle
-  conversation is closed and a fresh one opened (``SessionOpener.replace``) on a thread of its own, with the source's
-  kickoff text as its first message. How that ended is written on a later pass (``_started``): opened, or waiting again
-  after a pause, or given up after ``START_ATTEMPTS`` starts.
-* neither, and a source says that a finished run's conversation is to be closed (``RunSource.after_finish``): close it
-  and open a fresh one with the source's text (``_close``), the same way a start does. Only a source that asks for it gets
-  this, and only an agent that has no running run and no waiting run that can start now: a start replaces the conversation
-  anyway. A waiting run that its source refuses (``may_start``) does not hold this back; whether to close while the agent
-  holds other work is the source's decision, and it answers nothing in that case. The source is told the run is dealt with
-  (``mark_after_finish``) only once the fresh conversation opened. A failed open is tried again after the retry pause, up to
-  ``start_attempts`` times (counted in memory, per agent and run: a restart of the service starts the count again), then
-  the run is recorded as dealt with and the failure logged. A finished run whose conversation is already gone, or is not
-  the one the agent runs now, is only recorded: nothing is opened for it.
-
-A source that sets ``replaces_at_limit`` also has the context size of a running run's conversation watched, against the limit
-at which compaction asks other agents for a handoff (``compaction.limit``). A full conversation is closed, in the middle of a
-turn too, and once it is gone the run is put back to waiting, so that it starts again as any waiting run does; a run that has
-had ``run_attempts`` conversations is abandoned instead (``_leave``). The run stays running until the conversation is
-gone, so what the agent finishes meanwhile is taken, and a finished run is not started again.
-
-A source that sets ``restarts_idle`` also has a running run watched for having stopped while its conversation lives
-(``_stopped``): the session is idle with nothing pending, and either its last turn ended in a usage limit or a sign-in
-problem, or the last turn (with none, the run's start) is older than ``idle_stall``. Its conversation is closed and the run
-goes the same way as a full one, but not while the owner is on the way to the agent.
-
-A source that sets ``closes_finished`` also has the conversation of a finished run closed with nothing opened in its place
-(``_end``): when the agent has nothing to watch, start or replace, and the conversation its host runs is one the source calls
-finished (``finished_conversation``), it is closed gracefully once the agent is idle and the owner has nothing on its way to
-it (``SessionOpener.owner_on_the_way``). The agent is not turned off. Nothing is
-written: a host that still runs that conversation after the retry pause is asked again, up to ``start_attempts`` times
-(counted in memory).
-
-Each agent has its own start in flight and its own retry pause, so one agent's failure or wait never touches another's. An
-agent has at most one running run across all sources, and a waiting run of any source waits while the agent has a running
-one. When an agent has waiting runs in several sources, the one that starts is that of the first registered source whose
-run its source lets start (``may_start``).
-
-The timings and attempt limits below are defaults. A source overrides the ones that belong to one run (``retry_seconds``,
-``seen_seconds``, ``stall``, ``idle_stall``, ``start_attempts``, ``run_attempts``) with attributes of those names; the pace
-of the pass is the driver's alone, since one pass serves every source.
-
-A start is counted as session work (``session_work.py``), so stopping Chat waits for it. It ends early at two points only
-while such a hold is set: before the old conversation is closed, and after it is closed but before the fresh one is opened
-(a finished run's replacement: only before). It also ends at the second when another conversation of the agent opened since
-the pass looked (the owner wrote to it), which a later pass finds and closes once it is idle. Nothing was sent at either, so
-the run goes back to waiting: the attempt stays counted, but a cancelled start never gives a run up and is not paced.
-``settle`` writes the outcome of every ended start while the database is still open.
-"""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -71,560 +13,463 @@ import time
 from qorqut_operations.contracts import DomainError
 
 from qorqut.managed_runtime import account_errors, clients, mode
-from qorqut_operations.storage.database import labelled
 
 from . import store
-from .session_work import HELD
 from .compaction import limit
+from .session_work import HELD
+from .store import reads, writes
 
 LOG = logging.getLogger(__name__)
+STEP_SECONDS = 20.0
+RETRY_SECONDS = 120.0  # after a start or a close that failed
+SEEN_SECONDS = 60.0  # how often a running run's conversation is recorded as seen
+STALL = timedelta(minutes=20)  # a run whose conversation has been gone this long is no longer running
+IDLE_STALL = timedelta(minutes=10)  # a run idle for this long has stopped in its conversation
+START_ATTEMPTS = 3
+RUN_ATTEMPTS = 2  # conversations a run gets
 
-STEP_SECONDS = 20.0                       # how often the backend pass looks at the runs
-RETRY_SECONDS = 120.0                     # after a start that failed
-SEEN_SECONDS = 60.0                       # how often a running run's conversation is recorded as seen
-STALL = timedelta(minutes=20)             # a running run whose conversation has been gone this long is no longer running
-IDLE_STALL = timedelta(minutes=10)        # an idle conversation of a ``restarts_idle`` run has stopped after this long
-START_ATTEMPTS = 3                        # starts that fail before the run is given up
-RUN_ATTEMPTS = 2                          # conversations a run gets before it is given up
-
-START_FAILED = 'A fresh conversation could not be started'
-CONVERSATION_ENDED = 'The conversation ended before the run was finished'
-CONTEXT_FULL = 'The conversation reached its context limit before the run was finished'
-WENT_IDLE = 'The conversation went idle before the run was finished'
+START_FAILED = "A fresh conversation could not be started"
+CONVERSATION_ENDED = "The conversation ended before the run was finished"
+CONTEXT_FULL = "The conversation reached its context limit before the run was finished"
+WENT_IDLE = "The conversation went idle before the run was finished"
 ACCOUNT_STOPPED = "The account's usage limit or sign-in stopped the run before it was finished"
+NEVER = float("-inf")
 
 
 class Cancelled(Exception):
-    """A start that ended at one of its two early points because a hold was set, or because another conversation had opened."""
+    """A start that ended early, having sent nothing: a hold was set, or another conversation had opened."""
 
 
 def stamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+    return store.utc_stamp(moment)
 
 
 def moment(text: str) -> datetime:
-    return datetime.fromisoformat(text.replace('Z', '+00:00'))
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _conversation(status) -> str:
+    return str(status.get("session_id") or "")
 
 
 class RunSource:
-    """One kind of run, as the driver asks about it. The driver knows no table: a source reads and writes its own.
+    """One kind of run; it reads and writes its own table. A run is a dict with at least ``id``, ``agent_id``, ``attempts``,
+    ``conversation_id``, ``started_at`` and ``seen_at``; times are ``stamp`` texts. A ``mark_*`` method runs in the driver's
+    transaction and answers False (``mark_running``: None) when the run has left the state it was read in."""
 
-    A run is a plain dict with at least ``id``, ``agent_id``, ``attempts``, ``conversation_id``, ``started_at`` and
-    ``seen_at`` (the two times as the text ``stamp`` makes). The reads take the connection of a read unit. The ``mark_*``
-    methods take the writable unit the driver has opened (writes already known to be open); each changes one run only while
-    it is still in the state the driver saw it in, and answers False when it is not (the agent finished it meanwhile).
-    ``now`` is a ``stamp`` text. Sources are told apart by ``name``, which must be unique in one driver."""
-
-    name = ''                             # unique among the sources of one driver
-    label = 'Run'                         # how a log line calls one of this source's runs
-    operation = 'fresh.run'               # what its transactions are labelled; a start adds ``-start``
+    name = ""  # unique in one driver
+    label = "Run"  # for the log
+    operation = "fresh.run"  # of its transactions; a start adds ``-start``
     retry_seconds = RETRY_SECONDS
     seen_seconds = SEEN_SECONDS
     stall = STALL
     start_attempts = START_ATTEMPTS
     run_attempts = RUN_ATTEMPTS
-    replaces_at_limit = False             # whether a running run's conversation is replaced when its context is full
-    closes_finished = False               # whether a finished run's conversation is closed with nothing opened after it
-    restarts_idle = False                 # whether a running run that stopped in its conversation is started again
+    replaces_at_limit = False  # a full conversation is closed, also in the middle of a turn, and the run started again
+    closes_finished = False  # a finished run's conversation is closed with nothing opened after it
+    restarts_idle = False  # a run that stopped in its conversation is started again
     idle_stall = IDLE_STALL
 
     def agents(self, conn) -> list[str]:
-        """The agents that have a waiting or a running run, and those with a finished run that ``after_finish`` will name
-        or whose conversation is to be closed (``closes_finished``)."""
+        """Those with a waiting or running run, or with a finished one whose conversation is still to be dealt with."""
         raise NotImplementedError
 
     def running(self, conn, agent_id: str) -> dict | None:
-        """The agent's running run, or None."""
         raise NotImplementedError
 
     def waiting(self, conn, agent_id: str) -> dict | None:
-        """The agent's oldest waiting run, or None."""
+        """The oldest."""
         raise NotImplementedError
 
     def may_start(self, conn, run: dict, agent_id: str) -> bool:
-        """Whether this waiting run may start for this agent now. A run it refuses waits and is asked about again."""
         return True
 
     def mark_running(self, uow, run: dict, agent_id: str, now: str) -> dict | None:
-        """Mark the waiting run running for this agent: one more attempt, started and seen now, no conversation yet. The
-        compare-and-set of the start, inside the driver's transaction. Returns the run as written, or None when it is no
-        longer waiting or must not start (another run of this source is running)."""
+        """One more attempt, started and seen now, without a conversation. Returns the run as written."""
         raise NotImplementedError
 
     def mark_opened(self, uow, run: dict, conversation_id: str, now: str) -> bool:
-        """Record the fresh conversation the running run was started in (or the one it was found in), seen now."""
         raise NotImplementedError
 
     def mark_seen(self, uow, run: dict, now: str) -> bool:
-        """Record that the running run's conversation was seen now."""
         raise NotImplementedError
 
     def mark_waiting(self, uow, run: dict, *, clear_seen: bool = False) -> bool:
-        """Put the running run back to waiting with no conversation. ``clear_seen``: also forget when it was last seen (the
-        run lost its conversation, as against a start that did not open one)."""
+        """``clear_seen``: the run lost its conversation, as against a start that opened none."""
         raise NotImplementedError
 
     def mark_abandoned(self, uow, run: dict, reason: str, code: str | None, now: str) -> bool:
-        """Give the running run up, finished now, with a reason and, for a start that failed, the failure's code."""
+        """``code``: of the failed start, if that is why."""
         raise NotImplementedError
 
     def kickoff(self, run: dict) -> str:
-        """The first message of the run's fresh conversation. Asked after the old conversation was closed."""
+        """The first message, asked for once the old conversation is closed."""
         raise NotImplementedError
 
     def key(self, run: dict) -> str:
-        """What gives that message its identity; it must differ for every attempt of every run."""
+        """The message's identity: another one for every attempt."""
         raise NotImplementedError
 
     def after_finish(self, conn, agent_id: str) -> dict | None:
-        """A finished run of this agent whose conversation is to be closed and replaced: ``{run, text, key}``. ``run`` carries
-        the ``conversation_id`` to close, ``text`` is the first message of the fresh conversation and ``key`` gives it its
-        identity. None when there is none, which is the whole answer of a source that never asks for it, and of one that
-        will not have the agent's conversation closed now (the agent holds other work, say): the driver only asks."""
+        """``{run, text, key}`` of a finished run whose conversation is to be replaced by a fresh one that starts with ``text``."""
         return None
 
     def finished_conversation(self, conn, agent_id: str, conversation_id: str) -> bool:
-        """Whether this is the conversation of a finished run of this agent. Asked only of a source with
-        ``closes_finished``."""
+        """Asked with ``closes_finished`` only."""
         return False
 
     def mark_after_finish(self, uow, run: dict, now: str) -> bool:
-        """Record that the finished run's conversation was dealt with, so ``after_finish`` does not name it again. The driver
-        calls it once the fresh conversation opened, when the conversation was already gone, or when replacing it failed for
-        the last time."""
+        """The conversation was replaced, was gone already, or could not be replaced for the last time."""
         raise NotImplementedError
 
 
 class FreshRuns:
     def __init__(self, runtime, *, clock=None, monotonic=time.monotonic, spawn=None, step_seconds: float = STEP_SECONDS):
-        self.runtime = runtime
+        self.runtime, self._monotonic, self._pace = runtime, monotonic, step_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._monotonic = monotonic
         self._spawn = spawn or self._thread
-        self._pace = step_seconds
         self._sources: list[RunSource] = []
-        self._step_at = float('-inf')
-        self._retry_at: dict[str, float] = {}           # per agent: not before this time after a failed start
-        self._seen: dict[tuple[str, str], float] = {}   # per (source, run): when its conversation was last recorded
-        self._flows: dict[str, dict] = {}               # per agent: the start in flight, its outcome once the thread is done
-        self._closings: dict[tuple[str, str], int] = {}  # per (source, run): how many times replacing its conversation failed
-        self._endings: dict[str, tuple[str, int, float]] = {}  # per agent: (conversation, closes asked, not asked before)
-        # per (source, run): (attempt whose conversation is being closed, next close, why)
-        self._leaving: dict[tuple[str, str], tuple[int, float, str]] = {}
-
-    def _thread(self, target, *args) -> None:
-        work = self._work_tracker()
-        if work is not None:
-            work.spawner('fresh-run-start')(target, *args)
-        else:
-            threading.Thread(target=target, args=args, name='fresh-run-start', daemon=True).start()
+        self._step_at = NEVER
+        self._retry_at: dict[str, float] = {}  # by agent
+        self._flows: dict[str, dict] = {}  # by agent: the start in flight; its ``outcome`` is None until the thread is done
+        # By (source name, run id):
+        self._seen: dict[tuple, float] = {}
+        self._closings: dict[tuple, int] = {}  # failed replacements of a finished run's conversation
+        self._leaving: dict[tuple, tuple] = {}  # (attempt whose conversation is being closed, next close, why)
+        self._endings: dict[str, tuple] = {}  # by agent: (conversation, closes asked, next close)
 
     @property
     def database(self):
         return self.runtime.database
 
+    def _chat(self, name):
+        return getattr(getattr(self.runtime, "native_chat", None), name, None)
+
+    def _thread(self, target, *args) -> None:
+        work = self._chat("session_work")
+        if work is None:
+            threading.Thread(target=target, args=args, name="fresh-run-start", daemon=True).start()
+        else:
+            work.spawner("fresh-run-start")(target, *args)
+
     def register(self, source: RunSource) -> RunSource:
-        if not source.name or any(other.name == source.name for other in self._sources):
-            raise ValueError(f'A run source needs a name that no other source has: {source.name!r}')
+        if not source.name or source.name in [other.name for other in self._sources]:
+            raise ValueError(f"A run source needs a name that no other source has: {source.name!r}")
         self._sources.append(source)
         return source
 
-    # ----- the pass ---------------------------------------------------------------------------------------------------
+    # ----- the pass
 
     def step(self) -> None:
-        """One look at the runs of every agent. Never waits and never raises: it runs on the backend's pass."""
         tick = self._monotonic()
-        if tick - self._step_at < self._pace:
-            return
-        self._step_at = tick
-        self._guarded(self._step, tick)
+        if tick - self._step_at >= self._pace:
+            self._step_at = tick
+            self._guarded(self._step, tick)
 
     @staticmethod
     def _guarded(work, *args) -> None:
         try:
             work(*args)
-        except DomainError:
-            LOG.debug('Fresh run step deferred', exc_info=True)       # writes are closed, or the agent cannot act now
-        except Exception:  # noqa: BLE001 - nothing here may stop the backend's pass
-            LOG.warning('Fresh run step failed', exc_info=True)
-
-    def _opener(self):
-        return getattr(getattr(self.runtime, 'native_chat', None), 'opener', None)
-
-    def _work_tracker(self):
-        return getattr(getattr(self.runtime, 'native_chat', None), 'session_work', None)
+        except DomainError:  # writes are closed, or the agent cannot act now
+            LOG.debug("Fresh run step deferred", exc_info=True)
+        except Exception:
+            LOG.warning("Fresh run step failed", exc_info=True)
 
     def _step(self, tick) -> None:
-        # An agent with a start in flight does nothing else on this pass: its outcome is recorded, or waited for.
-        busy = set(self._flows)
-        for agent_id in busy:
+        in_flight = set(self._flows)
+        for agent_id in in_flight:
             self._guarded(self._started, agent_id)
-        opener = self._opener()
-        if opener is None or opener.managed is None or mode.switching(getattr(self.runtime, 'paths', None)):
+        opener = self._chat("opener")
+        if opener is None or opener.managed is None or mode.switching(getattr(self.runtime, "paths", None)):
             return
-        with labelled(self.database, 'native_chat.fresh_runs.step'), self.database.read() as uow:
-            work = self._work(uow.connection, busy)
-        for agent_id, running, start, closing in work:
-            self._guarded(self._act, opener, agent_id, running, start, closing, tick)
-            if running is None and start is None and closing is None:
-                for source in self._sources:
-                    if source.closes_finished:
-                        self._guarded(self._end, opener, source, agent_id, tick)
-
-    def _work(self, conn, busy) -> list[tuple]:
-        """For each agent that has work and no start in flight: ``(agent id, (source, running run) or None, (source, waiting
-        run) to start or None, (source, after_finish answer) or None)``. The first registered source whose waiting run may
-        start gives the run to start. Finished runs are asked about only for an agent with nothing running and nothing to
-        start."""
-        agents: list[str] = []
-        for source in self._sources:
-            for agent_id in source.agents(conn):
-                if agent_id not in agents:
-                    agents.append(agent_id)
-        work = []
-        for agent_id in agents:
-            if agent_id in busy:
+        with reads(self.database, "fresh_runs.step") as uow:
+            conn = uow.connection
+            agents = dict.fromkeys(agent_id for source in self._sources for agent_id in source.agents(conn))
+            work = [(agent_id, *self._work(conn, agent_id)) for agent_id in agents if agent_id not in in_flight]
+        for agent_id, act, source, found in work:
+            if act is not None:
+                self._guarded(act, opener, source, found, agent_id, tick)
                 continue
-            running = start = closing = None
             for source in self._sources:
-                run = source.running(conn, agent_id)
-                if run is not None:
-                    running = (source, run)
-                    break
-            if running is None:
-                for source in self._sources:
-                    run = source.waiting(conn, agent_id)
-                    if run is not None and source.may_start(conn, run, agent_id):
-                        start = (source, run)
-                        break
-            if running is None and start is None:
-                for source in self._sources:
-                    found = source.after_finish(conn, agent_id)
-                    if found is not None:
-                        closing = (source, found)
-                        break
-            work.append((agent_id, running, start, closing))
-        return work
+                if source.closes_finished:
+                    self._guarded(self._end, opener, source, agent_id, tick)
 
-    def _act(self, opener, agent_id, running, start, closing, tick) -> None:
-        if running is not None:
-            self._watch(opener, *running, tick)
-        elif tick >= self._retry_at.get(agent_id, float('-inf')):
-            if start is not None:
-                self._start(opener, *start, agent_id)
-            elif closing is not None:
-                self._close(opener, *closing, agent_id)
+    def _work(self, conn, agent_id) -> tuple:
+        """``(method, source, what the source gave)``: a running run is watched, else a waiting one started, else a finished one's
+        conversation replaced. The first registered source that has something gives it."""
+        def startable(source):
+            run = source.waiting(conn, agent_id)
+            return run if run is not None and source.may_start(conn, run, agent_id) else None
+        for act, ask in ((self._watch, lambda source: source.running(conn, agent_id)), (self._begin, startable),
+                         (self._close, lambda source: source.after_finish(conn, agent_id))):
+            for source in self._sources:
+                found = ask(source)
+                if found is not None:
+                    return act, source, found
+        return None, None, None
 
-    # ----- what the host says -----------------------------------------------------------------------------------------
-
-    def _status(self, opener, agent_id):
-        """What the agent's host says, or None when no session runs; raises when the session cannot be verified now."""
-        host = opener.managed.handle(agent_id)
-        if host is None:
-            return None
-        status = host.client.status() if host.client is not None else None
-        if not isinstance(status, dict) or status.get('status') != 'ok':
-            raise DomainError('host_unverified', "The agent's session could not be read", retryable=True)
-        return status
-
-    def _conversation(self, opener, agent_id):
-        """``(conversation id or None when no session runs, phase)``; raises when the session cannot be verified now."""
-        status = self._status(opener, agent_id)
-        if status is None:
-            return None, None
-        return str(status.get('session_id') or ''), status.get('phase')
-
-    def _began(self, agent_id, conversation):
-        """When this conversation was first observed, or ``None`` while it is not bound yet."""
-        with labelled(self.database, 'native_chat.fresh_runs.began'), self.database.read() as uow:
-            found = uow.connection.execute('SELECT min(observed_at) FROM native_sessions WHERE agent_id=? AND conversation_id=?',
-                                           (agent_id, conversation)).fetchone()[0]
-        return moment(found) if found else None
-
-    def _record(self, source, change, run, *args, **more) -> bool:
-        """Make one of the source's ``mark_*`` changes in a transaction of its own. False when the run is no longer in the
-        state it was in: the agent finished it meanwhile."""
-        with self.database.transaction(operation=source.operation) as uow:
-            self.runtime.application.ensure_writes_open(uow)
-            return getattr(source, change)(uow, run, *args, **more)
-
-    # ----- watching ---------------------------------------------------------------------------------------------------
-
-    def _watch(self, opener, source, run, tick) -> None:
-        """A running run stays running while its conversation runs. One whose conversation has been gone for the source's
-        ``stall`` gets a second fresh conversation, then is given up. A full conversation, or for ``restarts_idle`` one
-        where the run stopped, is closed first (``_leave``)."""
-        try:
-            status = self._status(opener, run['agent_id'])
-        except Exception:  # noqa: BLE001 - not known to be gone: looked at again on a later pass
-            return
-        conversation = None if status is None else str(status.get('session_id') or '')
-        now, seen = self._clock(), (source.name, run['id'])
-        asked = self._leaving.get(seen)
-        if asked is not None and asked[0] == run['attempts']:
-            self._leave(opener, source, run, conversation, tick, asked[2])  # closing it was asked: see it through
-            return
-        if run['conversation_id'] and conversation == run['conversation_id']:
-            why = CONTEXT_FULL if source.replaces_at_limit and self._over_limit(status) else None
-            if why is None and source.restarts_idle:
-                why = self._stopped(source, run, status, now)
-            if why is not None:
-                self._leave(opener, source, run, conversation, tick, why)
-                return
-            if tick - self._seen.get(seen, float('-inf')) >= source.seen_seconds:
-                self._seen[seen] = tick
-                self._record(source, 'mark_seen', run, stamp(now))
-            return
-        waited = True
-        if not run['conversation_id'] and conversation:
-            # The service stopped between starting this run and recording its conversation. A conversation that began after
-            # the run was started is the fresh one; an older one never got the run's first message.
-            began = self._began(run['agent_id'], conversation)
-            if began is None:
-                return
-            if began >= moment(run['started_at']):
-                self._record(source, 'mark_opened', run, conversation, stamp(now))
-                LOG.warning('%s %s was running with no conversation recorded and now follows conversation %s; its first message '
-                            'may not have been delivered', source.label, run['id'], conversation)
-                return
-            waited = False
-        last = run['seen_at'] or run['started_at']
-        if waited and last and now - moment(last) < source.stall:
-            return
-        self._seen.pop(seen, None)
-        if run['attempts'] < source.run_attempts:
-            self._record(source, 'mark_waiting', run, clear_seen=True)
-            LOG.info('%s %s lost its conversation before it was finished; it will be started again', source.label, run['id'])
-        else:
-            self._record(source, 'mark_abandoned', run, CONVERSATION_ENDED, None, stamp(now))
-            LOG.warning('%s %s was abandoned: its conversation ended before it was finished', source.label, run['id'])
-
-    # ----- a conversation that can do no more --------------------------------------------------------------------------
+    # ----- shared steps
 
     @staticmethod
-    def _over_limit(status) -> bool:
-        usage = status.get('usage') if isinstance(status.get('usage'), dict) else {}
-        tokens = usage.get('tokens')
-        return isinstance(tokens, int) and tokens >= limit(usage.get('window'))
+    def _host(opener, agent_id) -> dict | None:
+        """What the agent's host says: ``{}`` when no session runs, None when it cannot be read now."""
+        try:
+            host = opener.managed.handle(agent_id)
+            if host is None:
+                return {}
+            status = host.client.status() if host.client is not None else None
+        except Exception:
+            return None
+        return status if isinstance(status, dict) and status.get("status") == "ok" else None
+
+    def _profile(self, agent_id, part):
+        with reads(self.database, "fresh_runs." + part) as uow:
+            return store.active_profile(uow.connection, agent_id, self.runtime.paths)
+
+    def _record(self, source, change, run, *args, **more) -> bool:
+        with writes(self.runtime, source.operation) as uow:
+            return getattr(source, change)(uow, run, *args, **more)
+
+    def _pause(self, source, agent_id) -> None:
+        self._retry_at[agent_id] = self._monotonic() + source.retry_seconds
+
+    @staticmethod
+    def _ask_to_close(opener, agent_id, message, *args) -> None:
+        try:
+            opener.managed.close(agent_id, "graceful")
+        except Exception:  # asked again after the pause
+            LOG.info(message, *args, exc_info=True)
+
+    # ----- a running run
+
+    def _watch(self, opener, source, run, agent_id, tick) -> None:
+        status, now, key = self._host(opener, run["agent_id"]), self._clock(), (source.name, run["id"])
+        if status is None:
+            return
+        conversation, own = _conversation(status), run["conversation_id"]
+        attempt, _, why = self._leaving.get(key, (None, NEVER, None))
+        if attempt == run["attempts"]:  # it was asked to close: see it through
+            self._leave(opener, source, run, conversation, tick, why)
+            return
+        if own and conversation == own:
+            why = self._stopped(source, run, status, now)
+            if why is not None:
+                self._leave(opener, source, run, conversation, tick, why)
+            elif tick - self._seen.get(key, NEVER) >= source.seen_seconds:
+                self._seen[key] = tick
+                self._record(source, "mark_seen", run, stamp(now))
+            return
+        seen = run["seen_at"] or run["started_at"]
+        if conversation and not own:
+            # The service stopped before it recorded the conversation. One that began after the start is the run's own; an older one
+            # never got its first message.
+            began = self._began(run["agent_id"], conversation)
+            if began is None:
+                return
+            if began >= moment(run["started_at"]):
+                self._record(source, "mark_opened", run, conversation, stamp(now))
+                LOG.warning("%s %s was running with no conversation recorded and now follows conversation %s; its first message "
+                            "may not have been delivered", source.label, run["id"], conversation)
+                return
+        elif seen and now - moment(seen) < source.stall:
+            return
+        if self._again(source, run, CONVERSATION_ENDED, "its conversation ended before it was finished"):
+            LOG.info("%s %s lost its conversation before it was finished; it will be started again", source.label, run["id"])
+
+    def _began(self, agent_id, conversation) -> datetime | None:
+        """None while the conversation is not bound yet."""
+        with reads(self.database, "fresh_runs.began") as uow:
+            first = uow.connection.execute("SELECT min(observed_at) FROM native_sessions WHERE agent_id=? AND conversation_id=?",
+                                           (agent_id, conversation)).fetchone()[0]
+        return moment(first) if first else None
 
     @staticmethod
     def _stopped(source, run, status, now) -> str | None:
-        """Why the run will go no further in the conversation its host runs, or None while it may: the session is idle with
-        nothing pending, and its last turn ended on the account (the host's own label) or longer ago than ``idle_stall``.
-        With no turn ended yet the time counts from the run's start."""
-        if status.get('phase') != 'idle' or status.get('pending'):
+        """Why the run goes no further in the conversation that its host runs, or None."""
+        usage, last, client = _dict(status.get("usage")), _dict(status.get("last_turn")), status.get("client")
+        if source.replaces_at_limit and isinstance(usage.get("tokens"), int) and usage["tokens"] >= limit(usage.get("window")):
+            return CONTEXT_FULL
+        if not source.restarts_idle or status.get("phase") != "idle" or status.get("pending"):
             return None
-        last = status.get('last_turn') if isinstance(status.get('last_turn'), dict) else {}
-        client = status.get('client')
-        label = account_errors.label_of(last, client if clients.known(client) else clients.CLAUDE)
-        if label is not None and label['kind'] in (account_errors.USAGE_LIMIT, account_errors.SIGN_IN):
+        problem = account_errors.label_of(last, client if clients.known(client) else clients.CLAUDE)
+        if problem is not None and problem["kind"] in (account_errors.USAGE_LIMIT, account_errors.SIGN_IN):
             return ACCOUNT_STOPPED
-        finished = last.get('finished_at')
-        since = finished if isinstance(finished, str) else run['started_at']
+        since = last["finished_at"] if isinstance(last.get("finished_at"), str) else run["started_at"]
         return WENT_IDLE if now - moment(since) > source.idle_stall else None
 
     def _leave(self, opener, source, run, conversation, tick, why) -> None:
-        """The running run cannot go on in its conversation, for the reason ``why``. While the host runs it
-        (``conversation``) it is asked to close, and again after the retry pause; once it is gone the run is put back to
-        waiting, or given up with ``why`` when it has had its conversations. Neither is written for a run the agent finished
-        meanwhile. A full conversation is closed in the middle of a turn too; a stopped one is left alone while the owner has
-        something on its way to the agent."""
-        key = (source.name, run['id'])
-        if conversation == run['conversation_id']:
-            asked = self._leaving.get(key)
-            if asked is not None and asked[0] == run['attempts'] and tick < asked[1]:
-                return
-            guard = nullcontext(False) if why == CONTEXT_FULL else opener.owner_on_the_way(run['agent_id'])
-            with guard as coming:                               # no open starts between this check and the close
-                if coming:
-                    return
-                self._leaving[key] = (run['attempts'], tick + source.retry_seconds, why)
-                LOG.info('%s %s: its conversation %s is closed: %s', source.label, run['id'], conversation, why)
-                try:
-                    opener.managed.close(run['agent_id'], 'graceful')
-                except Exception:  # noqa: BLE001 - asked again after the pause
-                    LOG.info('%s: closing the conversation %s failed', source.label, conversation, exc_info=True)
+        """Close the conversation, and once it is gone start the run again or give it up. Until then the run stays running, so what the
+        agent finishes meanwhile is taken. Only a full conversation is closed while the owner is on the way to the agent."""
+        key = source.name, run["id"]
+        if conversation != run["conversation_id"]:
+            self._again(source, run, why, why)
+            self._leaving.pop(key, None)
             return
-        self._seen.pop(key, None)
-        if run['attempts'] < source.run_attempts:
-            self._record(source, 'mark_waiting', run, clear_seen=True)
-        else:
-            self._record(source, 'mark_abandoned', run, why, None, stamp(self._clock()))
-            LOG.warning('%s %s was abandoned: %s', source.label, run['id'], why)
-        self._leaving.pop(key, None)
+        attempt, not_before, _ = self._leaving.get(key, (None, NEVER, None))
+        if attempt == run["attempts"] and tick < not_before:
+            return
+        with nullcontext(False) if why == CONTEXT_FULL else opener.owner_on_the_way(run["agent_id"]) as coming:
+            if not coming:
+                self._leaving[key] = run["attempts"], tick + source.retry_seconds, why
+                LOG.info("%s %s: its conversation %s is closed: %s", source.label, run["id"], conversation, why)
+                self._ask_to_close(opener, run["agent_id"], "%s: closing the conversation %s failed", source.label, conversation)
 
-    # ----- starting ---------------------------------------------------------------------------------------------------
+    def _again(self, source, run, reason, told) -> bool:
+        """Whether the run gets another conversation; else it is given up."""
+        self._seen.pop((source.name, run["id"]), None)
+        if run["attempts"] < source.run_attempts:
+            self._record(source, "mark_waiting", run, clear_seen=True)
+            return True
+        self._record(source, "mark_abandoned", run, reason, None, stamp(self._clock()))
+        LOG.warning("%s %s was abandoned: %s", source.label, run["id"], told)
+        return False
+
+    # ----- starting a run, or replacing a finished one's conversation
+
+    def _begin(self, opener, source, run, agent_id, tick) -> None:
+        if tick >= self._retry_at.get(agent_id, NEVER):
+            self._start(opener, source, run, agent_id)
 
     def _start(self, opener, source, run, agent_id) -> None:
         if not opener.wakeable(agent_id):
-            return                                   # off, paused, or an agent the product does not offer yet: the run waits
-        try:
-            conversation, phase = self._conversation(opener, agent_id)
-        except Exception:  # noqa: BLE001 - a session that cannot be read now is read again on a later pass
             return
-        if conversation is not None and (conversation == '' or phase != 'idle'):
-            return                                   # in the middle of a turn, starting or closing: let it finish
-        with labelled(self.database, 'native_chat.fresh_runs.start'), self.database.read() as uow:
-            profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
+        status = self._host(opener, agent_id)
+        if status is None or status and (not _conversation(status) or status.get("phase") != "idle"):
+            return
+        profile = self._profile(agent_id, "start")
         if profile is None:
             return
         now = stamp(self._clock())
-        # While writes are closed the start would be refused before it touched a session. The run waits unmarked instead, so it
-        # loses no attempt, and the first pass after they open starts it.
-        with opener.admitted(), self.database.transaction(operation=f'{source.operation}-start') as uow:
-            self.runtime.application.ensure_writes_open(uow)
+        # While writes are closed the run waits unmarked, so it loses no attempt.
+        with opener.admitted(), writes(self.runtime, f"{source.operation}-start") as uow:
             if any(other.running(uow.connection, agent_id) is not None for other in self._sources):
                 return
             run = source.mark_running(uow, run, agent_id, now)
-            if run is None:
-                return
-        flow = {'source': source, 'run': run, 'profile': profile, 'closing': conversation or '', 'outcome': None,
-                'compose': lambda: source.kickoff(run), 'key': source.key(run), 'finished': False}
-        self._flows[agent_id] = flow
+        if run is not None:
+            self._launch(opener, agent_id, source, run, profile, _conversation(status), lambda: source.kickoff(run), source.key(run))
+
+    def _close(self, opener, source, found, agent_id, tick) -> None:
+        if tick < self._retry_at.get(agent_id, NEVER):
+            return
+        status, run = self._host(opener, agent_id), found["run"]
+        if status is None:
+            return
+        conversation = _conversation(status)
+        if not conversation or conversation != run["conversation_id"]:
+            self._record(source, "mark_after_finish", run, stamp(self._clock()))
+        elif status.get("phase") == "idle" and opener.wakeable(agent_id):
+            profile = self._profile(agent_id, "close")
+            if profile is not None:
+                self._launch(opener, agent_id, source, run, profile, conversation, lambda: found["text"], found["key"], finished=True)
+
+    def _launch(self, opener, agent_id, source, run, profile, closing, compose, key, *, finished=False) -> None:
+        flow = self._flows[agent_id] = {"source": source, "run": run, "profile": profile, "closing": closing, "compose": compose,
+                                        "key": key, "finished": finished, "outcome": None}
         self._spawn(self._open, opener, flow)
 
     def _open(self, opener, flow) -> None:
-        """On a thread of its own: close the idle conversation and open the fresh one with the run's first message."""
-        run, source, work = flow['run'], flow['source'], self._work_tracker()
+        """On a thread of its own. A hold cancels the start before the old conversation is closed and, for a run, before the fresh one
+        is opened: nothing would repeat the open after a finished run's close. A run's start also ends at the second point when
+        another conversation of the agent opened since the pass looked (the owner wrote to it); a later pass closes it once idle."""
+        source, work = flow["source"], self._chat("session_work")
 
         def unless_held():
             if work is not None and work.held:
                 raise Cancelled
 
         def compose():
-            if not flow['finished']:             # after a finished run's close only the open is left, and nothing would repeat it
+            if not flow["finished"]:
                 unless_held()
-                if self._conversation(opener, flow['profile']['agent_id'])[0] not in (None, flow['closing']):
-                    raise Cancelled              # somebody else's open came first: that conversation is not the run's
-            return flow['compose']()
+                status = self._host(opener, flow["profile"]["agent_id"])
+                if status is None:
+                    raise DomainError("host_unverified", "The agent's session could not be read", retryable=True)
+                if status and _conversation(status) != flow["closing"]:
+                    raise Cancelled  # somebody else's open came first: that conversation is not the run's
+            return flow["compose"]()
         try:
             unless_held()
-            session = opener.replace(flow['profile'], flow['closing'], compose, flow['key'])
-            flow['outcome'] = ('opened', session)
+            flow["outcome"] = "opened", opener.replace(flow["profile"], flow["closing"], compose, flow["key"])
         except Cancelled:
-            flow['outcome'] = ('cancelled', None)
-        except Exception as error:  # noqa: BLE001 - reported to the pass, which decides whether to try again
-            LOG.info('Starting %s %s failed', source.label.lower(), run['id'], exc_info=True)
-            code = str(getattr(error, 'code', None) or type(error).__name__)
-            # Writes closed since the run was marked refuse the open before a session exists: no more its failure than a cancel.
-            flow['outcome'] = ('cancelled', None) if code == HELD[0] else ('failed', code)
+            flow["outcome"] = "cancelled", None
+        except Exception as error:
+            LOG.info("Starting %s %s failed", source.label.lower(), flow["run"]["id"], exc_info=True)
+            code = str(getattr(error, "code", None) or type(error).__name__)
+            # Closed writes refuse the open before a session exists, which is no failure of the run's.
+            flow["outcome"] = ("cancelled", None) if code == HELD[0] else ("failed", code)
 
     def _started(self, agent_id) -> None:
-        """Record how a start ended. The flow is let go only once that is written: a write refused now is made on a later pass."""
+        """Write how a start ended; the flow is let go only after that, so a refused write is made on a later pass."""
         flow = self._flows[agent_id]
-        outcome, run, source = flow['outcome'], flow['run'], flow['source']
-        if outcome is None:
+        if flow["outcome"] is None:
             return
-        if outcome[0] == 'cancelled':
-            if not flow['finished']:
-                self._record(source, 'mark_waiting', run)
-            LOG.info('%s %s: its start was cancelled before a conversation was opened', source.label, run['id'])
-            del self._flows[agent_id]
-            return
-        if flow['finished']:
-            self._closed(agent_id, flow)
-            return
-        if outcome[0] == 'opened':
-            self._record(source, 'mark_opened', run, outcome[1], stamp(self._clock()))
-            LOG.info('%s %s started in conversation %s', source.label, run['id'], outcome[1])
-        elif run['attempts'] >= source.start_attempts:
-            self._record(source, 'mark_abandoned', run, START_FAILED, outcome[1], stamp(self._clock()))
-            LOG.warning('%s %s was abandoned: no fresh conversation could be started (%s)', source.label, run['id'], outcome[1])
+        (how, detail), source, run = flow["outcome"], flow["source"], flow["run"]
+        about, opened = (source.label, run["id"]), how == "opened"
+        if how == "cancelled":
+            if not flow["finished"]:
+                self._record(source, "mark_waiting", run)
+            LOG.info("%s %s: its start was cancelled before a conversation was opened", *about)
+        elif flow["finished"]:
+            key = source.name, run["id"]
+            failures = self._closings.get(key, 0) + (not opened)
+            if opened or failures >= source.start_attempts:
+                self._record(source, "mark_after_finish", run, stamp(self._clock()))
+                self._closings.pop(key, None)
+                if opened:
+                    LOG.info("%s %s: its finished conversation was replaced by a fresh one", *about)
+                else:
+                    LOG.warning("%s %s: its finished conversation could not be replaced (%s); not tried again", *about, detail)
+            else:
+                self._closings[key] = failures
+        elif opened:
+            self._record(source, "mark_opened", run, detail, stamp(self._clock()))
+            LOG.info("%s %s started in conversation %s", *about, detail)
+        elif run["attempts"] < source.start_attempts:
+            self._record(source, "mark_waiting", run)
         else:
-            self._record(source, 'mark_waiting', run)
-        if outcome[0] != 'opened':
-            self._retry_at[agent_id] = self._monotonic() + source.retry_seconds
+            self._record(source, "mark_abandoned", run, START_FAILED, detail, stamp(self._clock()))
+            LOG.warning("%s %s was abandoned: no fresh conversation could be started (%s)", *about, detail)
+        if how == "failed":
+            self._pause(source, agent_id)
         del self._flows[agent_id]
 
     def settle(self) -> None:
-        """Once the pass has ended and the starts were waited for: write how each one ended, while the database is open. One
-        that cannot be written, or that has not ended, is named in the log; the run is then found running by a later service."""
+        """Called once the pass has ended and the starts were waited for, while the database is still open."""
         for agent_id, flow in list(self._flows.items()):
-            source, run = flow['source'], flow['run']
-            if flow['outcome'] is None:
-                LOG.warning('%s %s: its start had not ended when Chat was stopped; its first message may not have been delivered',
-                            source.label, run['id'])
+            about = flow["source"].label, flow["run"]["id"]
+            if flow["outcome"] is None:
+                LOG.warning("%s %s: its start had not ended when Chat was stopped; its first message may not have been delivered",
+                            *about)
                 continue
             try:
                 self._started(agent_id)
-            except Exception:  # noqa: BLE001 - stopping goes on
-                LOG.warning('%s %s: how its start ended could not be recorded', source.label, run['id'], exc_info=True)
+            except Exception:
+                LOG.warning("%s %s: how its start ended could not be recorded", *about, exc_info=True)
 
-    # ----- after a run is finished ------------------------------------------------------------------------------------
-
-    def _close(self, opener, source, found, agent_id) -> None:
-        """Close the conversation of a finished run and open a fresh one with the source's text, when the agent is idle in
-        it. A conversation that is already gone is only recorded: nothing is opened for it."""
-        run = found['run']
-        try:
-            conversation, phase = self._conversation(opener, agent_id)
-        except Exception:  # noqa: BLE001 - a session that cannot be read now is read again on a later pass
-            return
-        if not conversation or conversation != run['conversation_id']:
-            self._record(source, 'mark_after_finish', run, stamp(self._clock()))
-            return
-        if phase != 'idle' or not opener.wakeable(agent_id):
-            return
-        with labelled(self.database, 'native_chat.fresh_runs.close'), self.database.read() as uow:
-            profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
-        if profile is None:
-            return
-        flow = {'source': source, 'run': run, 'profile': profile, 'closing': conversation, 'outcome': None,
-                'compose': lambda: found['text'], 'key': found['key'], 'finished': True}
-        self._flows[agent_id] = flow
-        self._spawn(self._open, opener, flow)
-
-    def _closed(self, agent_id, flow) -> None:
-        """Record how replacing a finished run's conversation ended: done when it opened, or when it failed for the last time;
-        otherwise tried again after the pause."""
-        outcome, run, source = flow['outcome'], flow['run'], flow['source']
-        key = (source.name, run['id'])
-        failed = self._closings.get(key, 0) + (outcome[0] != 'opened')
-        if outcome[0] == 'opened' or failed >= source.start_attempts:
-            self._record(source, 'mark_after_finish', run, stamp(self._clock()))
-            if outcome[0] == 'opened':
-                LOG.info('%s %s: its finished conversation was replaced by a fresh one', source.label, run['id'])
-            else:
-                LOG.warning('%s %s: its finished conversation could not be replaced (%s); not tried again', source.label,
-                            run['id'], outcome[1])
-            self._closings.pop(key, None)
-        else:
-            self._closings[key] = failed
-        if outcome[0] != 'opened':
-            self._retry_at[agent_id] = self._monotonic() + source.retry_seconds
-        del self._flows[agent_id]
+    # ----- a finished run's conversation that nothing replaces
 
     def _end(self, opener, source, agent_id, tick) -> None:
-        """Close the conversation of a finished run, and open nothing, once the agent is idle in it. A turn is never
-        stopped, and the agent stays on, so its next run starts as any other. While the owner has something on its way to
-        the agent the session is left alone and looked at again on a later pass: an idle host may not have it yet."""
-        try:
-            conversation, phase = self._conversation(opener, agent_id)
-        except Exception:  # noqa: BLE001 - a session that cannot be read now is read again on a later pass
+        """Close it once the agent is idle and the owner has nothing on the way. The agent stays on."""
+        status = self._host(opener, agent_id)
+        if status is None:
             return
-        asked = self._endings.get(agent_id)
-        if asked is not None and asked[0] != conversation:
-            del self._endings[agent_id]                       # that conversation is gone: the count was its own
-            asked = None
-        if not conversation or phase != 'idle':
+        conversation, (known, closes, not_before) = _conversation(status), self._endings.get(agent_id, (None, 0, NEVER))
+        if known != conversation:
+            self._endings.pop(agent_id, None)
+            closes, not_before = 0, NEVER
+        if not conversation or status.get("phase") != "idle" or closes >= source.start_attempts or tick < not_before:
             return
-        if asked is not None and (tick < asked[2] or asked[1] >= source.start_attempts):
-            return
-        with labelled(self.database, 'native_chat.fresh_runs.end'), self.database.read() as uow:
+        with reads(self.database, "fresh_runs.end") as uow:
             if not source.finished_conversation(uow.connection, agent_id, conversation):
                 return
-        count = 1 if asked is None else asked[1] + 1
-        with opener.owner_on_the_way(agent_id) as coming:         # the last check: no open starts between it and the close
+        with opener.owner_on_the_way(agent_id) as coming:
             if coming:
                 return
-            self._endings[agent_id] = (conversation, count, tick + source.retry_seconds)
-            try:
-                opener.managed.close(agent_id, 'graceful')
-            except Exception:  # noqa: BLE001 - tried again after the pause
-                LOG.info('%s: closing the finished conversation %s failed', source.label, conversation, exc_info=True)
-        if count >= source.start_attempts:
-            LOG.warning('%s: the finished conversation %s was asked to close for the last time', source.label, conversation)
-
-
-
-__all__ = ['FreshRuns', 'RunSource', 'moment', 'stamp']
+            closes += 1
+            self._endings[agent_id] = conversation, closes, tick + source.retry_seconds
+            self._ask_to_close(opener, agent_id, "%s: closing the finished conversation %s failed", source.label, conversation)
+        if closes >= source.start_attempts:
+            LOG.warning("%s: the finished conversation %s was asked to close for the last time", source.label, conversation)

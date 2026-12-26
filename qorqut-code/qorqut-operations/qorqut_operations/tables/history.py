@@ -1,4 +1,6 @@
-"""Publish each committed table revision to Git, keeping pending bytes until saved."""
+"""Commits each revision of a Table to a branch of its own in the Git repository of the operations root."""
+
+from __future__ import annotations
 
 import json
 import os
@@ -6,143 +8,141 @@ from pathlib import Path
 import re
 import subprocess
 
+from qorqut_system import private_files
+
 from qorqut_operations.background.programs import ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, utc_now
 from qorqut_operations.storage.paths import registered_path
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.storage.safe_io import atomic_write
-from qorqut_system import private_files
 
 HISTORY_REF = "refs/heads/qorqut-tables"
-GLOBAL_DIRECTORY = "files/tables"
-# A Git object name as the table publisher accepts it: SHA-1 or SHA-256 hexadecimal.
-OBJECT_ID = re.compile(r"^[a-f0-9]{40}(?:[a-f0-9]{24})?$")
-# The columns a general table's snapshot never carried: a general snapshot keeps its original schema_version 1 bytes exactly.
-KIND_COLUMNS = ("table_kind", "crm_config_json")
+OBJECT_ID = re.compile(r"[a-f0-9]{40}(?:[a-f0-9]{24})?")
+IDENTITY = {f"GIT_{who}_{name}": value for who in ("AUTHOR", "COMMITTER")
+            for name, value in (("NAME", "Qorqut"), ("EMAIL", "qorqut@localhost"))}
+
+
+def children_of(table):
+    return "crm_entries" if table["table_kind"] == "crm" else "data_rows"
 
 
 def snapshot(table, children):
-    """The exact per-revision snapshot of a table, dispatched by its kind.
-
-    A general table keeps ``schema_version`` 1 with its rows, byte-for-byte what it always was (the CRM columns are not part
-    of it). A CRM carries ``schema_version`` 2, its configuration and its memberships: scoped Task references and local
-    cells only, never a copy of a Task profile, a linked email or a private discussion."""
+    """What a revision saves. For a general Table it stays as it was before there were CRM Tables."""
     if table["table_kind"] == "crm":
         return {"schema_version": 2, "table_kind": "crm", "table": table, "entries": children}
-    return {"schema_version": 1, "table": {key: value for key, value in table.items() if key not in KIND_COLUMNS}, "rows": children}
+    return {"schema_version": 1, "table": {name: value for name, value in table.items() if name not in ("table_kind", "crm_config_json")},
+            "rows": children}
+
+
+def _bytes(state):
+    return (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def _failed(message, code="versioning_failed"):
+    return DomainError(code, message)
 
 
 class TableHistory:
-    """``operations_root`` is the existing operations-root Git repository; ``project_root(project_row)`` is the
-    trusted host callable that names a project's folder. Neither is resolved from any default."""
+    """``project_root(project_row)`` is the folder of a project. ``runner`` replaces ``subprocess.run``."""
 
     def __init__(self, database, operations_root, project_root, *, runner=None):
         self.database, self.root, self.project_root = database, Path(operations_root), project_root
         self.runner = runner or subprocess.run
 
     def location(self, project_id, table_id, uow):
-        """Project tables live under their project's folder; Global tables under the operations root's files/tables."""
         if project_id is None:
-            return registered_path(self.root, GLOBAL_DIRECTORY + "/" + table_id + ".json")
-        project = uow.repository("projects").get(project_id, required=True)
-        return self.project_root(project) / "tables" / (table_id + ".json")
+            return registered_path(self.root, f"files/tables/{table_id}.json")
+        return self.project_root(uow.repository("projects").get(project_id, required=True)) / "tables" / f"{table_id}.json"
 
     def prepare(self, builder, table_id, identity, uow):
         path = self.location(builder.ctx.project_id, table_id, uow).relative_to(self.root).as_posix()
-        builder.record("table_versions", identity, None, {"id": identity, "table_id": table_id,
-            "actor_id": builder.ctx.principal_id, "operation": builder.operation, "path": path},
+        builder.record("table_versions", identity, None, {
+            "id": identity, "table_id": table_id, "actor_id": builder.ctx.principal_id, "operation": builder.operation, "path": path},
             action="capture_table_version", label="Table history snapshot")
 
-    def capture(self, ctx, table, snapshot, change, uow):
-        # Like any commit-time allocation, the prepared snapshot effect allocates its sequence at commit.
-        uow.repository("table_versions", project_id=ctx.project_id).insert({**dict(change.values),
-            "table_revision": table["revision"], "sequence": uow.next_sequence("tables"),
-            "snapshot_json": snapshot, "snapshot_hash": canonical_hash(snapshot), "created_at": utc_now()})
+    def capture(self, ctx, table, state, change, uow):
+        uow.repository("table_versions", project_id=ctx.project_id).insert({
+            **change.values, "table_revision": table["revision"], "sequence": uow.next_sequence("tables"), "snapshot_json": state,
+            "snapshot_hash": canonical_hash(state), "created_at": utc_now()})
 
     def run(self, control, arguments):
-        # BackgroundService already serializes programs across service instances.
+        """The background program: commits the version and every earlier one of its scope that is not saved yet, in order."""
+        project_id = control.project_id
+
+        def version(uow, identity):
+            return uow.repository("table_versions", project_id=project_id).get(identity, required=True)
+
         with self.database.read() as uow:
-            target = uow.repository("table_versions", project_id=control.project_id).get(arguments["version_id"], required=True)
-            pending = [row["id"] for row in uow.connection.execute(
+            wanted = version(uow, arguments["version_id"])
+            pending = [identity for identity, in uow.connection.execute(
                 "SELECT id FROM table_versions WHERE project_id IS ? AND sequence<=? AND git_commit IS NULL ORDER BY sequence",
-                (control.project_id, target["sequence"]))]
+                (project_id, wanted["sequence"]))]
         for identity in pending:
             control.check()
             with self.database.read() as uow:
-                version = uow.repository("table_versions", project_id=control.project_id).get(identity, required=True)
-            commit = self.commit(version, control)
-            # Git may already be saved after a crash. Reconciliation below recognizes its exact marker.
+                current = version(uow, identity)
+            commit = self.commit(current, control)
+            # When this is not reached, the next run finds the commit by its message.
             with self.database.transaction() as uow:
-                uow.repository("table_versions", project_id=control.project_id).update(version["id"],
-                    {"git_commit": commit, "snapshot_json": None})
-        self.project(target["table_id"], control.project_id)
+                uow.repository("table_versions", project_id=project_id).update(identity, {"git_commit": commit, "snapshot_json": None})
+        self.project(wanted["table_id"], project_id)
         with self.database.read() as uow:
-            target = uow.repository("table_versions", project_id=control.project_id).get(arguments["version_id"], required=True)
-        return ProgramResult(data={"version_id": target["id"], "commit": target["git_commit"], "ref": HISTORY_REF})
+            saved = version(uow, wanted["id"])
+        return ProgramResult(data={"version_id": saved["id"], "commit": saved["git_commit"], "ref": HISTORY_REF})
 
     def project(self, table_id, project_id):
-        # Projection follows current SQLite state, not an older queued revision.
+        """Writes the file of the Table as it is now, which can be newer than the committed version."""
         with self.database.read() as uow:
             table = uow.repository("data_tables", project_id=project_id).get(table_id, required=True)
-            children = "crm_entries" if table["table_kind"] == "crm" else "data_rows"
-            rows = [decode_row(row) for row in uow.connection.execute(
-                f"SELECT * FROM {children} WHERE project_id IS ? AND table_id=? ORDER BY id", (project_id, table_id))]
-            path = self.location(project_id, table_id, uow)
-        atomic_write(registered_path(self.root, path), self.bytes(snapshot(table, rows)))
-
-    @staticmethod
-    def bytes(snapshot):
-        return (json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+            children = uow.connection.execute(f"SELECT * FROM {children_of(table)} WHERE project_id IS ? AND table_id=? ORDER BY id",
+                                              (project_id, table_id))
+            state, path = snapshot(table, [decode_row(row) for row in children]), self.location(project_id, table_id, uow)
+        atomic_write(registered_path(self.root, path), _bytes(state))
 
     def commit(self, version, control):
-        snapshot = version["snapshot_json"]
-        if snapshot is None or canonical_hash(snapshot) != version["snapshot_hash"]:
-            raise DomainError("versioning_failed", "Pending table snapshot is missing or changed")
-        registered_path(self.root, version["path"])
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        env.update(GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Qorqut", GIT_COMMITTER_NAME="Qorqut",
-            GIT_AUTHOR_EMAIL="qorqut@localhost", GIT_COMMITTER_EMAIL="qorqut@localhost",
-            GIT_AUTHOR_DATE=version["created_at"], GIT_COMMITTER_DATE=version["created_at"])
+        """The id of the version's commit, which is made unless it exists."""
+        state, path = version["snapshot_json"], version["path"]
+        if state is None or canonical_hash(state) != version["snapshot_hash"]:
+            raise _failed("Pending table snapshot is missing or changed")
+        registered_path(self.root, path)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")} | IDENTITY | {
+            "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_DATE": version["created_at"], "GIT_COMMITTER_DATE": version["created_at"]}
 
         def git(*args, data=None, allowed=(0,)):
             control.check()
             try:
-                result = self.runner(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(self.root), *args],
-                    input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                    timeout=min(30, control.remaining_seconds()))
+                done = self.runner(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(self.root), *args],
+                                   input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                   timeout=min(30, control.remaining_seconds()))
             except (OSError, subprocess.TimeoutExpired) as exc:
-                raise DomainError("versioning_failed", "Git did not complete; the pending snapshot is retained") from exc
-            if result.returncode not in allowed:
-                raise DomainError("versioning_failed", "Git failed; the pending snapshot is retained")
-            return result.stdout.decode().strip()
+                raise _failed("Git did not complete; the pending snapshot is retained") from exc
+            if done.returncode not in allowed:
+                raise _failed("Git failed; the pending snapshot is retained")
+            return done.stdout.decode().strip()
 
-        def oid(value):
+        def object_id(value):
             if not OBJECT_ID.fullmatch(value):
-                raise DomainError("versioning_failed", "Git returned an invalid commit or tree")
+                raise _failed("Git returned an invalid commit or tree")
             return value
 
         if Path(git("rev-parse", "--show-toplevel")) != self.root:
-            raise DomainError("versioning_unavailable", "Tables require the existing operations-root Git repository")
-        if "branch " + HISTORY_REF in git("worktree", "list", "--porcelain", "-z").split("\0"):
-            raise DomainError("versioning_unavailable", "Table history must not be checked out")
-        current = git("rev-parse", "--verify", HISTORY_REF, allowed=(0, 128)) or None
-        marker = "Qorqut table version " + version["id"]
-        if current:
-            oid(current)
-            # A process can stop after updating Git but before saving its SQLite receipt.
-            found = git("log", "--format=%H", "--fixed-strings", "--grep=" + marker, "-1", current)
+            raise _failed("Tables require the existing operations-root Git repository", "versioning_unavailable")
+        if f"branch {HISTORY_REF}" in git("worktree", "list", "--porcelain", "-z").split("\0"):
+            raise _failed("Table history must not be checked out", "versioning_unavailable")
+        parent, marker = git("rev-parse", "--verify", HISTORY_REF, allowed=(0, 128)), f"Qorqut table version {version['id']}"
+        if parent:
+            found = git("log", "--format=%H", "--fixed-strings", f"--grep={marker}", "-1", object_id(parent))
             if found:
-                saved = git("show", oid(found) + ":" + version["path"])
-                if canonical_hash(json.loads(saved)) != version["snapshot_hash"]:
-                    raise DomainError("versioning_failed", "Existing version marker has different table bytes")
+                if canonical_hash(json.loads(git("show", f"{object_id(found)}:{path}"))) != version["snapshot_hash"]:
+                    raise _failed("Existing version marker has different table bytes")
                 return found
-        with private_files.temporary_folder(prefix="qorqut-table-index-") as temporary:
-            env["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
-            git("read-tree", current) if current else git("read-tree", "--empty")
-            blob = oid(git("hash-object", "-w", "--stdin", data=self.bytes(snapshot)))
-            git("update-index", "--add", "--cacheinfo", "100644", blob, version["path"])
-            tree = oid(git("write-tree"))
-            message = f"{marker}\n\n{version['operation']} by {version['actor_id']}\nTable {version['table_id']} revision {version['table_revision']}\n"
-            commit = oid(git("commit-tree", tree, *(["-p", current] if current else []), data=message.encode()))
-            git("update-ref", HISTORY_REF, commit, current or "0" * len(commit))
-            return commit
+        with private_files.temporary_folder(prefix="qorqut-table-index-") as folder:
+            env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
+            git("read-tree", parent or "--empty")
+            blob = object_id(git("hash-object", "-w", "--stdin", data=_bytes(state)))
+            git("update-index", "--add", "--cacheinfo", "100644", blob, path)
+            message = (f"{marker}\n\n{version['operation']} by {version['actor_id']}\n"
+                       f"Table {version['table_id']} revision {version['table_revision']}\n")
+            commit = object_id(git("commit-tree", object_id(git("write-tree")), *(("-p", parent) if parent else ()), data=message.encode()))
+            git("update-ref", HISTORY_REF, commit, parent or "0" * len(commit))
+        return commit

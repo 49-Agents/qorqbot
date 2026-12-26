@@ -16,7 +16,7 @@ from qorqut.storage import backup_notices
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, InvocationOptions, PreparedChange, ResourceRef, new_id, plain
 from qorqut_operations.document_history.text import EXTERNAL_AUTHOR
-from qorqut_operations.signoffs import service as signoffs
+from qorqut_operations.signoffs import applying
 from qorqut_operations.storage import quiescence, receipts
 from qorqut_operations.storage.executor import PreparedFileExecutor
 
@@ -108,7 +108,7 @@ class DirectChange(Case):
         for error in (DomainError("storage_error", "Operational storage failed"), RuntimeError("synthetic")):
             with self.subTest(repr(error)):
                 tried = mock.Mock(side_effect=error)
-                with mock.patch.object(signoffs, "FILE_RECOVERY_INTERVAL", 0.05), mock.patch.object(PreparedFileExecutor, "resume", tried):
+                with mock.patch.object(applying, "FILE_RECOVERY_INTERVAL", 0.05), mock.patch.object(PreparedFileExecutor, "resume", tried):
                     runtime = self.restart(runtime)
                     self.assertIsNone(self.refused(runtime))        # it has started, and works
                     for _ in range(3):                              # passes of the running worker
@@ -233,7 +233,7 @@ class ApprovedChange(Case):
         runtime = self.serve()
         identity = self.half_done(runtime)
         held = self.claims()
-        with mock.patch.object(signoffs, "stays_inside", return_value=False), \
+        with mock.patch.object(applying, "stays_inside", return_value=False), \
                 mock.patch.object(quiescence, "stays_inside", return_value=False):
             runtime = self.restart(runtime)
             self.assertEqual((self.state(identity), self.claims()), ("failed", held))

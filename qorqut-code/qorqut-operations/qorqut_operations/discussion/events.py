@@ -1,68 +1,42 @@
-"""The one writer of inbox events and their deliveries for Operations-owned records.
-
-An event is the immutable fact that something happened to a record; a delivery addresses it to one registered agent.
-Each delivery is either *required* (a responsibility or a mandatory route: assignees, assignment targets, owners of
-dependent work, the owner-task coordinator, a coordinator notice) or *optional* (a follower of a discussion). The
-two sets are independent: an optional follower who has unfollowed never receives optional deliveries, and no follow
-state ever removes a required one. The acting principal is never woken by its own change, exactly as in v1.
-
-Recipient eligibility: only an active global agent is addressed, in Global when it holds a global capability and in
-every active project.
-The writer runs inside the caller's write transaction; a failure rolls the record and its notifications back
-together."""
-
 from __future__ import annotations
 
 from collections.abc import Iterable
 import json
 
-from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut_operations.global_agents import global_profile
+from qorqut_operations.project_lifecycle import active_project_ids
 
 SUMMARY_LIMIT = 500
 
 
 def eligible_agents(uow, project_id, agents: Iterable[str]) -> set[str]:
-    """The registered agents that may currently be addressed about a record of this namespace.
-
-    Only an active global agent is addressable: in Global with a global capability, and in every active project."""
-    active, projects = set(), None
-    for agent in sorted({a for a in agents if a}):
-        found = global_profile(uow.connection, agent)
-        if found is None:
-            continue
-        if project_id is None:
-            allowed = bool(found["profile"]["scope"].get("global_capabilities"))
-        else:
-            projects = active_project_ids(uow.connection) if projects is None else projects
-            allowed = project_id in projects
-        if allowed:
-            active.add(agent)
-    return active
+    """Those of ``agents`` that may be told about a record of the project, or of Global for None."""
+    found = {agent: global_profile(uow.connection, agent) for agent in {*agents} if agent}
+    current = {agent: entry["profile"]["scope"] for agent, entry in found.items() if entry}
+    if project_id is None:
+        return {agent for agent, scope in current.items() if scope.get("global_capabilities")}
+    return {*current} if current and project_id in active_project_ids(uow.connection) else set()
 
 
 def emit_event(uow, *, project_id, source_type: str, source_id: str, source_revision, actor_id, event_type: str,
                summary: str, required: Iterable[str] = (), optional: Iterable[str] = (), visibility=None) -> int | None:
-    """Write one event and its deliveries; returns the event id, or None when nobody is eligible to receive it.
-
-    ``required`` and ``optional`` are principal ids. A principal in both sets is delivered once, as required."""
+    """The id of the new event, or None when nobody receives it. ``required`` are principals it concerns by duty, ``optional``
+    those who follow the record; the actor is never told of its own change."""
     uow.require_write()
-    if not isinstance(source_type, str) or not source_type or not isinstance(source_id, str) or not source_id:
+    if not all(isinstance(name, str) and name for name in (source_type, source_id)):
         raise DomainError("validation_error", "An event names its source record")
     if not isinstance(event_type, str) or not event_type:
         raise DomainError("validation_error", "An event has a type")
-    mandatory = set(required) - {actor_id}
-    discretionary = set(optional) - {actor_id} - mandatory
-    recipients = eligible_agents(uow, project_id, mandatory | discretionary)
-    if not recipients:
+    required = {*required}
+    agents = sorted(eligible_agents(uow, project_id, (required | {*optional}) - {actor_id}))
+    if not agents:
         return None
-    cursor = uow.connection.execute(
+    event_id = uow.connection.execute(
         "INSERT INTO inbox_events(project_id,source_type,source_id,source_revision,actor_id,event_type,summary,"
         "visibility_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
         (project_id, source_type, source_id, source_revision, actor_id, event_type,
-         " ".join(str(summary).split())[:SUMMARY_LIMIT] or source_type, json.dumps(visibility or {}, sort_keys=True), utc_now()))
-    uow.connection.executemany(
-        "INSERT INTO inbox_deliveries(agent_id,event_id,required) VALUES(?,?,?)",
-        [(agent, cursor.lastrowid, int(agent in mandatory)) for agent in sorted(recipients)])
-    return cursor.lastrowid
+         " ".join(str(summary).split())[:SUMMARY_LIMIT] or source_type, json.dumps(visibility or {}, sort_keys=True), utc_now())).lastrowid
+    uow.connection.executemany("INSERT INTO inbox_deliveries(agent_id,event_id,required) VALUES(?,?,?)",
+                               [(agent, event_id, int(agent in required)) for agent in agents])
+    return event_id

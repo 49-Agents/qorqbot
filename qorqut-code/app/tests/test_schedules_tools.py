@@ -309,8 +309,8 @@ class SchedulesToolsTests(RunCase):
         }, ctx=self.lead_ctx)
         self.assertEqual(staged_wf.status, "signoff_required")
         wf_card = self._signoffs("internal_change")[-1]
-        cat = self.layer.catalog._load()
-        pkg_rev = package_revision(cat.source.files, cat.packages["run-flows"].dir)
+        with self.layer.catalog._reading() as cat:
+            pkg_rev = package_revision(cat.source.files, cat.packages["run-flows"].dir)
         self.layer.authoring.remove_package(
             {"actor_id": "tests", "actor_kind": "host", "reason": "remove workflow"}, "run-flows", pkg_rev,
         )

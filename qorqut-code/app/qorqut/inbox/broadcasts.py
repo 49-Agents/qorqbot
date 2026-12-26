@@ -61,15 +61,6 @@ class BroadcastDispatcher:
     def tick(self):
         return self.engine.tick()
 
-    def _tick(self):
-        return self.engine._tick()
-
-    def _delivery_context(self, payload, delivery, uow):
-        return self.engine._delivery_context(payload, delivery, uow)
-
-    def _deliver(self, broadcast_id, occurrence):
-        return self.engine._deliver(broadcast_id, occurrence)
-
     def _loop(self):
         import logging
         logger = logging.getLogger(__name__)

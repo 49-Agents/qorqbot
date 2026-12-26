@@ -1,555 +1,367 @@
-"""Application executor and trusted external-task associations."""
 from __future__ import annotations
 
 import json
-import hashlib
 import os
+from itertools import combinations
 from pathlib import Path
-from uuid import uuid4
-from functools import wraps
-import inspect
 
-from ..errors import AgenticError, NotFoundError
+from ..errors import NotFoundError
 from ..files import split_path
-from ..history import GitRunner
-from ..util import check_operation_id
-from . import validation as v
-from .appstate import ApplicationState, _application
-from .records import canonical, mutate
-from .runs import admitted_run
+from ..layout import require_editable
+from ..util import check_operation_id, ensure, loads
+from .appstate import (ApplicationState, application_row, events, is_held, is_settled, last_run, live_delta, plan_row,
+                       uncertain_precheck, unresolved_need)
+from .checks import CheckExecutor, requirements_met
 from .publication import PublicationExecutor
-from .checks import CheckExecutor
+from .records import array, canonical, is_reserved, must, mutate, number, obj, one, saved_record, text, uuid, valid
+from .repository import git_for, is_at, is_real
 from .satisfaction import SatisfactionExecutor
+from .support import request_keys
 
 
-_UNSET = object()
-
-
-def _guarded_association(fn):
-    @wraps(fn)
-    def guarded(self, application_id, *args, **kwargs):
-        self._configured()
-        with self.ctx.store.lock(exclusive=True):
-            bound = inspect.signature(fn).bind(self, application_id, *args, **kwargs)
-            payload = {k: value for k, value in bound.arguments.items() if k not in ('self', 'operation_id')}
-            fingerprint = self._fingerprint('applications.' + fn.__name__, payload, bound.arguments['operation_id'])
-            with self.ctx.store.reader() as conn:
-                saved = self._saved(conn, bound.arguments['operation_id'], fingerprint)
-                if saved:
-                    return saved
-            self.ctx.require_no_check_mutation()
-            self.ctx.require_no_recovery()
-            with self.ctx.store.reader() as conn:
-                for row in conn.execute('SELECT result FROM overseer_operations'):
-                    item = json.loads(row['result'])
-                    if item.get('_state') == 'check_running' and item.get('application_id') == application_id:
-                        raise AgenticError('a check has unresolved effects', code='invalid_transition')
-            return fn(self, application_id, *args, **kwargs)
-    return guarded
+def _not_executable(ok, message, **details):
+    must(ok, "owner_input_required", message, reason="plan_not_executable", **details)
 
 
 class Applications(SatisfactionExecutor, CheckExecutor, PublicationExecutor, ApplicationState):
     def __init__(self, ctx):
         super().__init__(ctx)
-        self._worktrees_root = self._states_root = None
-        self._external_task_gateway = None
+        self._worktrees_root = self._states_root = self._external_task_gateway = None
 
     def configure_runtime(self, *, worktrees_root, states_root, external_task_gateway, satisfaction_gateway=None):
+        """The gateways are the host's; either may be ``None``."""
         self.ctx.require_no_check_mutation()
         roots = []
-        for name, supplied in (("worktrees_root", worktrees_root), ("states_root", states_root)):
-            if not isinstance(supplied, (str, os.PathLike)) or not os.path.isabs(supplied):
-                v.invalid(name, 'must be an absolute path')
-            path = Path(os.path.abspath(supplied))
-            if Path(os.path.realpath(path)) != path:
-                v.invalid(name, 'must not contain symlinks')
-            roots.append(path)
-        all_roots = roots + [self.ctx.root, self.ctx.store.state_dir.resolve()]
-        for i, first in enumerate(all_roots):
-            for second in all_roots[i + 1:]:
-                if first == second or first in second.parents or second in first.parents:
-                    v.invalid('runtime roots', 'must be disjoint')
+        for name, given in (("worktrees_root", worktrees_root), ("states_root", states_root)):
+            valid(isinstance(given, (str, os.PathLike)) and os.path.isabs(given), name, "must be an absolute path")
+            roots.append(Path(os.path.abspath(given)))
+            valid(is_real(roots[-1]), name, "must not contain symlinks")
+        valid(not any(first == second or first in second.parents or second in first.parents for first, second in combinations(
+            [*roots, self.ctx.root, self.ctx.store.state_dir.resolve()], 2)), "runtime roots", "must be disjoint")
         self._worktrees_root, self._states_root = roots
         self._external_task_gateway = external_task_gateway
         self.ctx.satisfaction_gateway = satisfaction_gateway
         return self
 
-    def _current(self, conn, application_id, expected_revision, *, agreement=True):
-        v.uuid(application_id, 'application_id')
-        if type(expected_revision) is not int or expected_revision < 1:
-            v.invalid('expected_revision')
-        app = conn.execute('SELECT * FROM delta_applications WHERE id=?', (application_id,)).fetchone()
-        if app is None:
-            raise NotFoundError('application not found')
-        if app['revision'] != expected_revision:
-            raise AgenticError('application revision changed', code='stale_revision')
-        delta = conn.execute('SELECT * FROM deltas WHERE id=?', (app['delta_id'],)).fetchone()
-        run = conn.execute('SELECT control,completed_at,cancelled_at FROM runs WHERE run_id=?', (app['run_id'],)).fetchone()
-        if (delta is None or delta['decision'] != 'accepted' or delta['current_revision'] != app['accepted_revision']
-            or delta['accepted_revision'] != app['accepted_revision'] or not app['run_id']
-            or admitted_run(conn, app['run_id'], 'application') is None or run is None or run['control'] != 'running'
-            or run['completed_at'] or run['cancelled_at']):
-            raise AgenticError('current accepted application and running admitted workflow required', code='owner_input_required')
-        plan_row = conn.execute('SELECT record FROM overseer_plan_revisions WHERE application_id=? AND revision=?',
-                                (application_id, app['plan_revision'])).fetchone()
-        if plan_row is None or (agreement and not app['agreement_ref']):
-            raise AgenticError('agreed plan required', code='owner_input_required')
-        plan = json.loads(plan_row['record'])
-        if plan['delta_revision'] != app['accepted_revision']:
-            raise AgenticError('plan is stale', code='stale_revision')
+    def _configured(self):
+        must(self._worktrees_root and self._states_root, "owner_input_required", "application runtime is not configured")
+        must(is_real(self._worktrees_root, self._states_root), "invalid_state_path", "runtime root contains a symlink")
+
+    def _current(self, conn, application_id, expected_revision):
+        """The application and its agreed plan, refused unless both and the run behind them stand."""
+        uuid(application_id, "application_id")
+        number(expected_revision, "expected_revision")
+        app = application_row(conn, application_id)
+        must(app["revision"] == expected_revision, "stale_revision", "application revision changed")
+        delta = live_delta(conn, app)
+        must(delta and delta["current_revision"] == app["accepted_revision"], "owner_input_required",
+             "current accepted application and running admitted workflow required")
+        plan = plan_row(conn, application_id, app["plan_revision"])
+        must(plan and app["agreement_ref"], "owner_input_required", "agreed plan required")
+        plan = json.loads(plan["record"])
+        must(plan["delta_revision"] == app["accepted_revision"], "stale_revision", "plan is stale")
         return app, plan
 
-    def _unresolved_need(self, conn, application_id):
-        for row in conn.execute('SELECT record FROM overseer_application_events WHERE application_id=? ORDER BY rowid DESC', (application_id,)):
-            record = json.loads(row['record'])
-            need = record.get('required_input')
-            if not need:
-                continue
-            resolved = False
-            for response in conn.execute('SELECT i.record AS binding, r.result FROM overseer_inputs i JOIN overseer_owner_responses r ON r.binding_id=i.id'):
-                binding, result = json.loads(response['binding']), json.loads(response['result'])
-                if binding['request_key'] == need['request_key']:
-                    resolution = conn.execute('SELECT response_key FROM overseer_input_resolutions WHERE input_id=?', (binding['id'],)).fetchone()
-                    if resolution:
-                        replacement = conn.execute('SELECT result FROM overseer_owner_responses WHERE response_key=?', (resolution['response_key'],)).fetchone()
-                        if replacement:
-                            result = json.loads(replacement['result'])
-                    if result['status'] == 'applied' and ((need['purpose'] == 'failure' and result['action'] in ('retry_checks', 'repair')) or (need['purpose'] == 'clarify' and result['action'] == 'clarify')):
-                        resolved = True
-                        break
-            if not resolved:
-                return need
-        return None
-
-    def publication_checks_passed(self, application_id, change_id):
-        """Use the same commit, tree and reconciliation checks as application completion."""
-        with self.ctx.store.reader() as conn:
-            app = conn.execute('SELECT * FROM delta_applications WHERE id=?', (application_id,)).fetchone()
-            if not app or not app['merge'] or json.loads(app['merge'])['change_id'] != change_id:
-                return False
-            row = conn.execute('SELECT record FROM overseer_plan_revisions WHERE application_id=? AND revision=?',
-                               (application_id, app['plan_revision'])).fetchone()
-            return bool(row and self._post_merge_checks_passed(conn, app, json.loads(row['record'])))
-
-    def _post_merge_checks_passed(self, conn, app, plan):
-        merge = json.loads(app['merge']) if app['merge'] else None
-        definitions = {check['id']: check['kind'] for check in plan['checks'] if check['phase'] == 'post_merge'}
-        if not merge or not definitions:
-            return False
-        publication = conn.execute("SELECT candidate_tree FROM overseer_publications WHERE application_id=? AND change_id=? AND candidate_commit=? AND stage IN ('merged','complete')",
-                                   (app['id'], merge.get('change_id'), merge.get('merged_commit'))).fetchone()
-        if not publication:
-            return False
-        events = [(row['id'], json.loads(row['record'])) for row in conn.execute(
-            'SELECT id,record FROM overseer_application_events WHERE application_id=? ORDER BY rowid DESC', (app['id'],))]
-        run = None
-        for event_id, event in events:
-            candidate = event.get('check_run', {})
-            if (event.get('type') == 'check_run' and candidate.get('phase') == 'post_merge'
-                and candidate.get('plan_revision') == app['plan_revision']
-                and candidate.get('checked_commit') == merge.get('merged_commit')):
-                if candidate.get('id') != event_id:
-                    return False
-                run = candidate
-                break
-        if not run or run.get('checked_tree') != publication['candidate_tree']:
-            return False
-        if run.get('state') == 'uncertain':
-            original_id = run.get('id')
-            run = next((event['check_run'] for event_id, event in events
-                        if event.get('type') == 'check_run_reconciliation'
-                        and event.get('reconciles_check_run_id') == original_id
-                        and event.get('check_run', {}).get('id') == event_id), None)
-        if (not run or run.get('state') != 'passed' or run.get('phase') != 'post_merge'
-            or run.get('plan_revision') != app['plan_revision']
-            or run.get('checked_commit') != merge.get('merged_commit')
-            or run.get('checked_tree') != publication['candidate_tree']):
-            return False
-        receipts = run.get('receipts')
-        if not isinstance(receipts, list) or len(receipts) != len(definitions):
-            return False
-        ids = [receipt.get('check_id') for receipt in receipts if isinstance(receipt, dict)]
-        return (len(ids) == len(definitions) and all(isinstance(item, str) for item in ids)
-                and len(set(ids)) == len(ids) and set(ids) == set(definitions)
-                and all(receipt.get('kind') == definitions[receipt['check_id']]
-                        and receipt.get('outcome') == 'passed' and receipt.get('finished_at') is not None
-                        for receipt in receipts))
-
-    def _uncertain_precheck(self, conn, application_id):
-        events = [json.loads(row['record']) for row in conn.execute(
-            'SELECT record FROM overseer_application_events WHERE application_id=? ORDER BY rowid', (application_id,))]
-        for item in events:
-            check = item.get('check_run', {})
-            if item.get('type') != 'check_run' or check.get('phase') != 'pre_merge' or check.get('state') != 'uncertain':
-                continue
-            disposition = any(e.get('check_run_id') == check['id'] and (e.get('type') == 'owner_authorized_replan' or (e.get('type') == 'check_receipts_reconciled' and e.get('effective_passed'))) for e in events)
-            consumed = any(e.get('previous_check_run_id') == check['id'] and e.get('type') == 'retry_consumed' for e in events)
-            if not disposition and not consumed:
-                return True
-        return False
-
-    def _event(self, conn, application_id, record):
-        conn.execute('INSERT INTO overseer_application_events VALUES (?,?,?,?)',
-                     (str(uuid4()), application_id, canonical(record), self.ctx.now()))
-
-    def _result(self, conn, application_id, *, execution=_UNSET, check_run=None, required_input=None):
-        app = conn.execute('SELECT * FROM delta_applications WHERE id=?', (application_id,)).fetchone()
-        if execution is _UNSET:
-            execution = self._last_execution(conn, application_id, app['plan_revision']) if app['plan_revision'] else None
-        return {'application': _application(app), 'execution': execution,
-                'check_run': check_run, 'required_input': required_input}
-
-    def _configured(self):
-        if self._worktrees_root is None or self._states_root is None:
-            raise AgenticError('application runtime is not configured', code='owner_input_required')
-        for path in (self._worktrees_root, self._states_root):
-            if Path(os.path.realpath(path)) != path:
-                raise AgenticError('runtime root contains a symlink', code='invalid_state_path')
+    def _draft(self, application_id, revision):
+        plan = f"plan-{revision}"
+        return {"worktree_path": str(self._worktrees_root / application_id / plan / "worktree"),
+                "state_path": str(self._states_root / application_id / plan), "branch": f"overseer/{application_id}/{plan}"}
 
     def _validate_execution(self, execution):
-        app_id, revision = execution['application_id'], execution['plan_revision']
-        v.uuid(app_id, 'application_id')
-        if type(revision) is not int or revision < 1:
-            v.invalid('plan_revision')
-        worktree = self._worktrees_root / app_id / f'plan-{revision}' / 'worktree'
-        state = self._states_root / app_id / f'plan-{revision}'
-        if (execution['worktree_path'] != str(worktree) or execution['state_path'] != str(state)
-            or execution['branch'] != f'overseer/{app_id}/plan-{revision}'
-            or Path(os.path.realpath(worktree)) != worktree or Path(os.path.realpath(state)) != state):
-            raise AgenticError('draft ownership does not match runtime configuration', code='publication_recovery_required')
+        uuid(execution["application_id"], "application_id")
+        number(execution["plan_revision"], "plan_revision")
+        draft = self._draft(execution["application_id"], execution["plan_revision"])
+        must(all(execution[name] == value for name, value in draft.items())
+             and is_real(Path(draft["worktree_path"]), Path(draft["state_path"])), "publication_recovery_required",
+             "draft ownership does not match runtime configuration")
 
-    def _executable_plan(self, plan):
-        from ..layout import require_editable
-        require_editable(change["path"] for change in plan["changes"] if change.get("path"))
+    @staticmethod
+    def _executable_plan(plan):
+        changes = plan["changes"]
+        require_editable(change["path"] for change in changes if change.get("path"))
         seen = set()
-        for change in plan['changes']:
-            path = change.get('path')
-            if not path:
-                raise AgenticError('plan has unresolved local targets', code='owner_input_required',
-                                   details={'reason': 'plan_not_executable'})
+        for change in changes:
+            path = change.get("path")
+            _not_executable(path, "plan has unresolved local targets")
             split_path(path)
-            if path in seen:
-                raise AgenticError('plan repeats a local path', code='owner_input_required',
-                                   details={'reason': 'plan_not_executable', 'path': path})
+            _not_executable(path not in seen, "plan repeats a local path", path=path)
             seen.add(path)
-            expected = change['expected_sha256']
-            if change['action'] != 'create' and plan['base']['resource_hashes'].get(path) != expected:
-                raise AgenticError('plan lacks the agreed base hash', code='owner_input_required',
-                                   details={'reason': 'plan_not_executable', 'path': path})
-        if plan['changes'] and not any(c['phase'] == 'post_merge' for c in plan['checks']):
-            raise AgenticError('local changes require a post-merge check', code='owner_input_required',
-                               details={'reason': 'plan_not_executable'})
+            _not_executable(change["action"] == "create" or plan["base"]["resource_hashes"].get(path) == change[
+                "expected_sha256"], "plan lacks the agreed base hash", path=path)
+        _not_executable(not changes or any(check["phase"] == "post_merge" for check in plan["checks"]),
+                        "local changes require a post-merge check")
+
+    def publication_checks_passed(self, application_id, change_id):
+        with self.ctx.store.reader() as conn:
+            app = one(conn, "SELECT * FROM delta_applications WHERE id=? AND json_extract(merge, '$.change_id')=?",
+                      application_id, change_id)
+            plan = app and plan_row(conn, application_id, app["plan_revision"])
+            return bool(plan and self._passed_post_merge(conn, app, json.loads(plan["record"])))
+
+    @staticmethod
+    def _passed_post_merge(conn, app, plan):
+        """Whether the newest checks of the merged commit passed, judged by the saved records alone."""
+        def is_own(run):  # a check run counts only under its own event ID
+            return (saved_record(conn, "overseer_application_events", run.get("id")) or {}).get("check_run") == run
+
+        merge = loads(app["merge"])
+        expected = [[check["id"], check["kind"]] for check in plan["checks"] if check["phase"] == "post_merge"]
+        if not merge or not expected:
+            return False
+        commit = merge.get("merged_commit")
+        publication = one(conn, "SELECT candidate_tree FROM overseer_publications WHERE application_id=? AND change_id=? AND "
+                          "candidate_commit=? AND stage IN ('merged','complete')", app["id"], merge.get("change_id"), commit)
+        wanted = {"phase": "post_merge", "plan_revision": app["plan_revision"], "checked_commit": commit}
+        history = events(conn, app["id"])
+        run = last_run(history, **wanted)
+        if not publication or not run or not is_own(run) or run.get("checked_tree") != publication["candidate_tree"]:
+            return False
+        if run.get("state") == "uncertain":
+            run = next((event["check_run"] for event in reversed(history) if event.get("type") == "check_run_reconciliation"
+                        and event.get("reconciles_check_run_id") == run["id"] and is_own(event["check_run"])), {})
+        receipts = run.get("receipts")
+        wanted |= {"state": "passed", "checked_tree": publication["candidate_tree"]}
+        return (all(run.get(name) == value for name, value in wanted.items()) and isinstance(receipts, list)
+                and all(isinstance(receipt, dict) and receipt.get("outcome") == "passed"
+                        and receipt.get("finished_at") is not None for receipt in receipts)
+                and sorted(([receipt.get("check_id"), receipt.get("kind")] for receipt in receipts), key=str)
+                == sorted(expected, key=str))
 
     def prepare(self, application_id, *, expected_revision, operation_id):
+        """Makes the draft: a worktree with a branch and a layer of its own. A plan without local changes needs none."""
         check_operation_id(operation_id)
-        if operation_id.lower().startswith('run:'):
-            v.invalid('operation_id')
+        valid(not is_reserved(operation_id), "operation_id")
         self._configured()
-        fingerprint = hashlib.sha256(canonical({'operation': 'applications.prepare',
-            'payload': {'application_id': application_id, 'expected_revision': expected_revision}}).encode()).hexdigest()
-        with self.ctx.store.reader() as conn:
-            old = conn.execute('SELECT fingerprint,result FROM overseer_operations WHERE operation_id=?', (operation_id,)).fetchone()
-            if old:
-                if old['fingerprint'] != fingerprint:
-                    raise AgenticError('operation ID was used for different input', code='operation_conflict')
-                saved = json.loads(old['result'])
-                if saved.get('_state') != 'prepare_reserved':
-                    execution = saved.get('execution')
-                    if execution is not None:
-                        self._validate_execution(execution)
-                    return saved
-            self.ctx.require_no_check_mutation()
+        name = "applications.prepare"
+        payload = {"application_id": application_id, "expected_revision": expected_revision}
+
+        def ready(conn):
             app, plan = self._current(conn, application_id, expected_revision)
-        if not plan['changes']:
-            return self._prepare_external(application_id, expected_revision=expected_revision, operation_id=operation_id)
-        self._executable_plan(plan)
-        from ..layer import AgenticLayer
-        with self.ctx.store.lock(exclusive=True):
-            self.ctx.require_no_recovery()
-            self._configured()
-            git = GitRunner(self.ctx.git_executable, self.ctx.root, self.ctx.store.scratch_dir / 'git-home')
+            must(app["phase"] == "planning", "invalid_transition", "application is not planning")
+            must(not is_held(conn, app), "owner_input_required", "application has an unresolved owner input")
+            return app, plan
+
+        def start_external(conn):
+            app, plan = ready(conn)
+            _not_executable(any(item["required_for_completion"] for item in plan["external_requirements"]),
+                            "owner-confirmed satisfied closure required")
+            self._update(conn, application_id, "phase='working'")
+            self._event(conn, application_id, {"type": "external_work_started", "plan_revision": app["plan_revision"]})
+            return self._standing(conn, app)
+
+        with self._claim(name, payload, operation_id, any_state=True) as saved:
+            if saved and saved.get("_state") != "prepare_reserved":
+                return self._replay(saved)
             with self.ctx.store.reader() as conn:
-                old = conn.execute('SELECT fingerprint,result FROM overseer_operations WHERE operation_id=?', (operation_id,)).fetchone()
-                if old and old['fingerprint'] != fingerprint:
-                    raise AgenticError('operation ID was used for different input', code='operation_conflict')
-                if old:
-                    reservation = json.loads(old['result'])
-                    if reservation.get('_state') != 'prepare_reserved':
-                        return reservation
-                app, plan = self._current(conn, application_id, expected_revision)
-                if app['phase'] != 'planning':
-                    raise AgenticError('application is not planning', code='invalid_transition')
-                from .support import blocking_inputs
-                if app['waiting_input_ref'] or self._unresolved_need(conn, application_id) or blocking_inputs(conn, app['delta_id']):
-                    raise AgenticError('application has an unresolved owner input', code='owner_input_required')
-            if not old:
-                self._executable_plan(plan)
-                if git.text(['rev-parse', '--verify', 'HEAD^{commit}']).strip() != plan['base']['commit'] or git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout:
-                    raise AgenticError('active tree is dirty or no longer at the agreed base', code='active_tree_changed')
-                for change in plan['changes']:
-                    path = change['path']
-                    kind = self.ctx.tree.kind(path)
-                    actual = self.ctx.tree.digest(path).sha256 if kind == 'file' else None
-                    if kind not in ('file', 'missing') or actual != change['expected_sha256']:
-                        raise AgenticError('agreed file changed', code='active_tree_changed', details={'path': path})
-                n = app['plan_revision']
-                worktree = self._worktrees_root / application_id / f'plan-{n}' / 'worktree'
-                state = self._states_root / application_id / f'plan-{n}'
-                branch = f'overseer/{application_id}/plan-{n}'
-                if worktree.exists() or state.exists() or git.run(['show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], check=False).returncode == 0:
-                    raise AgenticError('draft paths or branch already exist', code='operation_conflict')
-                execution = {'application_id': application_id, 'plan_revision': n, 'worktree_path': str(worktree),
-                             'state_path': str(state), 'branch': branch, 'base_commit': plan['base']['commit'],
-                             'integration_base': None, 'candidate_commit': None, 'candidate_tree': None,
-                             'change_id': None, 'stage': 'creating'}
-                reservation = {'_state': 'prepare_reserved', 'execution': execution}
+                _, plan = self._current(conn, application_id, expected_revision)
+            if not plan["changes"]:
+                return mutate(self.ctx, operation_id, name, payload, start_external)
+            self._executable_plan(plan)
+            self.ctx.require_no_recovery()
+            git = git_for(self.ctx)
+            with self.ctx.store.reader() as conn:
+                app, plan = ready(conn)
+            if not saved:
+                saved = {"_state": "prepare_reserved", "execution": self._plan_draft(git, app, plan)}
                 with self.ctx.store.transaction() as conn:
                     self._current(conn, application_id, expected_revision)
-                    conn.execute('INSERT INTO overseer_operations VALUES (?,?,?,?)',
-                                 (operation_id, fingerprint, canonical(reservation), self.ctx.now()))
-                    self._event(conn, application_id, {'type': 'prepare_intent', 'operation_id': operation_id, 'execution': execution})
-            execution = reservation['execution']
-            if (git.text(['rev-parse', '--verify', 'HEAD^{commit}']).strip() != execution['base_commit']
-                or git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout):
-                raise AgenticError('active tree changed during draft preparation', code='active_tree_changed')
-            worktree, state = Path(execution['worktree_path']), Path(execution['state_path'])
-            if (worktree != self._worktrees_root / application_id / f"plan-{execution['plan_revision']}" / 'worktree'
-                or state != self._states_root / application_id / f"plan-{execution['plan_revision']}"
-                or Path(os.path.realpath(worktree)) != worktree or Path(os.path.realpath(state)) != state):
-                raise AgenticError('draft ownership does not match runtime configuration', code='publication_recovery_required')
-            worktree.parent.mkdir(parents=True, exist_ok=True)
-            state.parent.mkdir(parents=True, exist_ok=True)
-            if not worktree.exists():
-                git.run(['worktree', 'add', '-b', execution['branch'], str(worktree), execution['base_commit']])
-                self.ctx.hook('overseer_after_worktree_add', application_id=application_id)
-            draft_git = GitRunner(self.ctx.git_executable, worktree, state / 'scratch' / 'git-home')
-            if (Path(draft_git.text(['rev-parse', '--show-toplevel']).strip()) != worktree
-                or draft_git.text(['symbolic-ref', '--short', 'HEAD']).strip() != execution['branch']
-                or draft_git.text(['rev-parse', 'HEAD^{commit}']).strip() != execution['base_commit']
-                or draft_git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout):
-                raise AgenticError('draft worktree ownership changed', code='publication_recovery_required')
-            from ..store import Store
-            if Store(state).exists():
-                AgenticLayer.open(worktree, state, git_executable=self.ctx.git_executable)
-            else:
-                AgenticLayer.initialize(worktree, state, git_executable=self.ctx.git_executable,
-                                        runtimes=self.ctx.runtimes, clock=self.ctx.clock,
-                                        attribution_source=self.ctx.attribution_source)
-            self.ctx.hook('overseer_after_draft_initialize', application_id=application_id)
-            if (git.text(['rev-parse', '--verify', 'HEAD^{commit}']).strip() != execution['base_commit']
-                or git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout):
-                raise AgenticError('active tree changed during draft preparation', code='active_tree_changed')
+                    self._reserve(conn, name, payload, operation_id, saved)
+                    self._event(conn, application_id, {
+                        "type": "prepare_intent", "operation_id": operation_id, "execution": saved["execution"]})
+            execution = saved["execution"]
+
+            def unchanged():
+                must(is_at(git, execution["base_commit"]), "active_tree_changed",
+                     "active tree changed during draft preparation")
+
+            unchanged()
+            self._validate_execution(execution)
+            self._make_draft(git, application_id, execution)
+            unchanged()
             with self.ctx.store.transaction() as conn:
-                app, plan = self._current(conn, application_id, expected_revision)
-                if app['phase'] != 'planning':
-                    raise AgenticError('application changed while preparing', code='stale_revision')
-                execution['stage'] = 'working'
-                conn.execute("UPDATE delta_applications SET phase='working',revision=revision+1,updated_at=? WHERE id=?",
-                             (self.ctx.now(), application_id))
-                self._event(conn, application_id, {'type': 'prepared_draft', 'execution': execution})
-                result = self._result(conn, application_id, execution=execution)
-                conn.execute('UPDATE overseer_operations SET result=? WHERE operation_id=?', (canonical(result), operation_id))
-                return result
+                app, _ = self._current(conn, application_id, expected_revision)
+                must(app["phase"] == "planning", "stale_revision", "application changed while preparing")
+                execution["stage"] = "working"
+                self._update(conn, application_id, "phase='working'")
+                self._event(conn, application_id, {"type": "prepared_draft", "execution": execution})
+                return self._save(conn, operation_id, self._result(conn, application_id, execution))
+
+    def _plan_draft(self, git, app, plan):
+        base = plan["base"]["commit"]
+        must(is_at(git, base), "active_tree_changed", "active tree is dirty or no longer at the agreed base")
+        for change in plan["changes"]:
+            must(self._digest(change["path"]) == change["expected_sha256"], "active_tree_changed", "agreed file changed",
+                 path=change["path"])
+        draft = self._draft(app["id"], app["plan_revision"])
+        branch = git.run(["show-ref", "--verify", "--quiet", "refs/heads/" + draft["branch"]], check=False)
+        must(not os.path.exists(draft["worktree_path"]) and not os.path.exists(draft["state_path"]) and branch.returncode,
+             "operation_conflict", "draft paths or branch already exist")
+        return {"application_id": app["id"], "plan_revision": app["plan_revision"], **draft, "base_commit": base,
+                "integration_base": None, "candidate_commit": None, "candidate_tree": None, "change_id": None,
+                "stage": "creating"}
+
+    def _make_draft(self, git, application_id, execution):
+        """Continues where an earlier call was cut off."""
+        worktree, state = Path(execution["worktree_path"]), Path(execution["state_path"])
+        for path in (worktree, state):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        if not worktree.exists():
+            git.run(["worktree", "add", "-b", execution["branch"], str(worktree), execution["base_commit"]])
+            self.ctx.hook("overseer_after_worktree_add", application_id=application_id)
+        draft = git_for(self.ctx, worktree, state)
+        must(draft.text(["symbolic-ref", "--short", "HEAD"]).strip() == execution["branch"]
+             and is_at(draft, execution["base_commit"]), "publication_recovery_required", "draft worktree ownership changed")
+        self._open_layer(worktree, state)
+        self.ctx.hook("overseer_after_draft_initialize", application_id=application_id)
 
     def replan(self, application_id, *, reason, expected_revision, operation_id):
-        v.uuid(application_id, 'application_id')
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
-            v.invalid('reason')
+        uuid(application_id, "application_id")
+        valid(isinstance(reason, str) and reason.strip() and len(reason) <= 2000, "reason")
+        name = "applications.replan"
+        payload = {"application_id": application_id, "reason": reason, "expected_revision": expected_revision}
+
         def write(conn):
-            from .support import blocking_inputs
-            app = conn.execute('SELECT * FROM delta_applications WHERE id=?', (application_id,)).fetchone()
-            if app is None:
-                raise NotFoundError('application not found')
-            if type(expected_revision) is not int or expected_revision != app['revision']:
-                raise AgenticError('application revision changed', code='stale_revision')
-            delta = conn.execute('SELECT * FROM deltas WHERE id=?', (app['delta_id'],)).fetchone()
-            run = conn.execute('SELECT control,completed_at,cancelled_at FROM runs WHERE run_id=?', (app['run_id'],)).fetchone()
-            if (app['phase'] not in ('planning', 'working', 'prepared') or app['merge'] is not None
-                or delta is None or delta['decision'] != 'accepted' or delta['accepted_revision'] != app['accepted_revision']
-                or not app['run_id'] or admitted_run(conn, app['run_id'], 'application') is None
-                or run is None or run['control'] != 'running' or run['completed_at'] or run['cancelled_at']):
-                raise AgenticError('application cannot replan in current state', code='invalid_transition')
-            if app['waiting_input_ref'] or self._unresolved_need(conn, application_id) or blocking_inputs(conn, app['delta_id']):
-                raise AgenticError('application has an unresolved owner input', code='owner_input_required')
-            if self._uncertain_precheck(conn, application_id):
-                raise AgenticError('pre-merge check effects remain uncertain', code='invalid_transition')
-            for row in conn.execute('SELECT result FROM overseer_operations'):
-                result = json.loads(row['result'])
-                if result.get('_state') == 'check_running' and result.get('application_id') == application_id:
-                    raise AgenticError('a check has unresolved effects', code='invalid_transition')
-            previous = [json.loads(r['record']) for r in conn.execute(
-                'SELECT record FROM overseer_application_events WHERE application_id=? ORDER BY rowid', (application_id,))]
-            for event in reversed(previous):
-                check = event.get('check_run', {})
-                if event.get('type') == 'check_run' and check.get('phase') == 'pre_merge' and check.get('plan_revision') == app['plan_revision']:
-                    if check['state'] != 'passed' and not any(item.get('check_run_id') == check['id'] and (item.get('type') == 'owner_authorized_replan' or (item.get('type') == 'check_receipts_reconciled' and item.get('effective_passed'))) for item in previous):
-                        raise AgenticError('owner repair response is required before replanning', code='owner_input_required')
-                    break
-            self._event(conn, application_id, {'type': 'replan', 'reason': reason, 'previous_phase': app['phase'],
-                'plan_revision': app['plan_revision'], 'agreement_ref': json.loads(app['agreement_ref']) if app['agreement_ref'] else None,
-                'prior_execution_and_checks': [r for r in previous if r.get('type') in ('prepared_draft', 'candidate', 'check_run')]})
-            conn.execute("UPDATE delta_applications SET phase='planning',agreement_ref=NULL,revision=revision+1,updated_at=? WHERE id=?",
-                         (self.ctx.now(), application_id))
-            return self._result(conn, application_id, execution=None)
-        payload = {'application_id': application_id, 'reason': reason, 'expected_revision': expected_revision}
-        fingerprint = self._fingerprint('applications.replan', payload, operation_id)
-        with self.ctx.store.lock(exclusive=True):
+            app = application_row(conn, application_id)
+            must(type(expected_revision) is int and app["revision"] == expected_revision, "stale_revision",
+                 "application revision changed")
+            must(app["phase"] in ("planning", "working", "prepared") and app["merge"] is None and live_delta(conn, app),
+                 "invalid_transition", "application cannot replan in current state")
+            must(not is_held(conn, app), "owner_input_required", "application has an unresolved owner input")
+            must(not uncertain_precheck(conn, application_id), "invalid_transition",
+                 "pre-merge check effects remain uncertain")
+            self._refuse_running_check(conn, application_id)
+            history = events(conn, application_id)
+            run = last_run(history, phase="pre_merge", plan_revision=app["plan_revision"])
+            must(not run or run["state"] == "passed" or is_settled(history, run["id"]), "owner_input_required",
+                 "owner repair response is required before replanning")
+            self._event(conn, application_id, {
+                "type": "replan", "reason": reason, "previous_phase": app["phase"], "plan_revision": app["plan_revision"],
+                "agreement_ref": loads(app["agreement_ref"]), "prior_execution_and_checks": [
+                    event for event in history if event.get("type") in ("prepared_draft", "candidate", "check_run")]})
+            self._update(conn, application_id, "phase='planning', agreement_ref=NULL")
+            return self._result(conn, application_id)
+
+        with self._claim(name, payload, operation_id) as saved:
+            return saved or mutate(self.ctx, operation_id, name, payload, write)
+
+    def _associate(self, operation, payload, operation_id, prepare):
+        """``prepare()`` checks the request and gives the function that writes, as ``mutate`` takes it."""
+        self._configured()
+        name = "applications." + operation
+        with self._claim(name, payload, operation_id) as saved:
+            if saved:
+                return saved
             with self.ctx.store.reader() as conn:
-                saved = self._saved(conn, operation_id, fingerprint)
-                if saved:
-                    return saved
-            self.ctx.require_no_check_mutation()
-            self.ctx.require_no_recovery()
-            return mutate(self.ctx, operation_id, 'applications.replan', payload, write)
+                self._refuse_running_check(conn, payload["application_id"])
+            return mutate(self.ctx, operation_id, name, payload, prepare())
 
-    def _prepare_external(self, application_id, *, expected_revision, operation_id):
-        def write(conn):
-            app, plan = self._current(conn, application_id, expected_revision)
-            if app['phase'] != 'planning':
-                raise AgenticError('application is not planning', code='invalid_transition')
-            from .support import blocking_inputs
-            if app['waiting_input_ref'] or self._unresolved_need(conn, application_id) or blocking_inputs(conn, app['delta_id']):
-                raise AgenticError('application has an unresolved owner input', code='owner_input_required')
-            if plan['changes']:
-                raise AgenticError('local changes require draft preparation', code='invalid_transition')
-            if not any(r['required_for_completion'] for r in plan['external_requirements']):
-                raise AgenticError('owner-confirmed satisfied closure required', code='owner_input_required',
-                                   details={'reason': 'plan_not_executable'})
-            conn.execute("UPDATE delta_applications SET phase='working',revision=revision+1,updated_at=? WHERE id=?",
-                         (self.ctx.now(), application_id))
-            self._event(conn, application_id, {'type': 'external_work_started', 'plan_revision': app['plan_revision']})
-            return self._result(conn, application_id)
-        return mutate(self.ctx, operation_id, 'applications.prepare',
-                      {'application_id': application_id, 'expected_revision': expected_revision}, write)
+    def _standing(self, conn, app):
+        return self._result(conn, app["id"], self._last_execution(conn, app["id"], app["plan_revision"]))
 
-    @_guarded_association
+    def _settled(self, conn, application_id, expected_revision):
+        app, plan = self._current(conn, application_id, expected_revision)
+        must(not unresolved_need(conn, application_id), "owner_input_required", "application has an unresolved owner input")
+        return app, plan
+
     def link_external_task(self, application_id, requirement_id, task_ref, *, expected_revision, operation_id):
-        v.string(requirement_id, 'requirement_id')
-        if not isinstance(task_ref, dict) or not task_ref:
-            v.invalid('task_ref')
         def write(conn):
-            app, plan = self._current(conn, application_id, expected_revision)
-            if self._unresolved_need(conn, application_id):
-                raise AgenticError('application has an unresolved owner input', code='owner_input_required')
-            if app['phase'] not in ('planning', 'working', 'prepared', 'merged'):
-                raise AgenticError('application cannot link a task', code='invalid_transition')
-            if requirement_id not in {r['id'] for r in plan['external_requirements']}:
-                raise AgenticError('requirement not in agreed plan', code='invalid_transition')
-            tasks = json.loads(app['external_tasks'])
-            existing = next((t for t in tasks if t['requirement_id'] == requirement_id), None)
-            if existing and existing['linked_plan_revision'] == app['plan_revision']:
-                if existing['task_ref'] != task_ref:
-                    raise AgenticError('task association cannot be repointed', code='operation_conflict')
-                return self._result(conn, application_id)
-            if existing:
-                tasks.remove(existing)
-            task = {'requirement_id': requirement_id, 'task_ref': task_ref, 'observation': None,
-                    'linked_plan_revision': app['plan_revision']}
-            tasks.append(task)
-            conn.execute('UPDATE delta_applications SET external_tasks=?,revision=revision+1,updated_at=? WHERE id=?',
-                         (canonical(tasks), self.ctx.now(), application_id))
-            self._event(conn, application_id, {'type': 'external_task_linked', 'task': task})
-            return self._result(conn, application_id)
-        return mutate(self.ctx, operation_id, 'applications.link_external_task',
-                      {'application_id': application_id, 'requirement_id': requirement_id, 'task_ref': task_ref,
-                       'expected_revision': expected_revision}, write)
+            app, plan = self._settled(conn, application_id, expected_revision)
+            must(app["phase"] in ("planning", "working", "prepared", "merged"), "invalid_transition",
+                 "application cannot link a task")
+            must(requirement_id in {item["id"] for item in plan["external_requirements"]}, "invalid_transition",
+                 "requirement not in agreed plan")
+            tasks = json.loads(app["external_tasks"])
+            linked = next((task for task in tasks if task["requirement_id"] == requirement_id), None)
+            if linked and linked["linked_plan_revision"] == app["plan_revision"]:
+                must(linked["task_ref"] == task_ref, "operation_conflict", "task association cannot be repointed")
+            else:
+                task = {"requirement_id": requirement_id, "task_ref": task_ref, "observation": None,
+                        "linked_plan_revision": app["plan_revision"]}
+                tasks = [item for item in tasks if item is not linked] + [task]
+                self._update(conn, application_id, "external_tasks=?", canonical(tasks))
+                self._event(conn, application_id, {"type": "external_task_linked", "task": task})
+            return self._standing(conn, app)
 
-    @_guarded_association
+        def prepare():
+            text(requirement_id, "requirement_id")
+            valid(isinstance(task_ref, dict) and task_ref, "task_ref")
+            return write
+        return self._associate("link_external_task", {
+            "application_id": application_id, "requirement_id": requirement_id, "task_ref": task_ref,
+            "expected_revision": expected_revision}, operation_id, prepare)
+
+    def _observe(self, task_ref):
+        """The state of an external task as its gateway gives it, or ``unavailable`` with a diagnostic."""
+        field = "task observation"
+        try:
+            found = self._external_task_gateway.resolve_task(task_ref)
+            obj(found, field, ("reference", "state", "result_refs", "completion_summary", "observed_at"))
+            valid(found["state"] in ("open", "working", "waiting", "done", "cancelled"), field + ".state")
+            valid(isinstance(found["reference"], dict) and found["reference"], field + ".reference")
+            array(found["result_refs"], field + ".result_refs")
+            valid(all(isinstance(ref, dict) and ref for ref in found["result_refs"]), field + ".result_refs")
+            valid(all(found["reference"].get(key) == task_ref[key] for key in ("provider", "kind", "id", "namespace")
+                      if key in task_ref), field + ".reference", "does not identify the linked task")
+            text(found["observed_at"], field + ".observed_at")
+            valid(isinstance(found["completion_summary"], str | None), field + ".completion_summary")
+            return found
+        except Exception as exc:
+            return {"reference": task_ref, "state": "unavailable", "result_refs": [], "completion_summary": None,
+                    "observed_at": self.ctx.now(), "diagnostic": f"{type(exc).__name__}: {exc}"[:1000]}
+
     def reconcile_external_tasks(self, application_id, *, expected_revision, operation_id):
-        if self._external_task_gateway is None:
-            raise AgenticError('external task gateway required', code='owner_input_required')
-        payload = {'application_id': application_id, 'expected_revision': expected_revision}
-        fingerprint = hashlib.sha256(canonical({'operation': 'applications.reconcile_external_tasks', 'payload': payload}).encode()).hexdigest()
-        with self.ctx.store.reader() as conn:
-            old = conn.execute('SELECT fingerprint,result FROM overseer_operations WHERE operation_id=?', (operation_id,)).fetchone()
-            if old:
-                if old['fingerprint'] != fingerprint:
-                    raise AgenticError('operation ID was used for different input', code='operation_conflict')
-                return json.loads(old['result'])
-            app, plan = self._current(conn, application_id, expected_revision)
-            if self._unresolved_need(conn, application_id):
-                raise AgenticError('application has an unresolved owner input', code='owner_input_required')
-            tasks = json.loads(app['external_tasks'])
-            original_tasks = canonical(tasks)
-        for task in tasks:
-            try:
-                observation = self._external_task_gateway.resolve_task(task['task_ref'])
-                v.obj(observation, 'task observation', ('reference', 'state', 'result_refs', 'completion_summary', 'observed_at'))
-                if observation['state'] not in ('open', 'working', 'waiting', 'done', 'cancelled'):
-                    v.invalid('task observation.state')
-                if not isinstance(observation['reference'], dict) or not observation['reference']:
-                    v.invalid('task observation.reference')
-                v.array(observation['result_refs'], 'task observation.result_refs')
-                if not all(isinstance(ref, dict) and ref for ref in observation['result_refs']):
-                    v.invalid('task observation.result_refs')
-                for key in ('provider', 'kind', 'id', 'namespace'):
-                    if key in task['task_ref'] and observation['reference'].get(key) != task['task_ref'][key]:
-                        v.invalid('task observation.reference', 'does not identify the linked task')
-                v.string(observation['observed_at'], 'task observation.observed_at')
-                if observation['completion_summary'] is not None and not isinstance(observation['completion_summary'], str):
-                    v.invalid('task observation.completion_summary')
-            except Exception as exc:
-                observation = {'reference': task['task_ref'], 'state': 'unavailable', 'result_refs': [],
-                               'completion_summary': None, 'observed_at': self.ctx.now(),
-                               'diagnostic': f'{type(exc).__name__}: {exc}'[:1000]}
-            task['observation'] = observation
-        def write(conn):
-            app, current_plan = self._current(conn, application_id, expected_revision)
-            if current_plan != plan or app['external_tasks'] != original_tasks:
-                raise AgenticError('application changed', code='stale_revision')
-            required = [r['id'] for r in plan['external_requirements'] if r['required_for_completion']]
-            ready = {t['requirement_id'] for t in tasks if t['linked_plan_revision'] == app['plan_revision']
-                     and t['observation']['state'] == 'done' and t['observation']['result_refs']
-                     and isinstance(t['observation']['completion_summary'], str)
-                     and t['observation']['completion_summary'].strip()}
-            phase, outcome = app['phase'], app['outcome']
-            if required and all(r in ready for r in required):
-                if not plan['changes'] and phase == 'working':
-                    phase, outcome = 'complete', 'external_completed'
-                elif phase == 'merged' and self._post_merge_checks_passed(conn, app, plan):
-                    phase, outcome = 'complete', 'implemented'
-            conn.execute('UPDATE delta_applications SET external_tasks=?,phase=?,outcome=?,revision=revision+1,updated_at=? WHERE id=?',
-                         (canonical(tasks), phase, outcome, self.ctx.now(), application_id))
-            self._event(conn, application_id, {'type': 'external_tasks_observed', 'tasks': tasks})
-            return self._result(conn, application_id)
-        return mutate(self.ctx, operation_id, 'applications.reconcile_external_tasks',
-                      payload, write)
+        def prepare():
+            must(self._external_task_gateway is not None, "owner_input_required", "external task gateway required")
+            with self.ctx.store.reader() as conn:
+                before, agreed = self._settled(conn, application_id, expected_revision)
+            tasks = [{**task, "observation": self._observe(task["task_ref"])} for task in json.loads(before["external_tasks"])]
 
-    @_guarded_association
+            def write(conn):
+                app, plan = self._current(conn, application_id, expected_revision)
+                must(plan == agreed and app["external_tasks"] == before["external_tasks"], "stale_revision",
+                     "application changed")
+                phase, outcome = app["phase"], app["outcome"]
+                if (any(item["required_for_completion"] for item in plan["external_requirements"])
+                        and requirements_met(plan, tasks, app["plan_revision"], str.strip)):
+                    if phase == "working" and not plan["changes"]:
+                        phase, outcome = "complete", "external_completed"
+                    elif phase == "merged" and self._passed_post_merge(conn, app, plan):
+                        phase, outcome = "complete", "implemented"
+                self._update(conn, application_id, "external_tasks=?, phase=?, outcome=?", canonical(tasks), phase, outcome)
+                self._event(conn, application_id, {"type": "external_tasks_observed", "tasks": tasks})
+                return self._standing(conn, app)
+            return write
+        return self._associate("reconcile_external_tasks", {
+            "application_id": application_id, "expected_revision": expected_revision}, operation_id, prepare)
+
     def attach_input(self, application_id, binding_id, *, expected_revision, operation_id):
-        v.uuid(binding_id, 'binding_id')
         def write(conn):
             app, _ = self._current(conn, application_id, expected_revision)
-            row = conn.execute('SELECT record FROM overseer_inputs WHERE id=?', (binding_id,)).fetchone()
-            if row is None:
-                raise NotFoundError('binding not found')
-            binding = json.loads(row['record'])
-            need = self._unresolved_need(conn, application_id)
-            keys = {binding['request_key']}
-            for old_id in binding.get('resolves_input_ids', []):
-                old_row = conn.execute('SELECT record FROM overseer_inputs WHERE id=?', (old_id,)).fetchone()
-                if old_row:
-                    keys.add(json.loads(old_row['record'])['request_key'])
-            if need is None or need['request_key'] not in keys or binding['purpose'] != need['purpose']:
-                raise AgenticError('binding does not match the required input', code='invalid_transition')
-            if need['purpose'] == 'failure' and binding.get('failure_evidence') != need['failure_evidence']:
-                raise AgenticError('binding failure evidence changed', code='stale_revision')
-            target = binding['targets']
-            if (binding['purpose'] not in ('failure', 'clarify') or not binding['request_ref']
-                or target['application_id'] != application_id or target['delta_id'] != app['delta_id']
-                or target['delta_revision'] != app['accepted_revision'] or target['plan_revision'] != app['plan_revision']
-                or target.get('application_revision') != expected_revision):
-                raise AgenticError('binding does not match application', code='stale_revision')
-            reference = {'binding_id': binding_id, 'request_ref': binding['request_ref']}
-            old = json.loads(app['waiting_input_ref']) if app['waiting_input_ref'] else None
-            if old and old != reference:
-                resolved = conn.execute('SELECT 1 FROM overseer_input_resolutions WHERE input_id=?', (old['binding_id'],)).fetchone()
-                if not resolved:
-                    raise AgenticError('application already awaits input', code='owner_input_required')
-            if old != reference:
-                conn.execute('UPDATE delta_applications SET waiting_input_ref=?,updated_at=? WHERE id=?',
+            binding = saved_record(conn, "overseer_inputs", binding_id)
+            ensure(binding, "binding not found", NotFoundError)
+            need = unresolved_need(conn, application_id)
+            must(need and need["request_key"] in request_keys(conn, binding) and binding["purpose"] == need["purpose"],
+                 "invalid_transition", "binding does not match the required input")
+            must(need["purpose"] != "failure" or binding.get("failure_evidence") == need["failure_evidence"],
+                 "stale_revision", "binding failure evidence changed")
+            targets = {"application_id": application_id, "delta_id": app["delta_id"], "delta_revision": app["accepted_revision"],
+                       "plan_revision": app["plan_revision"], "application_revision": expected_revision}
+            must(binding["request_ref"] and all(binding["targets"].get(name) == value for name, value in targets.items()),
+                 "stale_revision", "binding does not match application")
+            reference = {"binding_id": binding_id, "request_ref": binding["request_ref"]}
+            waiting = loads(app["waiting_input_ref"])
+            if waiting != reference:
+                must(not waiting or one(conn, "SELECT 1 FROM overseer_input_resolutions WHERE input_id=?",
+                                        waiting["binding_id"]), "owner_input_required", "application already awaits input")
+                # The revision stays, because the binding names it.
+                conn.execute("UPDATE delta_applications SET waiting_input_ref=?, updated_at=? WHERE id=?",
                              (canonical(reference), self.ctx.now(), application_id))
-                self._event(conn, application_id, {'type': 'input_attached', 'input': reference})
-            return self._result(conn, application_id)
-        return mutate(self.ctx, operation_id, 'applications.attach_input',
-                      {'application_id': application_id, 'binding_id': binding_id, 'expected_revision': expected_revision}, write)
+                self._event(conn, application_id, {"type": "input_attached", "input": reference})
+            return self._standing(conn, app)
+
+        def prepare():
+            uuid(binding_id, "binding_id")
+            return write
+        return self._associate("attach_input", {
+            "application_id": application_id, "binding_id": binding_id, "expected_revision": expected_revision},
+            operation_id, prepare)

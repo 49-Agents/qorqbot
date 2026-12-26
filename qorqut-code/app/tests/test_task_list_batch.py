@@ -203,7 +203,7 @@ class TaskListBatchTests(unittest.TestCase):
 
     def test_overview_rows_name_their_project(self):
         self.create(title='Held', worker_ids=[self.agent])
-        overview = TaskOverview(NS(clock=self.tasks.clock, project_input=lambda ctx, tasks, uow: tasks), NS(authorize=lambda *a, **k: None))
+        overview = TaskOverview(NS(clock=self.tasks.clock, project_input=lambda ctx, tasks, uow: tasks), NS(authorize=lambda *a, **k: None, registry=NS(get=lambda name: None)))
         with self.db.read() as uow:
             holders = overview.holders(self.worker, {}, uow, None, uow.repository('principals').get(self.owner))['holders']
         self.assertEqual({task['project_name'] for group in holders for task in group['tasks']}, {'Global'})

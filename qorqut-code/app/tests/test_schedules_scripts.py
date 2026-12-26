@@ -206,10 +206,8 @@ class ScriptScheduleTests(test_schedules_messages.ReminderFixture):
         application = self.runtime.application
         with self.runtime.database.read() as uow:
             with self.assertRaises(DomainError) as refused:        # a task write, say: archived projects stay out of reach
-                application._scope_plan(owner_ctx, plan, uow, NS(owner_reaches_archived=False))
+                application._check_scope(owner_ctx, NS(owner_reaches_archived=False), plan, uow)
             self.assertEqual(refused.exception.code, 'forbidden')
-            with self.assertRaises(DomainError):
-                application._scope_plan(owner_ctx, plan, uow, None)
-            application._scope_plan(owner_ctx, plan, uow, NS(owner_reaches_archived=True))
+            application._check_scope(owner_ctx, NS(owner_reaches_archived=True), plan, uow)
             with self.assertRaises(DomainError):                   # not the owner: refused even where declared
-                application._scope_plan(replace(self.lead_ctx, allowed_project_ids=frozenset()), plan, uow, NS(owner_reaches_archived=True))
+                application._check_scope(replace(self.lead_ctx, allowed_project_ids=frozenset()), NS(owner_reaches_archived=True), plan, uow)

@@ -165,7 +165,7 @@ class CatalogSnapshotTest(unittest.TestCase):
         def pinned():
             try:
                 with self.layer.catalog.read_snapshot():
-                    observed['catalog'] = self.layer.catalog._active_catalog()
+                    observed['catalog'] = self.layer.catalog._pinned()
                     entered.set()
                     self.assertTrue(edited.wait(DEADLINE))
                     observed['resource'] = self.layer.catalog.read_resource(
@@ -184,17 +184,15 @@ class CatalogSnapshotTest(unittest.TestCase):
         self.assertIn('conflict', observed)
         self.assertNotIn('resource', observed)
 
-    def test_pid_change_discards_parse_without_acquiring_inherited_lock(self):
+    def test_a_forked_process_does_not_use_the_inherited_parse(self):
         self.inventory()
         reader = self.layer.catalog
-        source = reader._parsed[3].source
-        child_pid = os.getpid() + 1
-        with mock.patch.object(reader, '_parsed_lock') as inherited:
-            inherited.__enter__.side_effect = AssertionError('Inherited lock must not be acquired')
+        source, child_pid = reader._parsed[2].source, os.getpid() + 1
+        with mock.patch.object(catalog_api, 'load_catalog') as parse:
+            reader._load_from(source)
+            parse.assert_not_called()
             with mock.patch.object(catalog_api.os, 'getpid', return_value=child_pid):
-                self.assertIsNone(reader._parsed_catalog(source))
-                inherited.__enter__.assert_not_called()
-        self.assertIsNone(reader._parsed)
+                self.assertIs(reader._load_from(source), parse.return_value)
 
     def test_concurrent_snapshots_share_parsed_containers_but_not_sources(self):
         self.inventory()  # One published parse both concurrent snapshots can hit.
@@ -203,7 +201,7 @@ class CatalogSnapshotTest(unittest.TestCase):
 
         def snapshot():
             with self.layer.catalog.read_snapshot():
-                catalog = self.layer.catalog._active_catalog()
+                catalog = self.layer.catalog._pinned()
                 barrier.wait()
                 pinned.append(catalog)
 

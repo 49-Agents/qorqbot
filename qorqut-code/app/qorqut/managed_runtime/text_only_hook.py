@@ -1,54 +1,44 @@
-"""The Claude Code hook of a session whose model takes no pictures (``"pictures": false`` in ``config/session-models.json``).
-
-Such a model refuses a whole request that holds a picture, and the picture stays in the conversation, so every later request
-fails too. ``session_models.limited_arguments`` adds this hook to the sessions of these models only. Before a tool runs it refuses
-to read a picture or PDF file (a PDF reaches the model as pages, outside the tool's result); after a tool ran it puts a line of
-text in the place of every picture in the result. It runs as a file of its own (``python -I -S``), so it uses the standard
-library alone.
-"""
+"""Claude Code runs this file by itself with ``python -I -S``: the standard library is all it may import."""
 import json
 import os
 import sys
 
-FILES = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf')
 NOTE = ('[Picture left out: your model takes no pictures. Work from text; if the job needs the picture itself, tell your manager '
         'that it needs another model.]')
 
 
-def without_pictures(value):
-    """``value`` (a tool's result) with a line of text for each picture, in the shape that tool's result has."""
+def _worded(value):
+    """A tool's result with NOTE for each picture, in the shape that tool answers with."""
     if isinstance(value, list):
-        return [without_pictures(item) for item in value]
+        return [_worded(item) for item in value]
     if not isinstance(value, dict):
         return value
-    if value.get('type') in ('image', 'document') and ('source' in value or 'data' in value):      # a content block
-        return {'type': 'text', 'text': NOTE}
-    if value.get('type') == 'image' and isinstance(value.get('file'), dict):                         # Read
-        return {'type': 'text', 'file': {'filePath': str(value['file'].get('filePath') or ''), 'content': NOTE, 'numLines': 1,
-                                         'startLine': 1, 'totalLines': 1}}
-    if value.get('isImage') is True:                                                                 # Bash printed one
-        return {**value, 'stdout': NOTE, 'isImage': False}
-    return {key: without_pictures(item) for key, item in value.items()
-            if not (key == 'image' and isinstance(item, dict) and 'image_data' in item)}             # a notebook's output
+    kind, file = value.get("type"), value.get("file")
+    if kind in ("image", "document") and ("source" in value or "data" in value):
+        return {"type": "text", "text": NOTE}
+    if kind == "image" and isinstance(file, dict):
+        return {"type": "text", "file": {"filePath": str(file.get("filePath") or ""), "content": NOTE,
+                                         "numLines": 1, "startLine": 1, "totalLines": 1}}
+    if value.get("isImage") is True:
+        return {**value, "stdout": NOTE, "isImage": False}
+    # A notebook cell's output keeps its picture under "image", beside the text.
+    return {key: _worded(item) for key, item in value.items()
+            if key != "image" or not isinstance(item, dict) or "image_data" not in item}
 
 
-def answer(hook):
-    """What the hook replies to one event, or None to leave the call as it is."""
-    event = hook.get('hook_event_name')
-    if event == 'PreToolUse':
-        path = str((hook.get('tool_input') or {}).get('file_path') or '')
-        if hook.get('tool_name') == 'Read' and path.lower().endswith(FILES):
-            return {'hookEventName': event, 'permissionDecision': 'deny',
-                    'permissionDecisionReason': f'{os.path.basename(path)} was not read. {NOTE}'}
-    elif event == 'PostToolUse':
-        result = hook.get('tool_response')
-        cleaned = without_pictures(result)
-        if cleaned != result:
-            return {'hookEventName': event, 'updatedToolOutput': cleaned}
+def _reply(hook):
+    event, given = hook.get("hook_event_name"), hook.get("tool_response")
+    if event == "PreToolUse" and hook.get("tool_name") == "Read":
+        path = str((hook.get("tool_input") or {}).get("file_path") or "")
+        if path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf")):
+            return {"permissionDecision": "deny",
+                    "permissionDecisionReason": f"{os.path.basename(path)} was not read. {NOTE}"}
+    if event == "PostToolUse" and (worded := _worded(given)) != given:
+        return {"updatedToolOutput": worded}
     return None
 
 
-if __name__ == '__main__':
-    reply = answer(json.load(sys.stdin))
-    if reply:
-        print(json.dumps({'hookSpecificOutput': reply}))
+if __name__ == "__main__":
+    event = json.load(sys.stdin)
+    if reply := _reply(event):
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event["hook_event_name"], **reply}}))

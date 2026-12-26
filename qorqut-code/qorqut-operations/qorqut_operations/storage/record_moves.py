@@ -1,10 +1,3 @@
-"""The append-only audit of Tables and project documents moved between projects, beside ``task_moves``.
-
-A Table or a document is identified across moves by its own id (a UUID, unique in every scope). Each row records where one
-record was, where it went and under whose authority; it is written only by its move, in the same transaction, and is the
-only input of the location resolvers that let a stale scoped reference find the record where it is now. It is never a
-second store of the record. A document row also keeps both paths, since a document's file moves with it."""
-
 from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
@@ -14,71 +7,49 @@ OWNER = "record-moves"
 TABLE_MOVES = "table_moves"
 DOCUMENT_MOVES = "document_moves"
 
-SCHEMA = (
-    """CREATE TABLE table_moves (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    move_id TEXT NOT NULL CHECK(length(move_id)=36),
-    table_id TEXT NOT NULL,
-    source_project_id TEXT NOT NULL REFERENCES projects(id),
-    destination_project_id TEXT NOT NULL REFERENCES projects(id),
-    revision_before INTEGER NOT NULL CHECK(revision_before >= 1),
-    actor_id TEXT NOT NULL REFERENCES principals(id),
-    moved_at TEXT NOT NULL,
-    UNIQUE(move_id,table_id),
-    CHECK(source_project_id IS NOT destination_project_id)
-)""",
-    """CREATE INDEX table_moves_table ON table_moves(table_id,seq)""",
-    """CREATE TRIGGER table_moves_immutable_update BEFORE UPDATE ON table_moves
-BEGIN SELECT RAISE(ABORT,'A recorded table move is immutable'); END""",
-    """CREATE TRIGGER table_moves_keep BEFORE DELETE ON table_moves
-BEGIN SELECT RAISE(ABORT,'A recorded table move is retained'); END""",
-    """CREATE TABLE document_moves (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    move_id TEXT NOT NULL CHECK(length(move_id)=36),
-    document_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    source_project_id TEXT NOT NULL REFERENCES projects(id),
-    destination_project_id TEXT NOT NULL REFERENCES projects(id),
-    source_path TEXT NOT NULL,
-    destination_path TEXT NOT NULL,
-    revision_before INTEGER NOT NULL CHECK(revision_before >= 1),
-    actor_id TEXT NOT NULL REFERENCES principals(id),
-    moved_at TEXT NOT NULL,
-    UNIQUE(move_id,document_id),
-    CHECK(source_project_id IS NOT destination_project_id)
-)""",
-    """CREATE INDEX document_moves_document ON document_moves(document_id,seq)""",
-    """CREATE TRIGGER document_moves_immutable_update BEFORE UPDATE ON document_moves
-BEGIN SELECT RAISE(ABORT,'A recorded document move is immutable'); END""",
-    """CREATE TRIGGER document_moves_keep BEFORE DELETE ON document_moves
-BEGIN SELECT RAISE(ABORT,'A recorded document move is retained'); END""",
-)
 
-TABLES = {TABLE_MOVES: TableSpec(("seq",), None, False, None), DOCUMENT_MOVES: TableSpec(("seq",), None, False, None)}
+def _schema(record, columns="", paths=""):
+    moves = f"{record}_moves"
+    return (
+        f"""CREATE TABLE {moves} (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    move_id TEXT NOT NULL CHECK(length(move_id)=36),
+    {record}_id TEXT NOT NULL,{columns}
+    source_project_id TEXT NOT NULL REFERENCES projects(id),
+    destination_project_id TEXT NOT NULL REFERENCES projects(id),{paths}
+    revision_before INTEGER NOT NULL CHECK(revision_before >= 1),
+    actor_id TEXT NOT NULL REFERENCES principals(id),
+    moved_at TEXT NOT NULL,
+    UNIQUE(move_id,{record}_id),
+    CHECK(source_project_id IS NOT destination_project_id)
+)""",
+        f"CREATE INDEX {moves}_{record} ON {moves}({record}_id,seq)",
+        f"""CREATE TRIGGER {moves}_immutable_update BEFORE UPDATE ON {moves}
+BEGIN SELECT RAISE(ABORT,'A recorded {record} move is immutable'); END""",
+        f"""CREATE TRIGGER {moves}_keep BEFORE DELETE ON {moves}
+BEGIN SELECT RAISE(ABORT,'A recorded {record} move is retained'); END""")
+
+
+SCHEMA = _schema("table") + _schema("document", "\n    kind TEXT NOT NULL,",
+                                    "\n    source_path TEXT NOT NULL,\n    destination_path TEXT NOT NULL,")
 
 
 def storage_contribution() -> StorageContribution:
-    return StorageContribution(OWNER, TABLES, schema=SCHEMA)
+    return StorageContribution(OWNER, dict.fromkeys((TABLE_MOVES, DOCUMENT_MOVES), TableSpec(("seq",), None, False, None)), schema=SCHEMA)
 
 
 def moved_location(uow, kind, project_id, record_id):
-    """The project that now holds the Table or document a stale ``(project_id, record_id)`` reference named, or ``None``.
+    """The project to which a ``table`` or ``document`` moved from ``project_id``; None when it is still there or gone."""
+    store = "data_tables" if kind == "table" else "documents"
 
-    ``kind`` is ``table`` or ``document``. A record still in that scope is never redirected. Otherwise the recorded moves of
-    that id are replayed from that scope; the last place must still hold the record (ids are UUIDs, so one id is one record)."""
-    store, table, column = (("data_tables", TABLE_MOVES, "table_id") if kind == "table" else ("documents", DOCUMENT_MOVES, "document_id"))
-    connection = uow.connection
-    if connection.execute(f"SELECT 1 FROM {store} WHERE project_id IS ? AND id=?", (project_id, record_id)).fetchone():
+    def held_in(scope):
+        return uow.connection.execute(f"SELECT 1 FROM {store} WHERE project_id IS ? AND id=?", (scope, record_id)).fetchone()
+
+    if held_in(project_id):
         return None
-    location, seen = project_id, False
-    for move in connection.execute(f"SELECT source_project_id, destination_project_id FROM {table} WHERE {column}=? ORDER BY seq LIMIT 1001",
-                                   (record_id,)):
-        if move["source_project_id"] == location:
-            location, seen = move["destination_project_id"], True
-    if not seen or location == project_id:
-        return None
-    found = connection.execute(f"SELECT 1 FROM {store} WHERE project_id IS ? AND id=?", (location, record_id)).fetchone()
-    return location if found else None
-
-
-__all__ = ["DOCUMENT_MOVES", "OWNER", "SCHEMA", "TABLE_MOVES", "moved_location", "storage_contribution"]
+    record, place = "table" if kind == "table" else "document", project_id
+    for source, destination in uow.connection.execute(f"SELECT source_project_id, destination_project_id FROM {record}_moves "
+                                                      f"WHERE {record}_id=? ORDER BY seq LIMIT 1001", (record_id,)):
+        if source == place:
+            place = destination
+    return place if place != project_id and held_in(place) else None

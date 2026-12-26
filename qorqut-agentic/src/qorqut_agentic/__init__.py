@@ -1,8 +1,3 @@
-"""qorqut-agentic: a standalone agentic layer (authored skills, tools, workflows).
-
-Importing this package has no side effects.
-"""
-
 from importlib import import_module
 
 from .errors import ERROR_CODES, AgenticError

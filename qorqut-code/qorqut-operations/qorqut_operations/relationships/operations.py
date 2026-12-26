@@ -1,14 +1,3 @@
-"""Directional, many-to-many relationships between typed items: the generic operations of v1.
-
-Everything here is the deployed v1 flow with its operation ids, authority metadata, revisions, cursor binding, errors
-and result shapes unchanged. The only things it does not know are the host's: the role vocabulary, the Material and
-archive adapters, the navigation counts and the reviewable edit operations arrive
-through ``RelationshipPorts``, and items are resolved through the frozen ``ItemResolver``.
-
-Construction is inert. The descriptors go into a frozen catalog through ``contribution()`` and the application calls
-their handlers; relationship rows are written only by the prepared plans of the three ``relationships_*`` writes
-(and by the domains that build their own plans with ``create_edge``)."""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -22,149 +11,137 @@ from qorqut_operations.application.registry import CatalogEntry, OperationDescri
 from qorqut_operations.contracts import DomainError, OperationResult, new_id, plain
 from qorqut_operations.items import UNAVAILABLE, ItemResolver
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
-from qorqut_operations.relationships.edges import (CONTEXT, ROLE, edge_values, edge_view, endpoints, related_rows)
-from qorqut_operations.relationships.ports import RelationshipPorts
-from qorqut_operations.relationships.reviews import ContextReviews
-from qorqut_operations.storage.assembly import AssemblyError
-from qorqut_operations.relationships.relocation import DOCUMENT_ENDS, current_place
+from qorqut_operations.storage.assembly import require
 from qorqut_operations.tasks.outcomes import open_outcome_warnings
 from qorqut_operations.tasks.relocation import proven_journey
 from qorqut_operations.tasks.scope import task_context, task_namespace
+from .edges import edge_values, endpoints, related_rows
+from .ports import ROLE, RelationshipPorts
+from .relocation import current_place
+from .reviews import ContextReviews, available
 
-SCOPE = {"scope": {"enum": ["project", "global"]}}
-# The edge's own scope is the selected one (the default ``origin`` of an endpoint read).
-_HERE = object()
-# Edge end types whose record a relocation can take out of the edge's scope.
-MOVABLE_ENDS = frozenset({"task", "table", *DOCUMENT_ENDS})
-# The eight operations whose owning namespace is the project or, for the owner and an authorized global agent, Global. This is
-# the Task namespace contract (``task_namespace`` / ``task_context``) and nothing else: graph, navigation, archive, Material and
-# review operations stay project-only.
-SCOPED = ("relationship_roles_list", "relationships_list", "relationships_get", "context_items_list", "context_items_get",
-          "relationships_create", "relationships_update", "relationships_remove")
-GLOBAL_SCOPE = dict(scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context",
-                    resolve_namespace=task_namespace)
+# These also work in Global; every other operation here belongs to a project.
+SCOPED_READS = ("relationship_roles_list", "relationships_list", "relationships_get", "context_items_list", "context_items_get")
+SCOPED_WRITES = ("relationships_create", "relationships_update", "relationships_remove")
 GLOBAL_NOTE = (" With scope=global it works in the Global namespace (owner and authorized global agents only); both endpoints and "
                "the link stay in that one namespace.")
-
-RELATIONSHIP_READS = ("relationship_roles_list", "relationships_list", "relationships_get", "context_items_list",
-                      "context_items_get", "context_navigation_get", "context_graph_get")
-RELATIONSHIP_MUTATIONS = ("relationships_create", "relationships_update", "relationships_remove",
-                          "context_items_archive", "materials_update")
-# The deployed v1 catalog lines of the operations installed here, review operations included (unchanged).
 RELATIONSHIP_ENTRIES = (
-    *(CatalogEntry(name, False, "read") for name in (*RELATIONSHIP_READS, "context_reviews_list", "context_reviews_history")),
-    *(CatalogEntry(name, True, "records", proof=True) for name in RELATIONSHIP_MUTATIONS),
-    *(CatalogEntry(name, True, "records") for name in ("context_review", "context_review_reopen")),
-)
+    *(CatalogEntry(name, False, "read") for name in (*SCOPED_READS, "context_navigation_get", "context_graph_get",
+                                                     "context_reviews_list", "context_reviews_history")),
+    *(CatalogEntry(name, True, "records", proof=True) for name in (*SCOPED_WRITES, "context_items_archive", "materials_update")),
+    *(CatalogEntry(name, True, "records") for name in ("context_review", "context_review_reopen")))
+_HERE = object()  # the ``origin`` of an edge that belongs to the selected scope
+
+
+def _key(item):
+    return item["type"], item["id"]
 
 
 class RelationshipOperations:
     def __init__(self, items: ItemResolver, ports: RelationshipPorts, *, clock=utc_clock):
-        if not isinstance(items, ItemResolver):
-            raise AssemblyError("Relationships need the frozen ItemResolver built by trusted assembly code")
-        if not isinstance(ports, RelationshipPorts):
-            raise AssemblyError("Relationships need the RelationshipPorts built by trusted assembly code")
-        if not callable(clock):
-            raise AssemblyError("The relationship clock is a callable returning an aware timestamp")
-        unknown = sorted({edit.item_kind for edit in ports.review_edits.values() if edit.item_kind} - set(items.kinds))
-        if unknown:
-            raise AssemblyError("Review edits name unregistered item kinds: " + ", ".join(unknown))
+        require(isinstance(items, ItemResolver), "Relationships need the frozen ItemResolver built by trusted assembly code")
+        require(isinstance(ports, RelationshipPorts), "Relationships need the RelationshipPorts built by trusted assembly code")
+        require(callable(clock), "The relationship clock is a callable returning an aware timestamp")
+        unknown = sorted({edit.item_kind for edit in ports.review_edits.values()} - {None, *items.kinds})
+        require(not unknown, "Review edits name unregistered item kinds: " + ", ".join(unknown))
         self.items, self.ports, self.clock = items, ports, clock
         self.reviews = ContextReviews(self)
-
-    # -- registration ----------------------------------------------------------------------------------------------
 
     def contribution(self) -> CatalogContribution:
         return CatalogContribution("relationships", RELATIONSHIP_ENTRIES, self.descriptors())
 
     def descriptors(self):
-        item = self.items.item_schema
-        materials = self.ports.materials
-        fields = {"source": item, "target": item, "role": ROLE, "context": CONTEXT}
-        filters = {"source": item, "target": item, "source_type": item["properties"]["type"],
-                   "target_type": item["properties"]["type"], "item": item,
-                   "direction": {"enum": ["incoming", "outgoing", "both"]}, "role": ROLE,
-                   "query": {"type": "string", "maxLength": 500}, "include_archived": {"type": "boolean"}}
-        reads = {
-            "relationship_roles_list": ({}, (), instruction_text('operations-list-preferred-relationship-roles-custom-snake-case-names')),
-            "relationships_list": ({**PAGE, **filters}, (), instruction_text('operations-find-directional-relationships-by-source-target-role-or')),
-            "relationships_get": ({"relationship_id": UUID}, ("relationship_id",), instruction_text('operations-read-one-relationship-including-direction-role-explanation-and')),
-            "context_items_list": ({**PAGE, **plain(materials.filters), "type": item["properties"]["type"], "query": filters["query"], "include_archived": filters["include_archived"], "include_sources": {"type": "boolean"}}, (), instruction_text('operations-find-existing-context-items-before-linking-them-filter')),
-            "context_items_get": ({"item": item}, ("item",), instruction_text('operations-resolve-a-context-item-to-its-current-title')),
-            "context_navigation_get": ({}, (), instruction_text('operations-read-authorized-table-product-and-people-counts-without')),
-            "context_graph_get": ({"item": item, "include_archived": filters["include_archived"]}, (), instruction_text('operations-read-the-project-context-map-or-one-item')),
-        }
-        descriptors = []
-        # An edge named by its own id runs where it is (both its endpoints stay in that one scope).
         lookup = RecordLookup(Family("relationships", "relationship_id", "relationships_get", "Relationship",
                                      global_gate=lambda ctx, uow: task_context(ctx, {"scope": "global"}, uow)))
-        located = lambda properties: dict(locate_scope=lookup) if "relationship_id" in properties else {}
-        for name, (properties, required, description) in reads.items():
-            scoped = {**GLOBAL_SCOPE, "description": description + GLOBAL_NOTE} if name in SCOPED else {"description": description}
-            if "relationship_id" in properties:
-                scoped = {**scoped, **located(properties), "description": scoped["description"] + LOCATED}
-            descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties} if name in SCOPED else properties, required),
-                effect_kind="read", supports_signoff=False, **scoped,
-                read=lambda ctx, args, options, uow, op=name: self.read(op, ctx, args, uow)))
-        writes = {
-            "relationships_create": (fields, ("source", "target", "role"), instruction_text('operations-create-a-directional-relationship-prefer-predefined-roles-custom')),
-            "relationships_update": ({"relationship_id": UUID, "changes": {**schema(fields), "minProperties": 1}}, ("relationship_id", "changes"), instruction_text('operations-edit-a-relationship-s-endpoints-role-or-explanation')),
-            "relationships_remove": ({"relationship_id": UUID}, ("relationship_id",), instruction_text('operations-remove-only-this-relationship-using-its-expected-revision')),
-        }
-        for name, (properties, required, description) in writes.items():
-            descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required),
-                description=description + GLOBAL_NOTE + (LOCATED if "relationship_id" in properties else ""),
-                **GLOBAL_SCOPE, **located(properties), prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
-                apply=self.apply, validate_targets=self.validate_prepared))
-        descriptors.append(OperationDescriptor("context_items_archive", schema({"item": item, "archived": {"type": "boolean"}}, ("item", "archived")),
-            description=instruction_text('operations-archive-or-restore-an-item-without-deleting-its'),
-            prepare=self.ports.archive.prepare, apply=self.ports.archive.apply))
-        descriptors.append(OperationDescriptor("materials_update", schema({"material_id": UUID,
-            "changes": {**schema({"material_type": {"enum": list(materials.material_types)}, "tags": plain(materials.tags)}), "minProperties": 1}}, ("material_id", "changes")),
-            description=instruction_text('operations-classify-a-project-material-or-replace-its-descriptive'),
-            prepare=materials.prepare, apply=materials.apply))
-        descriptors.extend(self.reviews.descriptors())
-        return tuple(descriptors)
 
-    # -- helpers ---------------------------------------------------------------------------------------------------
+        def describe(name, properties, required, description, **fields):
+            if name in SCOPED_READS + SCOPED_WRITES:
+                properties, description = {"scope": {"enum": ["project", "global"]}, **properties}, description + GLOBAL_NOTE
+                fields |= {"scope_kinds": frozenset({"project", "global"}), "global_capability": "read_global_context",
+                           "resolve_namespace": task_namespace}
+            if "relationship_id" in properties:
+                fields["locate_scope"], description = lookup, description + LOCATED
+            return OperationDescriptor(name, schema(properties, required), description=description, **fields)
+
+        def read(name, properties, required, description):
+            return describe(name, properties, required, description, effect_kind="read", supports_signoff=False,
+                            read=lambda ctx, args, options, uow: self.read(name, ctx, args, uow))
+
+        def write(name, properties, required, description):
+            return describe(name, properties, required, description, apply=self.apply, validate_targets=self.validate_prepared,
+                            prepare=lambda ctx, args, options, uow: self.prepare(name, ctx, args, options, uow))
+
+        item, flag, materials, archive = self.items.item_schema, {"type": "boolean"}, self.ports.materials, self.ports.archive
+        kind, edge, query = item["properties"]["type"], {"relationship_id": UUID}, {"type": "string", "maxLength": 500}
+        fields = {"source": item, "target": item, "role": ROLE, "context": {"type": "string", "maxLength": 20000}}
+
+        def changes(properties):
+            return {"changes": {**schema(properties), "minProperties": 1}}
+
+        return (
+            read("relationship_roles_list", {}, (),
+                 instruction_text("operations-list-preferred-relationship-roles-custom-snake-case-names")),
+            read("relationships_list", {**PAGE, "source": item, "target": item, "source_type": kind, "target_type": kind, "item": item,
+                                        "direction": {"enum": ["incoming", "outgoing", "both"]}, "role": ROLE, "query": query,
+                                        "include_archived": flag}, (),
+                 instruction_text("operations-find-directional-relationships-by-source-target-role-or")),
+            read("relationships_get", edge, ("relationship_id",),
+                 instruction_text("operations-read-one-relationship-including-direction-role-explanation-and")),
+            read("context_items_list", {**PAGE, **plain(materials.filters), "type": kind, "query": query, "include_archived": flag,
+                                        "include_sources": flag}, (),
+                 instruction_text("operations-find-existing-context-items-before-linking-them-filter")),
+            read("context_items_get", {"item": item}, ("item",),
+                 instruction_text("operations-resolve-a-context-item-to-its-current-title")),
+            read("context_navigation_get", {}, (), instruction_text("operations-read-authorized-table-product-and-people-counts-without")),
+            read("context_graph_get", {"item": item, "include_archived": flag}, (),
+                 instruction_text("operations-read-the-project-context-map-or-one-item")),
+            write("relationships_create", fields, ("source", "target", "role"),
+                  instruction_text("operations-create-a-directional-relationship-prefer-predefined-roles-custom")),
+            write("relationships_update", {**edge, **changes(fields)}, ("relationship_id", "changes"),
+                  instruction_text("operations-edit-a-relationship-s-endpoints-role-or-explanation")),
+            write("relationships_remove", edge, ("relationship_id",),
+                  instruction_text("operations-remove-only-this-relationship-using-its-expected-revision")),
+            describe("context_items_archive", {"item": item, "archived": flag}, ("item", "archived"),
+                     instruction_text("operations-archive-or-restore-an-item-without-deleting-its"),
+                     prepare=archive.prepare, apply=archive.apply),
+            describe("materials_update", {"material_id": UUID, **changes({
+                "material_type": {"enum": [*materials.material_types]}, "tags": plain(materials.tags)})}, ("material_id", "changes"),
+                     instruction_text("operations-classify-a-project-material-or-replace-its-descriptive"),
+                     prepare=materials.prepare, apply=materials.apply),
+            *self.reviews.descriptors())
 
     def edge_view(self, edge):
-        return edge_view(edge, self.ports.roles)
+        source, target = endpoints(edge)
+        return {**{name: value for name, value in edge.items() if name not in ("from_type", "from_id", "to_type", "to_id")},
+                "source": source, "target": target, "predefined": edge["role"] in self.ports.roles}
 
     def generic_role(self, role):
-        if role in self.ports.workflow_roles:
-            raise DomainError("workflow_required", f"Use {self.ports.workflow_roles[role]} to change {role} relationships")
+        if tool := self.ports.workflow_roles.get(role):
+            raise DomainError("workflow_required", f"Use {tool} to change {role} relationships")
 
     def visible_edge(self, ctx, edge, uow, origin=_HERE):
-        """An edge with both endpoints as the caller may read them. ``origin`` is the scope the edge was written in when that
-        is not the selected one (a link a moved Task left behind, see ``stay_edges``): its other endpoint is read there."""
-        source, target = endpoints(edge)
-        return {**self.edge_view(edge), "source_item": self.endpoint(ctx, source, uow, origin),
-                "target_item": self.endpoint(ctx, target, uow, origin)}
+        """The edge with both of its items as the caller may read them. ``origin`` is the scope where the edge was written."""
+        view = self.edge_view(edge)
+        return {**view, **{f"{end}_item": self.endpoint(ctx, view[end], uow, origin) for end in ("source", "target")}}
 
     def endpoint(self, ctx, item, uow, origin=_HERE):
-        """One endpoint, resolved in its own scope. A Task, Table or project document that a relocation took out of the edge's
-        scope is read where its audited move record says it is now, with the caller's authority there; anything else
-        unavailable stays unavailable."""
+        """The item in the scope of its edge, or else where a recorded move took it, read with the caller's rights there."""
         here = ctx.project_id if origin is _HERE else origin
         if item["type"] == "task" and here != ctx.project_id and self.task_here(ctx, item, uow):
             return self.items.resolve(ctx, item, uow)
         try:
             return self.items.resolve(self.scoped(ctx, here, uow), item, uow)
         except DomainError as error:
-            if error.code not in UNAVAILABLE or item["type"] not in MOVABLE_ENDS:
-                raise
-            location = current_place(uow, item["type"], here, item["id"])
+            location = current_place(uow, item["type"], here, item["id"]) if error.code in UNAVAILABLE else here
             if location == here:
                 raise
         return {**self.items.resolve(self.scoped(ctx, location, uow), item, uow), "project_id": location, "moved": True}
 
     @staticmethod
     def task_here(ctx, item, uow):
-        return uow.connection.execute("SELECT 1 FROM tasks WHERE project_id IS ? AND id=?", (ctx.project_id, item["id"])).fetchone() is not None
+        return bool(uow.connection.execute("SELECT 1 FROM tasks WHERE project_id IS ? AND id=?", (ctx.project_id, item["id"])).fetchone())
 
     def scoped(self, ctx, scope, uow):
-        """``ctx`` selected on ``scope`` with the caller's current reach there; a scope they cannot enter is unavailable."""
         if scope == ctx.project_id:
             return ctx
         try:
@@ -173,140 +150,104 @@ class RelationshipOperations:
             raise DomainError("not_found", "Reference scope is unavailable") from None
 
     def stay_edges(self, ctx, args, uow):
-        """``(edge, origin)`` for the links a moved Task left in the scopes it stayed in before (a relocation never carries
-        a link whose other end stays behind). Only a listing that names a Task of the selected scope sees them, and only the
-        links written during that very Task's stay there (``proven_journey``); another Task that reused the id elsewhere,
-        before it arrived or after it left, links nothing."""
-        tasks = {item["id"] for item in (args.get("source"), args.get("target"), args.get("item")) if item and item["type"] == "task"}
+        """``(edge, origin)`` of the edges that the named Tasks left in the scopes where they were before. Only those written while that
+        very Task was there count, since another Task may have had its id."""
+        wanted = [args.get(name) for name in ("source", "target")]
+        role = {"role": args["role"]} if args.get("role") is not None else {}
         found = []
-        for task_id in sorted(tasks):
-            stays = proven_journey(uow, ctx.project_id, task_id) or []
-            for scope, since, until in stays[1:]:
-                role = args.get("role")
-                for edge in rows(uow, "relationships", scope, where="((from_type='task' AND from_id=?) OR (to_type='task' AND to_id=?))"
-                                 + (" AND role=?" if role is not None else ""), parameters=(task_id, task_id, *((role,) if role is not None else ()))):
-                    source, target = endpoints(edge)
-                    if ((args.get("source") and source != args["source"]) or (args.get("target") and target != args["target"])
-                            or not (since <= edge["created_at"] and (until is None or edge["created_at"] < until))):
-                        continue
-                    found.append((edge, scope))
+        for task_id in sorted({item["id"] for item in (*wanted, args.get("item")) if item and item["type"] == "task"}):
+            for scope, since, until in (proven_journey(uow, ctx.project_id, task_id) or ())[1:]:
+                of_task = "(from_type='task' AND from_id=? OR to_type='task' AND to_id=?)" + " AND role=?" * len(role)
+                for edge in rows(uow, "relationships", scope, where=of_task, parameters=(task_id, task_id, *role.values())):
+                    named = all(item in (None, end) for item, end in zip(wanted, endpoints(edge)))
+                    if named and since <= edge["created_at"] and (until is None or edge["created_at"] < until):
+                        found.append((edge, scope))
         return found
 
-    # -- reads -----------------------------------------------------------------------------------------------------
-
     def read(self, operation, ctx, args, uow):
-        if operation in SCOPED:
+        if operation in SCOPED_READS:
             ctx = task_context(ctx, args, uow)
         if operation == "context_navigation_get":
             return self.ports.navigation.read(ctx, args, uow)
         if operation == "context_graph_get":
             return self.graph(ctx, args, uow)
         if operation == "relationship_roles_list":
-            return {"roles": [{"role": name, "label": labels[0], "inverse_label": labels[1],
-                               "workflow_tool": self.ports.workflow_roles.get(name)} for name, labels in self.ports.roles.items()]}
+            return {"roles": [{"role": name, "label": label, "inverse_label": inverse, "workflow_tool": self.ports.workflow_roles.get(name)}
+                              for name, (label, inverse) in self.ports.roles.items()]}
         if operation == "context_items_get":
             return {"item": self.items.resolve(ctx, args["item"], uow)}
         if operation == "relationships_get":
             edge = uow.repository("relationships", project_id=ctx.project_id).get(args["relationship_id"], required=True)
             return {"relationship": self.visible_edge(ctx, edge, uow)}
-        found = []
-        if operation == "context_items_list":
-            for item in self.items.candidates(ctx, uow, args.get("type")):
-                try:
-                    value = self.items.resolve(ctx, item, uow)
-                except DomainError as exc:
-                    if exc.code not in UNAVAILABLE:
-                        raise
-                    continue
-                if value["archived"] and not args.get("include_archived"):
-                    continue
-                if value["raw_source"] and not args.get("include_sources"):
-                    continue
-                if not self.ports.materials.matches(value, args):
-                    continue
-                if args.get("query") and args["query"].casefold() not in (value["label"] + " " + value["summary"]).casefold():
-                    continue
-                found.append(value)
-        else:
-            for item in (args.get("source"), args.get("target"), args.get("item")):
-                if item:
-                    self.items.resolve(ctx, item, uow)
-            current = [(edge, _HERE) for edge in related_rows(uow, ctx.project_id, source=args.get("source"), target=args.get("target"), role=args.get("role"))]
-            for edge, origin in current + self.stay_edges(ctx, args, uow):
-                source, target = endpoints(edge)
-                if args.get("source_type") and source["type"] != args["source_type"]:
-                    continue
-                if args.get("target_type") and target["type"] != args["target_type"]:
-                    continue
-                if args.get("item"):
-                    direction = args.get("direction", "both")
-                    if not ((direction != "incoming" and source == args["item"]) or (direction != "outgoing" and target == args["item"])):
-                        continue
-                try:
-                    value = self.visible_edge(ctx, edge, uow, origin)
-                except DomainError as exc:
-                    if exc.code not in UNAVAILABLE:
-                        raise
-                    continue
-                if not args.get("include_archived") and (value["source_item"]["archived"] or value["target_item"]["archived"]):
-                    continue
-                if args.get("query") and args["query"].casefold() not in (edge["context"] + " " + edge["role"] + " " + value["source_item"]["label"] + " " + value["target_item"]["label"]).casefold():
-                    continue
-                found.append(value)
-        selected, cursor = page(found, args, ctx.project_id, operation)
+        found = self._items(ctx, args, uow) if operation == "context_items_list" else self._edges(ctx, args, uow)
+        query = args.get("query", "").casefold()
+        selected, cursor = page([value for value, text in found if query in text.casefold()], args, ctx.project_id, operation)
         return {"items": selected, "next_cursor": cursor}
 
-    def graph(self, ctx, args, uow):
-        key = lambda item: (item["type"], item["id"])
-        nodes = {}
-        if args.get("item"):
-            self.items.resolve(ctx, args["item"], uow)
-        for item in self.items.candidates(ctx, uow):
-            try:
-                value = self.items.resolve(ctx, item, uow)
-            except DomainError as error:
-                if error.code not in UNAVAILABLE:
-                    raise
-                continue
-            if value["raw_source"] or (value["archived"] and not args.get("include_archived")):
-                continue
-            nodes[key(item)] = value
-        edges = [self.edge_view(edge) for edge in related_rows(uow, ctx.project_id)
-                 if all(key(endpoint) in nodes for endpoint in endpoints(edge))]
-        if args.get("item"):
-            edges = [edge for edge in edges if args["item"] in (edge["source"], edge["target"])]
-            chosen = {key(args["item"]), *[key(endpoint) for edge in edges for endpoint in (edge["source"], edge["target"])]}
-            nodes = {identity: value for identity, value in nodes.items() if identity in chosen}
-        return {"nodes": list(nodes.values()), "edges": edges}
+    def _shown_items(self, ctx, args, uow, kind=None):
+        """The readable candidates, and no raw source unless ``args`` ask for them."""
+        for item in self.items.candidates(ctx, uow, kind):
+            value = available(self.items.resolve, ctx, item, uow)
+            if (value and (args.get("include_archived") or not value["archived"])
+                    and (args.get("include_sources") or not value["raw_source"])):
+                yield item, value
 
-    # -- writes ----------------------------------------------------------------------------------------------------
+    def _items(self, ctx, args, uow):
+        for _, value in self._shown_items(ctx, args, uow, args.get("type")):
+            if self.ports.materials.matches(value, args):
+                yield value, value["label"] + " " + value["summary"]
+
+    def _edges(self, ctx, args, uow):
+        source, target, item, direction = args.get("source"), args.get("target"), args.get("item"), args.get("direction", "both")
+        for named in filter(None, (source, target, item)):
+            self.items.resolve(ctx, named, uow)
+        current = [(edge, _HERE) for edge in related_rows(uow, ctx.project_id, source=source, target=target, role=args.get("role"))]
+        for edge, origin in current + self.stay_edges(ctx, args, uow):
+            start, end = endpoints(edge)
+            if (args.get("source_type", start["type"]) != start["type"] or args.get("target_type", end["type"]) != end["type"]
+                    or item and not (direction != "incoming" and start == item or direction != "outgoing" and end == item)):
+                continue
+            value = available(self.visible_edge, ctx, edge, uow, origin)
+            if value and (args.get("include_archived") or not (value["source_item"]["archived"] or value["target_item"]["archived"])):
+                yield value, " ".join((edge["context"], edge["role"], value["source_item"]["label"], value["target_item"]["label"]))
+
+    def graph(self, ctx, args, uow):
+        item = args.get("item")
+        if item:
+            self.items.resolve(ctx, item, uow)
+        nodes = {_key(node): value for node, value in self._shown_items(ctx, {**args, "include_sources": False}, uow)}
+        edges = [self.edge_view(edge) for edge in related_rows(uow, ctx.project_id) if nodes.keys() >= {*map(_key, endpoints(edge))}]
+        if item:
+            edges = [edge for edge in edges if item in (edge["source"], edge["target"])]
+            near = {_key(item), *(_key(edge[end]) for edge in edges for end in ("source", "target"))}
+            nodes = {key: value for key, value in nodes.items() if key in near}
+        return {"nodes": [*nodes.values()], "edges": edges}
 
     def prepare(self, operation, ctx, args, options, uow):
         ctx = task_context(ctx, args, uow)
-        builder = PlanBuilder(ctx, operation, args, "Update context relationship", clock=self.clock,
-                              namespace=task_namespace(ctx, args))
-        creating = operation == "relationships_create"
-        identity = new_id() if creating else args["relationship_id"]
-        before = None if creating else uow.repository("relationships", project_id=ctx.project_id).get(identity, required=True)
-        if before:
+        builder = PlanBuilder(ctx, operation, args, "Update context relationship", clock=self.clock, namespace=task_namespace(ctx, args))
+        before, identity = None, args.get("relationship_id")
+        if operation != "relationships_create":
+            before = uow.repository("relationships", project_id=ctx.project_id).get(identity, required=True)
             require_revision(before, options.expected_revision)
             self.generic_role(before["role"])
             for item in endpoints(before):
                 self.items.resolve(ctx, item, uow, builder)
         if operation == "relationships_remove":
             builder.record("relationships", identity, before, {}, action="delete")
-        else:
-            proposed = {**(self.edge_view(before) if before else {}), **plain(args if creating else args["changes"])}
-            self.generic_role(proposed["role"])
-            for key in ("source", "target"):
-                self.items.resolve(ctx, proposed[key], uow, builder)
-                proposed[key] = self.items.relationship_item(ctx, proposed[key], uow)
-                self.items.resolve(ctx, proposed[key], uow, builder)
-            values = edge_values(proposed["source"], proposed["target"], proposed["role"], proposed.get("context", ""))
-            values["updated_at"] = builder.at
-            if creating:
-                values.update(id=identity, created_at=builder.at)
-            builder.record("relationships", identity, before, values)
+            return builder.build()
+        proposed = {**self.edge_view(before), **args["changes"]} if before else args
+        self.generic_role(proposed["role"])
+        ends = []
+        for item in (proposed["source"], proposed["target"]):
+            self.items.resolve(ctx, item, uow, builder)
+            ends.append(self.items.relationship_item(ctx, item, uow))
+            self.items.resolve(ctx, ends[-1], uow, builder)
+        values = {**edge_values(*ends, proposed["role"], proposed.get("context", "")), "updated_at": builder.at}
+        if not before:
+            identity = new_id()
+            values |= {"id": identity, "created_at": builder.at}
+        builder.record("relationships", identity, before, values)
         return builder.build()
 
     def validate_prepared(self, ctx, plan, uow):
@@ -314,10 +255,8 @@ class RelationshipOperations:
         for change in plan.changes:
             if change.resource.resource_type != "relationships":
                 continue
-            before = uow.repository("relationships", project_id=ctx.project_id).get(change.resource.resource_id)
-            for edge in (before, {**(before or {}), **plain(change.values)}):
-                if not edge:
-                    continue
+            before = uow.repository("relationships", project_id=ctx.project_id).get(change.resource.resource_id) or {}
+            for edge in filter(None, (before, {**before, **change.values})):
                 self.generic_role(edge["role"])
                 for item in endpoints(edge):
                     self.items.resolve(ctx, item, uow)
@@ -329,10 +268,9 @@ class RelationshipOperations:
         before = edges.get(identity)
         apply_records(ctx, plan, uow)
         row = edges.get(identity)
-        data = {"relationship": self.visible_edge(ctx, row, uow)} if row else {"removed_id": identity}
-        closed = []
-        if before:  # a removal closes both ends; an update closes only the ends it replaced
-            kept = endpoints(row) if row else (None, None)
-            closed = [(current_place(uow, "task", ctx.project_id, old["id"]), old["id"])
-                      for old, new in zip(endpoints(before), kept) if old["type"] == "task" and old != new]
-        return OperationResult.ok(data, warnings=open_outcome_warnings(self.items.application, ctx, closed, uow))
+        # The Tasks that this edge no longer names may have open outcomes to tell of.
+        replaced = zip(endpoints(before), endpoints(row) if row else (None, None)) if before else ()
+        closed = [(current_place(uow, "task", ctx.project_id, old["id"]), old["id"])
+                  for old, new in replaced if old["type"] == "task" and old != new]
+        return OperationResult.ok({"relationship": self.visible_edge(ctx, row, uow)} if row else {"removed_id": identity},
+                                  warnings=open_outcome_warnings(self.items.application, ctx, closed, uow))

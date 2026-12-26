@@ -11,7 +11,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from qorqut_agentic import workflows
 from qorqut_agentic.catalog import workflow_semantic_issues
 from qorqut_agentic.errors import (InvalidRequestError, NotFoundError, OperationConflictError, StateConflictError,
                                    ValidationFailedError)
@@ -853,16 +855,9 @@ class StepToolTests(StepModelCase):
         run = self.write_ready()
         operation_id = "tool-interrupted"
         # The first call got as far as the tool and no further: the operation is reserved and the receipt exists.
-        original = self.workflows._event
-
-        def crash(*args, **kwargs):
-            raise RuntimeError("interrupted")
-        self.workflows._event = crash
-        try:
+        with mock.patch.object(workflows._Run, "event", side_effect=RuntimeError("interrupted")):
             with self.assertRaises(RuntimeError):
                 self.run_tool(run, {"context": 2}, operation_id=operation_id)
-        finally:
-            self.workflows._event = original
         calls = len(self.runtime.calls)
         self.assertEqual(calls, 1)
         self.assertEqual(self.step(self.get(run), "write")["data"], [])

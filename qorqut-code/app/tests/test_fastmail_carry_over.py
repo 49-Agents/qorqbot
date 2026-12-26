@@ -186,8 +186,8 @@ class CarryOverTest(unittest.TestCase):
 
     def test_the_service_start_asks_for_the_switches_of_both_converted_extensions_in_their_own_guard(self):
         source = (Path(carry.__file__).resolve().parents[1] / "service" / "runtime.py").read_text()
-        self.assertIn('("google_carry_over", "google_switches_failed")', source)
-        self.assertIn('("fastmail_carry_over", "fastmail_switches_failed")', source)
+        self.assertIn('for name in ("google", "fastmail"):', source)
+        self.assertIn('f"qorqut.bootstrap.{name}_carry_over"', source)
         self.assertEqual(source.count(".apply_switches("), 1, "one loop, one guard for each module")
 
     def test_the_names_are_the_ones_the_extension_and_the_launcher_use(self):

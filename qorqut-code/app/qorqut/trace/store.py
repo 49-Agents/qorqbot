@@ -1,60 +1,3 @@
-"""The Trace store: one derived SQLite file of ordered events (``docs/TRACE.md`` section 1).
-
-The file is ``operations/.runtime/trace.sqlite3`` (WAL). It is derived from what Qorqbot already keeps (the captured
-transcripts and a few operations tables), so it has no store-upgrade step and no history catalog entry: delete it and it
-rebuilds. It holds one-line summaries, references and source pointers, never bodies; ``read_body`` reads a body from the
-captured transcript or the operations table row that the ``source`` of an event names.
-
-Public names (the other Trace modules import these; the signatures are stable):
-
-``SCHEMA_VERSION``
-    The code's schema version, kept in ``PRAGMA user_version``.
-``trace_path(instance_root) -> Path``
-    ``<instance_root>/operations/.runtime/trace.sqlite3``.
-``open_trace(instance_root, *, readonly=False) -> sqlite3.Connection``
-    Opens the store with ``sqlite3.Row`` rows. A writer connection creates the file and its tables, and drops and rebuilds
-    them when the file's ``user_version`` differs from ``SCHEMA_VERSION`` (the file is derived, so nothing is lost). A
-    ``readonly`` connection never creates or changes anything: it raises ``TraceUnavailable`` when the file is missing or
-    was written by another schema version.
-``event_id(source, kind, sub="") -> str``
-    ``sha256("{source}|{kind}|{sub}")`` hex, first 32 characters. ``sub`` tells apart several events that come from one
-    source record (for example the content-block index inside one transcript record).
-``norm_ts(value) -> str | None``
-    Any timestamp form seen in the app to ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (UTC): ISO 8601 with ``Z`` or any offset, with or
-    without a fraction, ``T`` or a space, a date alone, unix seconds and unix milliseconds (as numbers or numeric text) and
-    ``datetime`` values. ``None`` and the empty string give ``None``; anything else raises ``ValueError``.
-``upsert(conn, rows, *, commit=True) -> int``
-    ``INSERT OR REPLACE`` events and fills ``event_agents`` and ``events_text`` for them, so re-indexing is idempotent. A row
-    is a mapping:
-
-    * required: ``ts``, ``actor``, ``kind``, ``summary``, ``source``, ``producer``;
-    * optional: ``sub`` (default ``""``), ``id`` (default ``event_id(source, kind, sub)``), ``ts_end``, ``agent_id``,
-      ``target``, ``full`` (default 0), ``conversation_id``, ``turn_id``, ``refs`` (a dict; or ``refs_json`` text),
-      ``agents`` (agent ids that the event belongs to besides ``agent_id``, which is always included) and ``text`` (the text
-      that ``trace_search`` finds the event by; default the summary).
-
-    ``summary`` is made one line of at most 200 characters and is never empty. ``kind`` and ``producer`` are checked against
-    the contract. ``events_text`` is addressed by a rowid taken from the event id, and its ``id`` column holds the event id:
-    search with ``events_text MATCH ?`` and join ``events_text.id`` to ``events.id``.
-``get_position(conn, producer, source) -> str | None`` / ``set_position(conn, producer, source, position, *, commit=True)``
-    The incremental indexing state of one source (kept as text; the producer decides what it means).
-``ensure_schema(conn)``
-    The tables and the version on any connection (``open_trace`` does it, with the rebuild rule, for the real file).
-``delete_producer(conn, producer, *, commit=True) -> int``
-    Forgets everything one producer wrote (events, their agents and search text, and its positions).
-``delete_conversation(conn, producer, conversation_id, *, commit=True) -> int``
-    Forgets the events of one conversation (and their ``event_agents`` and ``events_text`` rows) and its position rows.
-``archive_source(provider, conversation_id, offset, length) -> str`` / ``parse_source(source) -> tuple``
-    Build and split ``archive:<provider>/<conversation>#<offset>+<length>`` and ``db:<table>#<id>``.
-``read_body(instance_root, source, *, persisted=None, agent_id=None) -> str | dict | None``
-    The record that ``source`` names. For ``archive:`` sources: the text of the record's line in the archived
-    ``payload.raw`` (the exact bytes by offset and length, decoded as UTF-8, without the trailing newline). With
-    ``persisted=<file name>``: instead the text of that file from the conversation's archived ``tool-results/`` folder (a large
-    tool result Claude Code moved out of the transcript). For ``db:`` sources: the table row as a dict, read from the
-    operations database through a read-only connection. ``None`` when it cannot be found. ``agent_id`` only speeds up the
-    search for the conversation's archive folder.
-"""
-
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -72,36 +15,25 @@ from qorqut_system import private_files
 from qorqut_system.errors import LayerError
 
 SCHEMA_VERSION = 1
-
 PRODUCER_TRANSCRIPT = "transcript"
 PRODUCER_RECORDS = "records"
-PRODUCERS = frozenset({PRODUCER_TRANSCRIPT, PRODUCER_RECORDS})
-
-TRANSCRIPT_KINDS = frozenset({
-    "owner_message", "owner_interrupt", "session_cut", "assistant_text", "thinking", "tool_call", "agent_message_sent", "signoff_raised",
-    "email_read", "browser_action", "nudge", "bootstrap_recovery", "wake", "handoff_request", "session_start",
-    "system_notice",
-})
-RECORDS_KINDS = frozenset({
-    "signoff_answered", "signoff_note", "signoff_draft_edit", "signoff_outcome", "owner_action", "agent_message",
-    "thread_comment", "telegram_in", "inbox_event", "process_start", "process_end", "compaction",
-})
-KINDS = TRANSCRIPT_KINDS | RECORDS_KINDS
-
+PROVIDERS = ("claude", "codex")
+# Kinds of the producer records -> whether a page shows the event's whole text by default.
+RECORDS_FULL = {"signoff_answered": 1, "signoff_note": 1, "signoff_draft_edit": 1, "signoff_outcome": 0, "owner_action": 1,
+                "agent_message": 1, "thread_comment": 1, "telegram_in": 1, "inbox_event": 0, "process_start": 0,
+                "process_end": 0, "compaction": 0}
+KINDS = {"owner_message", "owner_interrupt", "session_cut", "assistant_text", "thinking", "tool_call", "agent_message_sent",
+         "signoff_raised", "email_read", "browser_action", "nudge", "bootstrap_recovery", "wake", "handoff_request",
+         "session_start", "system_notice", *RECORDS_FULL}
 SUMMARY_MAX = 200
-# The text of one event in ``events_text``: the longest message or tool input kept for search.
 SEARCH_TEXT_MAX = 50_000
-# The longest single record ``read_body`` returns (the archive's own record cap).
 MAX_BODY_BYTES = 32 * 1024 * 1024
+TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,254}")
 
-DB_FILE = "trace.sqlite3"
-_TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
-_NUMERIC = re.compile(r"^[+-]?\d+(\.\d+)?$")
-_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,254}")
-_TABLE_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-
+# SQLite stores this text in the file, so it stays byte for byte, blanks included.
 SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS events (
+    ("TABLE", """events (
   id              TEXT PRIMARY KEY,
   ts              TEXT NOT NULL,
   ts_end          TEXT,
@@ -116,31 +48,42 @@ SCHEMA = (
   refs_json       TEXT NOT NULL DEFAULT '{}',
   source          TEXT NOT NULL,
   producer        TEXT NOT NULL
-)""",
-    "CREATE INDEX IF NOT EXISTS events_ts ON events(ts)",
-    "CREATE INDEX IF NOT EXISTS events_kind_ts ON events(kind, ts)",
-    "CREATE INDEX IF NOT EXISTS events_conv ON events(conversation_id, ts)",
-    """CREATE TABLE IF NOT EXISTS event_agents (
+)"""),
+    ("INDEX", "events_ts ON events(ts)"),
+    ("INDEX", "events_kind_ts ON events(kind, ts)"),
+    ("INDEX", "events_conv ON events(conversation_id, ts)"),
+    ("TABLE", """event_agents (
   event_id TEXT NOT NULL, agent_id TEXT NOT NULL, PRIMARY KEY (event_id, agent_id)
-) WITHOUT ROWID""",
-    "CREATE INDEX IF NOT EXISTS event_agents_agent ON event_agents(agent_id, event_id)",
-    "CREATE VIRTUAL TABLE IF NOT EXISTS events_text USING fts5(id UNINDEXED, text)",
-    """CREATE TABLE IF NOT EXISTS index_state (
+) WITHOUT ROWID"""),
+    ("INDEX", "event_agents_agent ON event_agents(agent_id, event_id)"),
+    ("VIRTUAL TABLE", "events_text USING fts5(id UNINDEXED, text)"),
+    ("TABLE", """index_state (
   producer TEXT, source TEXT, position TEXT, updated_at TEXT, PRIMARY KEY (producer, source)
-)""",
+)"""),
 )
-_INSERT = ("INSERT OR REPLACE INTO events (id, ts, ts_end, agent_id, actor, target, kind, summary, full, conversation_id, "
-           "turn_id, refs_json, source, producer) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 
 
 class TraceUnavailable(RuntimeError):
-    """The store is missing or was written by another schema version (a read-only open never repairs it)."""
+    pass
 
-
-# ----- file and schema ------------------------------------------------------------------------------------------------------
 
 def trace_path(instance_root) -> Path:
-    return Path(instance_root) / "operations" / ".runtime" / DB_FILE
+    return Path(instance_root, "operations", ".runtime", "trace.sqlite3")
+
+
+def _connect(path, **options) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, **options)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _current(conn) -> bool:
+    return conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def _create(conn) -> None:
+    for what, text in SCHEMA:
+        conn.execute(f"CREATE {what} IF NOT EXISTS {text}")
 
 
 def open_trace(instance_root, *, readonly: bool = False) -> sqlite3.Connection:
@@ -148,189 +91,158 @@ def open_trace(instance_root, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         if not path.is_file():
             raise TraceUnavailable("The Trace has not been built yet")
-        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
-        conn.row_factory = sqlite3.Row
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        conn = _connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30)
+        if not _current(conn):
             conn.close()
             raise TraceUnavailable("The Trace was written by another version and is being rebuilt")
         return conn
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    conn = _connect(path, timeout=30, isolation_level=None)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    _prepare(conn)
+    if _current(conn):
+        _create(conn)  # puts back a table removed by hand, without a write when none is missing
+    else:
+        with transaction(conn):
+            if not _current(conn):  # another connection may have rebuilt it before this one got the lock
+                for name in ("events_text", "event_agents", "index_state", "events"):
+                    conn.execute(f"DROP TABLE IF EXISTS {name}")
+                ensure_schema(conn)
     conn.isolation_level = ""
     return conn
 
 
-def _prepare(conn: sqlite3.Connection) -> None:
-    """Create the tables of a new file, or drop and rebuild those of a file another schema version wrote."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version == SCHEMA_VERSION:
-        for statement in SCHEMA:
-            conn.execute(statement)  # idempotent; repairs a file whose tables were removed by hand
-        return
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        # Read again under the write lock: another connection may have rebuilt it meanwhile.
-        if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            for name in ("events_text", "event_agents", "index_state", "events"):
-                conn.execute(f"DROP TABLE IF EXISTS {name}")
-            for statement in SCHEMA:
-                conn.execute(statement)
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-
-
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """The tables and the version on any connection (a test's in-memory file). ``open_trace`` does this, with the rebuild rule,
-    for the real file."""
-    for statement in SCHEMA:
-        conn.execute(statement)
+    _create(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 @contextmanager
 def transaction(conn: sqlite3.Connection):
-    """One write transaction of an ``open_trace`` connection: ``BEGIN IMMEDIATE``, commit on success, roll back on error."""
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
     except BaseException:
-        if conn.in_transaction:   # SQLite may already have rolled back (for example when the disk is full)
+        if conn.in_transaction:  # SQLite rolls back by itself on some errors, a full disk for example
             conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
 
 
 @contextmanager
-def _write(conn: sqlite3.Connection, commit: bool):
-    """The unit of one writer call. ``commit=True`` makes it one transaction (or finishes the caller's open one); with
-    ``commit=False`` the caller owns the commit (``conn.commit()`` or ``transaction(conn)``)."""
-    if conn.in_transaction or not commit:
+def _write(conn, commit):
+    """One transaction, or a part of the caller's open one, which ``commit`` ends."""
+    if commit and not conn.in_transaction:
+        with transaction(conn):
+            yield
+    else:
         yield
         if commit:
             conn.commit()
-        return
-    with transaction(conn):
-        yield
 
-
-# ----- ids, times, text -----------------------------------------------------------------------------------------------------
 
 def event_id(source: str, kind: str, sub: object = "") -> str:
-    text = f"{source}|{kind}|{'' if sub is None else sub}"
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+    return hashlib.sha256(f"{source}|{kind}|{'' if sub is None else sub}".encode()).hexdigest()[:32]
 
 
 def norm_ts(value) -> str | None:
-    if value is None:
+    found = value.strip() if isinstance(value, str) else value
+    if found is None or found == "":
         return None
-    if isinstance(value, bool):
-        raise ValueError(f"not a timestamp: {value!r}")
-    if isinstance(value, datetime):
-        moment = value
-    elif isinstance(value, (int, float)):
-        moment = _from_number(value)
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        if _NUMERIC.match(text):
-            moment = _from_number(float(text))
-        else:
-            try:
-                moment = datetime.fromisoformat(text)
-            except ValueError as error:
-                raise ValueError(f"not a timestamp: {value!r}") from error
-    else:
-        raise ValueError(f"not a timestamp: {value!r}")
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).strftime(_TS_FORMAT)
-
-
-def _from_number(number) -> datetime:
-    # A magnitude of 1e11 or more is milliseconds (1e11 seconds is the year 5138; 1e11 ms is 1973).
-    seconds = number / 1000.0 if abs(number) >= 1e11 else number
+    if isinstance(found, str) and re.fullmatch(r"[+-]?\d+(\.\d+)?", found):
+        value = found = float(found)
+    seconds = isinstance(found, (int, float)) and not isinstance(found, bool)
+    if seconds and abs(found) >= 1e11:  # milliseconds: 1e11 s is the year 5138, 1e11 ms is 1973
+        found = found / 1000
     try:
-        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        if seconds:
+            found = datetime.fromtimestamp(found, timezone.utc)
+        elif isinstance(found, str):
+            found = datetime.fromisoformat(found)
+        elif not isinstance(found, datetime):
+            raise ValueError
     except (OverflowError, OSError, ValueError) as error:
-        raise ValueError(f"not a timestamp: {number!r}") from error
+        raise ValueError(f"not a timestamp: {value!r}") from error
+    if found.tzinfo is None:
+        found = found.replace(tzinfo=timezone.utc)
+    return found.astimezone(timezone.utc).strftime(TS_FORMAT)
 
 
 def now_ts() -> str:
-    return datetime.now(timezone.utc).strftime(_TS_FORMAT)
+    return norm_ts(datetime.now(timezone.utc))
+
+
+def offset_text(moment: datetime) -> str:
+    """``+hh:mm``"""
+    offset = moment.strftime("%z") or "+0000"
+    return f"{offset[:3]}:{offset[3:5]}"
 
 
 def one_line(text, limit: int = SUMMARY_MAX) -> str:
-    """Whitespace collapsed to single spaces and cut to ``limit`` characters (an ellipsis marks a cut)."""
-    if text is None:
-        return ""
-    flat = " ".join(str(text).split())
-    if len(flat) <= limit:
-        return flat
-    return flat[:max(limit - 1, 0)].rstrip() + "…"
+    flat = "" if text is None else " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[:max(limit - 1, 0)].rstrip() + "…"
+
+
+def loads(text):
+    """The JSON value, or ``None`` for no text or text that is no JSON."""
+    try:
+        return json.loads(text) if text else None
+    except (TypeError, ValueError):
+        return None
+
+
+def loads_dict(text) -> dict:
+    found = loads(text)
+    return found if isinstance(found, dict) else {}
+
+
+def part(value, key) -> dict:
+    """``value[key]`` when both are dicts, else an empty dict."""
+    found = value.get(key) if isinstance(value, dict) else None
+    return found if isinstance(found, dict) else {}
 
 
 def fts_rowid(event: str) -> int:
-    """The rowid of an event's ``events_text`` row: 60 bits of its id, so a row is replaced or deleted without a scan."""
     return int(event[:15], 16)
 
 
-# ----- writing --------------------------------------------------------------------------------------------------------------
-
-def _row(row: Mapping) -> tuple:
+def _prepared(row: Mapping) -> tuple:
+    """The values of the ``events`` row, the agents of the event and its search text."""
     producer, kind = row["producer"], row["kind"]
-    if producer not in PRODUCERS:
+    if producer not in (PRODUCER_TRANSCRIPT, PRODUCER_RECORDS):
         raise ValueError(f"unknown producer {producer!r}")
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
-    actor = row["actor"]
-    if not isinstance(actor, str) or not actor:
-        raise ValueError("actor is required")
-    source = row["source"]
-    if not isinstance(source, str) or not source:
-        raise ValueError("source is required")
-    stamp = norm_ts(row["ts"])
-    if stamp is None:
+    for name in ("actor", "source"):
+        if not row[name] or not isinstance(row[name], str):
+            raise ValueError(f"{name} is required")
+    ts = norm_ts(row["ts"])
+    if ts is None:
         raise ValueError("ts is required")
-    ident = row.get("id") or event_id(source, kind, row.get("sub", ""))
-    if row.get("refs_json") is not None:
-        refs_json = row["refs_json"]
-    else:
-        refs_json = json.dumps(row.get("refs") or {}, ensure_ascii=False, sort_keys=True, default=str)
-    summary = one_line(row.get("summary")) or kind
-    agents = [agent for agent in dict.fromkeys([row.get("agent_id"), *(row.get("agents") or ())]) if agent]
-    text = row.get("text")
-    text = summary if text is None else str(text)[:SEARCH_TEXT_MAX]
-    return ((ident, stamp, norm_ts(row.get("ts_end")), row.get("agent_id"), actor, row.get("target"), kind, summary,
-             1 if row.get("full") else 0, row.get("conversation_id"), row.get("turn_id"), refs_json, source, producer),
-            agents, text)
+    get = row.get
+    refs = get("refs_json")
+    if refs is None:
+        refs = json.dumps(get("refs") or {}, ensure_ascii=False, sort_keys=True, default=str)
+    summary = one_line(get("summary")) or kind
+    text = summary if get("text") is None else str(row["text"])[:SEARCH_TEXT_MAX]
+    return ((get("id") or event_id(row["source"], kind, get("sub", "")), ts, norm_ts(get("ts_end")), get("agent_id"),
+             row["actor"], get("target"), kind, summary, int(bool(get("full"))), get("conversation_id"), get("turn_id"), refs,
+             row["source"], producer),
+            {agent for agent in (get("agent_id"), *(get("agents") or ())) if agent}, text)
 
 
 def upsert(conn: sqlite3.Connection, rows: Iterable[Mapping], *, commit: bool = True) -> int:
-    """Write the events of ``rows`` (see the module docstring) with their agents and search text; return how many."""
-    batch = [_row(row) for row in rows]
-    if not batch:
-        return 0
-    # A batch may name one event twice (a provisional and a completed tool call): the last one wins.
-    batch = list({item[0][0]: item for item in batch}.values())
-    ids = [item[0][0] for item in batch]
-    with _write(conn, commit):
-        conn.executemany(_INSERT, [item[0] for item in batch])
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
-            conn.execute(f"DELETE FROM event_agents WHERE event_id IN ({','.join('?' * len(chunk))})", chunk)
-        conn.executemany("INSERT OR IGNORE INTO event_agents (event_id, agent_id) VALUES (?,?)",
-                         [(item[0][0], agent) for item in batch for agent in item[1]])
-        conn.executemany("INSERT OR REPLACE INTO events_text (rowid, id, text) VALUES (?,?,?)",
-                         [(fts_rowid(item[0][0]), item[0][0], item[2]) for item in batch])
+    # An event named twice (a call first pending, then complete) counts once and the last row wins.
+    batch = {values[0]: (values, agents, text) for values, agents, text in map(_prepared, rows)}
+    if batch:
+        with _write(conn, commit):
+            conn.executemany(f"INSERT OR REPLACE INTO events VALUES ({','.join('?' * 14)})",
+                             [values for values, _, _ in batch.values()])
+            conn.executemany("DELETE FROM event_agents WHERE event_id=?", [(ident,) for ident in batch])
+            conn.executemany("INSERT INTO event_agents VALUES (?,?)",
+                             [(ident, agent) for ident, (_, agents, _) in batch.items() for agent in agents])
+            conn.executemany("INSERT OR REPLACE INTO events_text (rowid, id, text) VALUES (?,?,?)",
+                             [(fts_rowid(ident), ident, text) for ident, (_, _, text) in batch.items()])
     return len(batch)
 
 
@@ -341,118 +253,91 @@ def get_position(conn: sqlite3.Connection, producer: str, source: str) -> str | 
 
 def set_position(conn: sqlite3.Connection, producer: str, source: str, position, *, commit: bool = True) -> None:
     with _write(conn, commit):
-        conn.execute("INSERT OR REPLACE INTO index_state (producer, source, position, updated_at) VALUES (?,?,?,?)",
-                     (producer, source, str(position), now_ts()))
+        conn.execute("INSERT OR REPLACE INTO index_state VALUES (?,?,?,?)", (producer, source, str(position), now_ts()))
 
 
-def _delete_events(conn: sqlite3.Connection, where: str, params: tuple) -> int:
-    ids = [row[0] for row in conn.execute(f"SELECT id FROM events WHERE {where}", params)]
-    for start in range(0, len(ids), 500):
-        chunk = ids[start:start + 500]
-        conn.execute(f"DELETE FROM event_agents WHERE event_id IN ({','.join('?' * len(chunk))})", chunk)
-        conn.executemany("DELETE FROM events_text WHERE rowid=?", [(fts_rowid(item),) for item in chunk])
-    conn.execute(f"DELETE FROM events WHERE {where}", params)
+def _forget(conn, commit, producer, events="", conversation=(), sources="", positions=()) -> int:
+    """Deletes a producer's events and positions; ``events`` and ``sources`` narrow the two with SQL and its parameters."""
+    chosen = f"FROM events WHERE producer=?{events}", (producer, *conversation)
+    with _write(conn, commit):
+        ids = [row[0] for row in conn.execute("SELECT id " + chosen[0], chosen[1])]
+        conn.executemany("DELETE FROM event_agents WHERE event_id=?", [(ident,) for ident in ids])
+        conn.executemany("DELETE FROM events_text WHERE rowid=?", [(fts_rowid(ident),) for ident in ids])
+        conn.execute("DELETE " + chosen[0], chosen[1])
+        conn.execute(f"DELETE FROM index_state WHERE producer=?{sources}", (producer, *positions))
     return len(ids)
 
 
 def delete_conversation(conn: sqlite3.Connection, producer: str, conversation_id: str, *, commit: bool = True) -> int:
-    """Forget what one conversation produced: its events, their agents and search text, and its position rows
-    (``archive:<provider>/<conversation>``)."""
-    with _write(conn, commit):
-        count = _delete_events(conn, "producer=? AND conversation_id=?", (producer, conversation_id))
-        conn.executemany("DELETE FROM index_state WHERE producer=? AND source=?",
-                         [(producer, f"archive:{provider}/{conversation_id}") for provider in ("claude", "codex")])
-    return count
+    return _forget(conn, commit, producer, " AND conversation_id=?", (conversation_id,), " AND source IN (?,?)",
+                   [f"archive:{provider}/{conversation_id}" for provider in PROVIDERS])
 
 
 def delete_producer(conn: sqlite3.Connection, producer: str, *, commit: bool = True) -> int:
-    """Forget everything one producer wrote: its events, their agents and search text, and its positions."""
-    with _write(conn, commit):
-        count = _delete_events(conn, "producer=?", (producer,))
-        conn.execute("DELETE FROM index_state WHERE producer=?", (producer,))
-    return count
+    return _forget(conn, commit, producer)
 
-
-# ----- sources and bodies ---------------------------------------------------------------------------------------------------
 
 def archive_source(provider: str, conversation_id: str, offset: int, length: int) -> str:
     return f"archive:{provider}/{conversation_id}#{offset}+{length}"
 
 
 def parse_source(source: str) -> tuple:
-    """``("archive", provider, conversation_id, offset, length)`` or ``("db", table, row_id)``; ``ValueError`` otherwise."""
+    """``("archive", provider, conversation, offset, length)`` or ``("db", table, row id)``."""
     if isinstance(source, str):
-        if source.startswith("archive:"):
-            head, _, tail = source[len("archive:"):].rpartition("#")
+        scheme, _, rest = source.partition(":")
+        if scheme == "archive":
+            head, _, span = rest.rpartition("#")
             provider, _, conversation = head.partition("/")
-            offset, _, length = tail.partition("+")
-            if provider in ("claude", "codex") and conversation and offset.isdigit() and length.isdigit():
-                return ("archive", provider, conversation, int(offset), int(length))
-        elif source.startswith("db:"):
-            table, _, row_id = source[len("db:"):].partition("#")
-            if _TABLE_NAME.fullmatch(table) and row_id:
-                return ("db", table, row_id)
+            offset, _, length = span.partition("+")
+            if provider in PROVIDERS and conversation and offset.isdigit() and length.isdigit():
+                return scheme, provider, conversation, int(offset), int(length)
+        table, _, row_id = rest.partition("#")
+        if scheme == "db" and row_id and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", table):
+            return scheme, table, row_id
     raise ValueError(f"not a Trace source: {source!r}")
 
 
 def archive_folder(instance_root, provider: str, conversation_id: str, *, agent_id: str | None = None) -> Path | None:
-    """The archive folder of one conversation (``…/transcripts/<provider>/<conversation>/``), or ``None``.
-
-    The folder of an agent is named by its id, or by a fixed name for the few global agents that keep one
-    (``config/global-agent-workspaces.json``); every agent folder is searched, since a conversation id is unique."""
     from qorqut.native_archive._types import encode_component
-    root = Path(instance_root)
-    encoded = encode_component(conversation_id)
-    agents = root / "operations" / "agents"
-    names: list[str] = []
-    if agent_id:
-        if _SAFE_NAME.fullmatch(agent_id):
-            names.append(agent_id)
-        names.extend(_workspace_names(root, agent_id))
+
+    agents = Path(instance_root, "operations", "agents")
+    names = []
+    if agent_id:  # its folder is named by the id, or by a fixed workspace name for some global agents
+        names.append(agent_id)
+        try:
+            config = json.loads(Path(instance_root, "config", "global-agent-workspaces.json").read_bytes()[:8192])
+            names.append(config.get("agents", {}).get(agent_id))
+        except (OSError, ValueError, AttributeError):
+            pass
+        names = [name for name in names if isinstance(name, str) and SAFE_NAME.fullmatch(name)]
     try:
-        # Only agent folders: an agent type's folder (``<type>/sessions/...`` links) holds no transcripts of its own.
-        names.extend(name for name in sorted(os.listdir(agents)) if name not in names and (agents / name / "transcripts").is_dir())
+        names += [name for name in sorted(os.listdir(agents)) if name not in names and (agents / name / "transcripts").is_dir()]
     except OSError:
         return None
-    for name in names:
-        folder = agents / name / "transcripts" / provider / encoded
-        if (folder / "payload.raw").is_file():
-            return folder
-    return None
-
-
-def _workspace_names(root: Path, agent_id: str) -> list[str]:
-    try:
-        value = json.loads((root / "config" / "global-agent-workspaces.json").read_bytes()[:8192])
-        name = value.get("agents", {}).get(agent_id)
-        return [name] if isinstance(name, str) and _SAFE_NAME.fullmatch(name) else []
-    except (OSError, ValueError, AttributeError):
-        return []
+    folders = (agents / name / "transcripts" / provider / encode_component(conversation_id) for name in names)
+    return next((folder for folder in folders if (folder / "payload.raw").is_file()), None)
 
 
 def _open_plain(path: Path):
-    """A regular file opened for binary reading without following a symlink at its last part, or ``None``."""
+    """A binary reader of a regular file, or ``None``; a symlink as the last part of the path is refused."""
     try:
         folder = private_files.open_folder(path.parent, follow_link=True)
+        try:
+            fd = private_files.open_read(folder, path.name, nonblock=True)
+        finally:
+            folder.close()
     except (OSError, LayerError):
         return None
     try:
-        fd = private_files.open_read(folder, path.name, nonblock=True)
-    except (OSError, LayerError):
-        return None
-    finally:
-        folder.close()
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            return None
-        return os.fdopen(fd, "rb")
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            return os.fdopen(fd, "rb")
     except OSError:
-        os.close(fd)
-        return None
+        pass
+    os.close(fd)
+    return None
 
 
-def _pread(path: Path, offset: int, length: int) -> bytes | None:
+def _read_span(path: Path, offset: int, length: int) -> str | None:
     handle = _open_plain(path)
     if handle is None:
         return None
@@ -462,49 +347,43 @@ def _pread(path: Path, offset: int, length: int) -> bytes | None:
             data = handle.read(length)
         except OSError:
             return None
-    return data if len(data) == length else None
+    return data.decode("utf-8", "replace") if len(data) == length else None
 
 
 def read_body(instance_root, source: str, *, persisted: str | None = None, agent_id: str | None = None):
+    """The transcript line (or the ``persisted`` tool-results file beside it) as text, or the operations row as a dict."""
     try:
-        parsed = parse_source(source)
+        scheme, *place = parse_source(source)
     except ValueError:
         return None
-    if parsed[0] == "db":
-        return _read_row(instance_root, parsed[1], parsed[2])
-    _, provider, conversation, offset, length = parsed
+    if scheme == "db":
+        return _read_row(instance_root, *place)
+    provider, conversation, offset, length = place
     folder = archive_folder(instance_root, provider, conversation, agent_id=agent_id)
     if folder is None:
         return None
-    if persisted is not None:
-        if not _SAFE_NAME.fullmatch(persisted) or persisted.startswith("."):
-            return None
-        path = folder / "tool-results" / persisted
-        try:
-            size = path.lstat().st_size
-        except OSError:
-            return None
-        data = _pread(path, 0, min(size, MAX_BODY_BYTES))
-        return None if data is None else data.decode("utf-8", "replace")
-    if length > MAX_BODY_BYTES:
+    if persisted is None:
+        text = _read_span(folder / "payload.raw", offset, length) if length <= MAX_BODY_BYTES else None
+        return text and text.rstrip("\n")
+    if not SAFE_NAME.fullmatch(persisted):
         return None
-    data = _pread(folder / "payload.raw", offset, length)
-    return None if data is None else data.decode("utf-8", "replace").rstrip("\n")
+    path = folder / "tool-results" / persisted
+    try:
+        return _read_span(path, 0, min(path.lstat().st_size, MAX_BODY_BYTES))
+    except OSError:
+        return None
 
 
 def _read_row(instance_root, table: str, row_id: str) -> dict | None:
-    path = Path(instance_root) / "operations" / ".runtime" / "operations.sqlite3"
+    path = trace_path(instance_root).with_name("operations.sqlite3")
     if not path.is_file():
         return None
     try:
-        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
+        conn = _connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            row = conn.execute(f'SELECT * FROM "{table}" WHERE id = ?', (row_id,)).fetchone()
+        finally:
+            conn.close()
     except sqlite3.Error:
         return None
-    conn.row_factory = sqlite3.Row
-    try:
-        found = conn.execute(f'SELECT * FROM "{table}" WHERE id = ?', (row_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
-    return None if found is None else {key: found[key] for key in found.keys()}
+    return dict(row) if row else None

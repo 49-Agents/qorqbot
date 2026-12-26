@@ -1,275 +1,253 @@
-"""Recorded email / message / development observations, and the record's own local activity.
+"""What happened to a Task: its own discussion, the emails, messages and developments that agents recorded, and the changes of its entries
+in CRM Tables whose discussion the reader may read.
 
-A recorded observation is data an authenticated recorder wrote down about a Task: it never sends, fetches, verifies or
-approves anything, and it is never rewritten. A correction is a new observation naming an earlier one of the same Task. The
-per-Task ``event_key`` makes a retried import return the original observation.
-
-``local_activity`` is one bounded, newest-first page over what this domain owns for a Task: its own team discussion and
-system developments, its recorded observations, and the CRM-membership developments of Tables the reader can also read.
-The order is the single total order ``(occurred_at, activity id)``, so a page's cursor is just that position and no source
-event is ever skipped or repeated, however the sources interleave. The first page fixes an ingestion cutoff (``as_of``):
-an observation recorded after it never enters a later page of that browsing session, even when its ``occurred_at`` is
-backdated. Nothing here reads a foreign Task, Signoff, private conversation or provider.
-
-A membership development is an event of its Table's discussion, so it is shown only while the reader may read that Table and
-its discussion (``tables_get`` and ``tables_thread_get``) in the Table's own scope. The scan over a record's developments
-reads bounded batches and continues until the page is full or they are exhausted: a Table the reader cannot read hides
-neither a later readable one nor the continuation of the page.
-"""
+A recorded observation is only data. It sends, fetches and approves nothing, and a correction is a new one that names the first."""
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from functools import partial
+from itertools import islice
 import json
+import re
+from urllib.parse import urlsplit
 
-from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, timestamp
-from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id
+from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, schema, timestamp
+from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id, utc_text
+from qorqut_operations.errors import require
+from qorqut_operations.records.locate import namespace
 from qorqut_operations.tasks.relocation import journey_spans
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.team_channel import reject_owner_team_write
+from .access import Reader, record_ref, task_resource
 
-from .access import ScopeCache, task_resource
-from .refs import activity_id, event_key_checked, observed_at, record_ref, source_checked
-
+RECORD = "crm_activity_record"
+EVENT_KINDS = ("email", "message", "development")
+# The bounds of the parts of a source.
+SOURCE_LIMITS = {**dict.fromkeys(("provider", "account_key", "thread_id", "message_id"), 500), "url": 4000, "title": 500}
+SOURCE = schema({"kind": {"enum": ["email", "message", "external", "manual"]},
+                 **{name: {"type": "string", "minLength": 1, "maxLength": limit} for name, limit in SOURCE_LIMITS.items()}}, ("kind",))
+KEY_LIMIT = 300
+CLOCK_SKEW = timedelta(minutes=5)
 PAGE_MAXIMUM = 100
-BATCH = 100       # development rows read per query while scanning the Tables a record has been in
-# Recording shares text in the record's history exactly as a Task comment does, so it is held to the same authority and the
-# same owner-channel rule in the record's scope.
-RECORD_AS = "tasks_comment"
-KEY = "(kind || ':' || ? || ':' || id)"
+BATCH = 100
+MISSING = "Task does not exist in this scope"
 
 
-def one_line(text, limit=500):
-    return " ".join(text.split())[:limit] or "(empty)"
+def _clean(value, label, limit):
+    require(isinstance(value, str) and 0 < len(value) <= limit and not re.search(r"[\0-\x1f\x7f]", value),
+            f"{label} must be text of at most {limit} characters without control characters")
+    return value
+
+
+def _checked_url(value):
+    """A link that is safe to show. Nothing ever opens it here."""
+    _clean(value, "A source URL", SOURCE_LIMITS["url"])
+    require(not re.search(r"[\s\\]", value), "A source URL cannot contain whitespace")
+    try:
+        parts = urlsplit(value)
+        parts.port  # raises for an invalid one
+    except ValueError as exc:
+        raise DomainError("validation_error", "A source URL must be a valid http or https link") from exc
+    require(parts.scheme in ("http", "https") and parts.hostname, "A source URL must be an http or https link with a host")
+    require("@" not in parts.netloc, "A source URL cannot contain embedded credentials")
+    return value
+
+
+def _checked_source(source):
+    require(isinstance(source, Mapping) and source.get("kind") in SOURCE["properties"]["kind"]["enum"], "A recorded source names its kind")
+    given = {name: source[name] for name in ("provider", "account_key", "thread_id", "message_id", "title", "url")
+             if source.get(name) is not None}
+    return {"kind": source["kind"], **{name: _checked_url(value) if name == "url" else _clean(value, f"Source {name}", SOURCE_LIMITS[name])
+                                       for name, value in given.items()}}
+
+
+def _observed_at(value, now):
+    try:
+        at = datetime.fromisoformat(value)
+        if at.utcoffset() is None:
+            raise ValueError
+        text = utc_text(at)
+    except (ValueError, OverflowError) as exc:
+        raise DomainError("validation_error", "occurred_at must be a timestamp with a timezone") from exc
+    require(at <= datetime.fromisoformat(now) + CLOCK_SKEW, "occurred_at cannot be in the future")
+    return text
+
+
+def _key(kind):
+    """The id of an activity, unique over all kinds and scopes, as SQL over its row."""
+    return f"({kind} || ':' || CASE WHEN project_id IS NULL THEN 'global' ELSE 'project:' || project_id END || ':' || id)"
+
+
+def _newest(uow, source, values, when, key, after, limit):
+    """The newest rows of ``source`` before the position ``after``, each with its own as ``_at`` and ``_key``."""
+    if after:
+        source, values = f"{source} AND ({when},{key})<(?,?)", [*values, *after]
+    return [dict(row) for row in uow.connection.execute(
+        f"SELECT *, {when} AS _at, {key} AS _key FROM {source} ORDER BY {when} DESC, {key} DESC LIMIT ?", [*values, limit])]
 
 
 class Activity:
     def __init__(self, crm):
         self.crm = crm
 
-    # -- recording -------------------------------------------------------------------------------------------------
+    # Recording. The text joins the history of the Task as a comment does, so the same rights and rules hold.
+
+    @staticmethod
+    def _task(ctx, args, uow):
+        ctx = task_context(ctx, args, uow)
+        reject_owner_team_write(ctx, uow, "tasks_comment")
+        row = uow.repository("tasks", project_id=ctx.project_id).get(args["task_id"])
+        require(row, MISSING, "not_found")
+        return ctx, row
+
+    @staticmethod
+    def _recorded(ctx, args, uow):
+        """The observation that has the key already, or None. An import that runs again finds what it wrote."""
+        return uow.connection.execute("SELECT * FROM crm_activity_events WHERE project_id IS ? AND task_id=? AND event_key=?",
+                                      (ctx.project_id, args["task_id"], args["event_key"])).fetchone()
 
     def prepare_record(self, ctx, args, options, uow):
-        ctx = task_context(ctx, args, uow)
-        reject_owner_team_write(ctx, uow, RECORD_AS)
-        row = uow.repository("tasks", project_id=ctx.project_id).get(args["task_id"])
-        if row is None:
-            raise DomainError("not_found", "Task does not exist in this scope")
+        ctx, task = self._task(ctx, args, uow)
         if options.expected_revision is not None:
-            require_revision(row, options.expected_revision)  # the Task's revision; the Task itself is not changed
-        builder = PlanBuilder(ctx, "crm_activity_record", args, "Record observation", clock=self.crm.clock,
-                              namespace=task_namespace(ctx, args))
-        builder.expect(task_resource(ctx.project_id, row["id"]), row)
-        source = source_checked(args["source"])
-        occurred = observed_at(args["occurred_at"], builder.at)
-        key = event_key_checked(args["event_key"])
-        corrects = args.get("corrects_event_id")
-        earlier = uow.repository("crm_activity_events", project_id=ctx.project_id).get(corrects) if corrects is not None else None
-        if corrects is not None and (earlier is None or earlier["task_id"] != row["id"]):
-            raise DomainError("validation_error", "A correction must name an earlier observation of the same Task")
+            require_revision(task, options.expected_revision)
+        builder = PlanBuilder(ctx, RECORD, args, "Record observation", clock=self.crm.clock)
+        builder.expect(task_resource(ctx.project_id, task["id"]), task)
+        source, occurred = _checked_source(args["source"]), _observed_at(args["occurred_at"], builder.at)
+        key, corrects = _clean(args["event_key"], "An event key", KEY_LIMIT), args.get("corrects_event_id")
+        if corrects is not None:
+            earlier = uow.repository("crm_activity_events", project_id=ctx.project_id).get(corrects)
+            require(earlier and earlier["task_id"] == task["id"], "A correction must name an earlier observation of the same Task")
         content = {"kind": args["kind"], "summary": args["summary"], "body": args["body"], "occurred_at": occurred,
                    "source": source, "corrects_event_id": corrects}
         digest = canonical_hash(content)
-        existing = self.by_key(ctx.project_id, row["id"], key, uow)
-        if existing is not None:
-            if existing["content_hash"] != digest:
-                raise DomainError("conflict", "This event key already recorded different content for the Task",
-                                  details={"event_id": existing["id"]})
+        if existing := self._recorded(ctx, args, uow):
+            require(existing["content_hash"] == digest, "This event key already recorded different content for the Task", "conflict",
+                    details={"event_id": existing["id"]})
             builder.effects.append("The observation was already recorded; nothing is written.")
             return builder.build()
         identity = new_id()
         builder.record("crm_activity_events", identity, None, {
-            "id": identity, "task_id": row["id"], "event_key": key, "kind": args["kind"], "summary": args["summary"].strip(),
+            "id": identity, "task_id": task["id"], "event_key": key, "kind": args["kind"], "summary": args["summary"].strip(),
             "body": args["body"], "occurred_at": occurred, "recorded_at": builder.at, "recorded_by": ctx.principal_id,
             "source_json": source, "corrects_event_id": corrects, "content_hash": digest}, label=key)
-        builder.effects.append("Records what an agent observed in an email, message or development. It sends nothing, fetches "
-                               "nothing and approves nothing, and it changes no Task field.")
+        builder.effects.append("Records what an agent observed in an email, message or development. It sends nothing, fetches nothing and "
+                               "approves nothing, and it changes no Task field.")
         return builder.build()
 
-    @staticmethod
-    def by_key(project_id, task_id, key, uow):
-        found = uow.connection.execute(
-            "SELECT * FROM crm_activity_events WHERE project_id IS ? AND task_id=? AND event_key=?", (project_id, task_id, key)).fetchone()
-        return dict(found) if found else None
+    def validate_record(self, ctx, plan, uow):
+        args = plan.arguments
+        ctx, _ = self._task(ctx, args, uow)
+        for change in plan.changes:
+            values, named = change.values, (args["task_id"], args["event_key"], ctx.principal_id)
+            require((change.resource.resource_type, change.action) == ("crm_activity_events", "insert")
+                    and (values["task_id"], values["event_key"], values["recorded_by"]) == named,
+                    "The change must record the observation the request names", "invalid_plan")
+            _checked_source(values["source_json"])
+
+    def validate_replay(self, ctx, args, saved, uow):
+        if saved.status == "ok":
+            scoped, _ = self._task(ctx, args, uow)
+            self.crm.recheck(scoped, RECORD, task_namespace(ctx, args), uow)
 
     def apply_record(self, ctx, plan, uow):
         ctx = task_context(ctx, plan.arguments, uow)
-        if any(change.resource.resource_type == "crm_activity_events" for change in plan.changes):
-            reject_owner_team_write(ctx, uow, RECORD_AS)
+        if plan.changes:
+            reject_owner_team_write(ctx, uow, "tasks_comment")
         written = apply_records(ctx, plan, uow)
-        found = written[0] if written else self.by_key(ctx.project_id, plan.arguments["task_id"],
-                                                         plan.arguments["event_key"], uow)
-        row = uow.connection.execute("SELECT * FROM crm_activity_events WHERE project_id IS ? AND id=?",
-                                     (ctx.project_id, found["id"])).fetchone()
-        return {"event": self.recorded_view(dict(row), uow), "duplicate": not written}
+        return {"event": self._recorded_view(self._recorded(ctx, plan.arguments, uow), uow), "duplicate": not written}
 
-    def validate_record(self, ctx, plan, uow):
-        ctx = task_context(ctx, plan.arguments, uow)
-        reject_owner_team_write(ctx, uow, RECORD_AS)
-        args = plan.arguments
-        if uow.repository("tasks", project_id=ctx.project_id).get(args["task_id"]) is None:
-            raise DomainError("not_found", "Task does not exist in this scope")
-        for change in plan.changes:
-            values = change.values
-            if (change.resource.resource_type != "crm_activity_events" or change.action != "insert"
-                    or values["task_id"] != args["task_id"] or values["event_key"] != args["event_key"]
-                    or values["recorded_by"] != ctx.principal_id):
-                raise DomainError("invalid_plan", "The change must record the observation the request names")
-            source_checked(values["source_json"])
-
-    def validate_replay(self, ctx, args, replay, uow):
-        """A saved result is returned only while the recorder may still comment on the Task, in the same channel."""
-        if replay.status != "ok":
-            return
-        ctx = task_context(ctx, args, uow)
-        reject_owner_team_write(ctx, uow, RECORD_AS)
-        self.crm.recheck(ctx, "crm_activity_record", task_namespace(ctx, args), uow)
-        if uow.repository("tasks", project_id=ctx.project_id).get(args["task_id"]) is None:
-            raise DomainError("not_found", "Task does not exist in this scope")
-
-    # -- views -----------------------------------------------------------------------------------------------------
-
-    def actor(self, principal_id, uow):
-        principal = uow.repository("principals").get(principal_id) if principal_id else None
-        if principal is None:
-            return None
-        return {"id": principal["id"], "kind": principal["kind"], "display_name": principal.get("display_name", "")}
-
-    def recorded_view(self, row, uow):
-        source = json.loads(row["source_json"]) if isinstance(row["source_json"], str) else row["source_json"]
-        corrects = row["corrects_event_id"]
-        view = {"id": activity_id(row["kind"], row["project_id"], row["id"]), "kind": row["kind"], "occurred_at": row["occurred_at"],
-                "recorded_at": row["recorded_at"], "actor": self.actor(row["recorded_by"], uow), "summary": row["summary"],
-                "body": row["body"], "origin": "recorded",
-                "source": {"type": "crm_activity_event", "id": row["id"], "project_id": row["project_id"],
-                           **({"label": source["title"]} if source.get("title") else {}),
-                           **({"url": source["url"]} if source.get("url") else {}), "reference": source}}
-        if corrects:
-            earlier = uow.connection.execute("SELECT kind FROM crm_activity_events WHERE project_id IS ? AND id=?",
-                                             (row["project_id"], corrects)).fetchone()
-            view["change"] = {"kind": "correction", "corrects_event_id": corrects,
-                              "corrects": activity_id(earlier["kind"], row["project_id"], corrects)}
-        return view
-
-    def thread_view(self, row, task, uow):
-        """The Task's own discussion entry: a comment, or the system development of one of its changes."""
-        speaker = row["author_id"] or row["recorder_id"]
-        actor = self.actor(speaker, uow)
-        attribution = json.loads(row["attribution_json"])
-        if row["recorder_id"] != speaker:
-            actor = {**(actor or {}), "recorder_id": row["recorder_id"], "attribution": attribution}
-        view = {"id": row["_key"], "kind": row["kind"], "occurred_at": row["created_at"], "recorded_at": row["created_at"],
-                "actor": actor, "summary": row["summary"] or one_line(row["body"]), "body": row["body"], "origin": "own",
-                "source": {"type": "task", "id": task["id"], "project_id": task["project_id"], "label": task["title"]}}
-        if row["change_json"]:
-            view["change"] = json.loads(row["change_json"])
-        return view
-
-    def membership_view(self, row, uow):
-        table = uow.repository("data_tables", project_id=row["project_id"]).get(row["item_id"])
-        return {"id": row["_key"], "kind": "crm_membership", "occurred_at": row["created_at"], "recorded_at": row["created_at"],
-                "actor": self.actor(row["recorder_id"], uow), "summary": row["body"], "origin": "crm_membership",
-                "source": {"type": "table", "id": row["item_id"], "project_id": row["project_id"],
-                           **({"label": table["title"]} if table else {})},
-                "change": json.loads(row["change_json"])}
-
-    # -- the record's own activity ---------------------------------------------------------------------------------
+    # The views of the three kinds of activity
 
     @staticmethod
-    def cursor(args, binding):
-        """``(after, as_of)`` of a page request; the cursor is bound to the record and carries the first page's cutoff."""
+    def _actor(principal_id, uow):
+        found = uow.repository("principals").get(principal_id) if principal_id else None
+        return found and {"id": found["id"], "kind": found["kind"], "display_name": found.get("display_name", "")}
+
+    def _recorded_view(self, row, uow):
+        source, project_id, corrects = json.loads(row["source_json"]), row["project_id"], row["corrects_event_id"]
+        about = {"label": source.get("title"), "url": source.get("url")}
+        view = {**{name: row[name] for name in ("kind", "occurred_at", "recorded_at", "summary", "body")}, "origin": "recorded",
+                "id": f"{row['kind']}:{namespace(project_id)}:{row['id']}", "actor": self._actor(row["recorded_by"], uow),
+                "source": {"type": "crm_activity_event", "id": row["id"], "project_id": project_id,
+                           **{name: value for name, value in about.items() if value}, "reference": source}}
+        if corrects:
+            kind = uow.connection.execute("SELECT kind FROM crm_activity_events WHERE project_id IS ? AND id=?",
+                                          (project_id, corrects)).fetchone()[0]
+            view["change"] = {"kind": "correction", "corrects_event_id": corrects, "corrects": f"{kind}:{namespace(project_id)}:{corrects}"}
+        return view
+
+    def _own_view(self, task, row, uow):
+        speaker, recorder = row["author_id"] or row["recorder_id"], row["recorder_id"]
+        actor = self._actor(speaker, uow)
+        if recorder != speaker:
+            actor = {**(actor or {}), "recorder_id": recorder, "attribution": json.loads(row["attribution_json"])}
+        return {"id": row["_key"], "kind": row["kind"], "occurred_at": row["created_at"], "recorded_at": row["created_at"], "actor": actor,
+                "summary": row["summary"] or " ".join(row["body"].split())[:500] or "(empty)", "body": row["body"], "origin": "own",
+                "source": {"type": "task", "id": task["id"], "project_id": task["project_id"], "label": task["title"]},
+                **({"change": json.loads(row["change_json"])} if row["change_json"] else {})}
+
+    def _membership_view(self, row, uow):
+        table = uow.repository("data_tables", project_id=row["project_id"]).get(row["item_id"])
+        return {"id": row["_key"], "kind": "crm_membership", "occurred_at": row["created_at"], "recorded_at": row["created_at"],
+                "actor": self._actor(row["recorder_id"], uow), "summary": row["body"], "origin": "crm_membership",
+                "source": {"type": "table", "id": row["item_id"], "project_id": row["project_id"], **({"label": table["title"]} if table else {})},
+                "change": json.loads(row["change_json"])}
+
+    # Reading
+
+    @staticmethod
+    def _position(args, binding):
+        """The position that the cursor stands after and the cutoff of the first page, or two None."""
         if not args.get("cursor"):
             return None, None
         try:
-            decoded = json.loads(base64.urlsafe_b64decode(args["cursor"].encode("ascii")))
-            if decoded["binding"] != binding or len(decoded["after"]) != 2 or not isinstance(decoded["as_of"], str):
+            given = json.loads(base64.urlsafe_b64decode(args["cursor"].encode("ascii")))
+            (at, key), as_of = given["after"], given["as_of"]
+            if given["binding"] != binding or not isinstance(as_of, str):
                 raise ValueError
-            return tuple(decoded["after"]), decoded["as_of"]
-        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             raise DomainError("validation_error", "Invalid or differently scoped activity cursor") from exc
+        return (at, key), as_of
 
     def local(self, ctx, task_id, args, uow):
-        """The Activity page of the record's own discussion, recorded observations and readable CRM developments."""
-        namespace = task_namespace(ctx, args)
-        project_id = None if namespace == "global" else ctx.project_id
+        """A page of all activity, the newest first. What is recorded after ``as_of``, the time of the first page, stays out of the later
+        ones, even when it happened before."""
+        project_id = None if task_namespace(ctx, args) == "global" else ctx.project_id
         reference = record_ref(project_id, task_id)
-        row = self.crm.access.require(ctx, reference, uow)  # the Task must be readable now, in its own scope
+        task = self.crm.access.require(ctx, reference, uow)
         binding = canonical_hash({"operation": "crm_local_activity", "record": reference})
-        after, cursor_as_of = self.cursor(args, binding)
-        if cursor_as_of is not None and args.get("as_of") not in (None, cursor_as_of):
-            raise DomainError("validation_error", "The cursor already fixes the cutoff of this browsing session")
-        as_of = cursor_as_of or args.get("as_of") or timestamp(self.crm.clock)
-        limit = min(args.get("limit", 50), PAGE_MAXIMUM)
-        candidates = [*self.own(project_id, task_id, namespace, as_of, after, limit, uow),
-                      *self.recorded(project_id, task_id, namespace, as_of, after, limit, uow),
-                      *self.memberships(ctx, project_id, task_id, namespace, as_of, after, limit, uow)]
-        candidates.sort(key=lambda item: (item["_when"], item["_key"]), reverse=True)
-        selected = candidates[:limit]
-        more = len(candidates) > limit
-        cursor = None
-        if more:
-            last = selected[-1]
-            cursor = base64.urlsafe_b64encode(canonical_bytes({"binding": binding, "after": [last["_when"], last["_key"]],
-                                                              "as_of": as_of})).decode("ascii")
-        items = [self.build(item, row, uow) for item in selected]
-        return {"items": items, "next_cursor": cursor, "as_of": as_of}
+        after, begun = self._position(args, binding)
+        require(begun is None or args.get("as_of") in (None, begun), "The cursor already fixes the cutoff of this browsing session")
+        as_of, limit = begun or args.get("as_of") or timestamp(self.crm.clock), min(args.get("limit", 50), PAGE_MAXIMUM)
+        of_task = [project_id, task_id, as_of]
+        found = [(partial(self._own_view, task), row) for row in _newest(
+            uow, "thread_messages WHERE project_id IS ? AND item_type='task' AND item_id=? AND created_at<=?", of_task,
+            "created_at", _key("kind"), after, limit + 1)]
+        found += [(self._recorded_view, row) for row in _newest(
+            uow, "crm_activity_events WHERE project_id IS ? AND task_id=? AND recorded_at<=?", of_task, "occurred_at", _key("kind"),
+            after, limit + 1)]
+        found += [(self._membership_view, row) for row in islice(self._memberships(ctx, project_id, task_id, as_of, after, uow), limit + 1)]
+        found.sort(key=lambda item: (item[1]["_at"], item[1]["_key"]), reverse=True)
+        cursor, page = None, found[:limit]
+        if len(found) > limit:
+            last = page[-1][1]
+            cursor = base64.urlsafe_b64encode(canonical_bytes(
+                {"binding": binding, "after": [last["_at"], last["_key"]], "as_of": as_of})).decode()
+        return {"items": [view(row, uow) for view, row in page], "next_cursor": cursor, "as_of": as_of}
 
-    def build(self, item, task, uow):
-        if item["_source"] == "own":
-            return self.thread_view(item["_row"], task, uow)
-        if item["_source"] == "recorded":
-            return self.recorded_view(item["_row"], uow)
-        return self.membership_view(item["_row"], uow)
-
-    @staticmethod
-    def bounded(sql, params, when, after, namespace, limit, uow):
-        if after:
-            sql += f" AND ({when}, {KEY}) < (?, ?)"
-            params = [*params, namespace, *after]
-        found = uow.connection.execute(f"{sql} ORDER BY {when} DESC, {KEY} DESC LIMIT ?", [*params, namespace, limit + 1]).fetchall()
-        return [dict(row) for row in found]
-
-    def own(self, project_id, task_id, namespace, as_of, after, limit, uow):
-        sql = (f"SELECT *, {KEY} AS _key FROM thread_messages WHERE project_id IS ? AND item_type='task' AND item_id=? "
-               "AND created_at<=?")
-        found = self.bounded(sql, [namespace, project_id, task_id, as_of], "created_at", after, namespace, limit, uow)
-        return [{"_when": row["created_at"], "_key": row["_key"], "_source": "own", "_row": row} for row in found]
-
-    def recorded(self, project_id, task_id, namespace, as_of, after, limit, uow):
-        sql = f"SELECT *, {KEY} AS _key FROM crm_activity_events WHERE project_id IS ? AND task_id=? AND recorded_at<=?"
-        found = self.bounded(sql, [namespace, project_id, task_id, as_of], "occurred_at", after, namespace, limit, uow)
-        return [{"_when": row["occurred_at"], "_key": row["_key"], "_source": "recorded", "_row": row} for row in found]
-
-    def memberships(self, ctx, project_id, task_id, namespace, as_of, after, limit, uow):
-        """Developments of CRMs that contain, or once contained, the record, from Tables whose discussion the reader may read.
-
-        The scan runs newest first in bounded batches, filtering each development by its Table's current authority, until
-        ``limit + 1`` readable ones are found or the developments run out, so the page and its continuation are exact."""
-        cache, found, position = ScopeCache(), [], after
-        key = ("('crm_membership:' || (CASE WHEN project_id IS NULL THEN 'global' ELSE 'project:' || project_id END) "
-               "|| ':' || id)")
-        # A development names its record by the scope the record had when it was written, and that payload is immutable. A
-        # record that has moved is found under every stay it had, within the time of that stay (an unrelated Task that reuses
-        # the bare id in a scope this one left or entered is another record).
-        spans = journey_spans(uow, project_id, task_id)
-        where = " OR ".join("(json_extract(change_json,'$.record.project_id') IS ? AND created_at>=?" + ("" if until is None else " AND created_at<=?") + ")"
-                            for _scope, _since, until in spans)
-        marks = [value for scope, since, until in spans for value in ((scope, since) if until is None else (scope, since, until))]
-        sql = (f"SELECT *, {key} AS _key FROM thread_messages WHERE item_type='table' AND kind='system' "
-               f"AND json_extract(change_json,'$.record.id')=? AND ({where}) AND created_at<=?")
-        while len(found) <= limit:
-            params, text = [task_id, *marks, as_of], sql
-            if position:
-                text += f" AND (created_at, {key}) < (?, ?)"
-                params += list(position)
-            batch = [dict(row) for row in uow.connection.execute(f"{text} ORDER BY created_at DESC, {key} DESC LIMIT ?",
-                                                                 [*params, BATCH])]
-            for row in batch:
-                if len(found) > limit:
-                    break
-                if self.crm.access.source_readable(ctx, row["project_id"], row["item_id"], uow, cache):
-                    found.append({"_when": row["created_at"], "_key": row["_key"], "_source": "membership", "_row": row})
-            if len(batch) < BATCH:
-                break
-            position = (batch[-1]["created_at"], batch[-1]["_key"])
-        return found
+    def _memberships(self, ctx, project_id, task_id, as_of, after, uow):
+        """The changes of the entries of the Task, the newest first, from the Tables that the reader may read. A development names the Task
+        by the scope it had then, so each stay of the Task is looked for in its own time."""
+        reader, stays = Reader(self.crm, ctx, uow), journey_spans(uow, project_id, task_id)
+        in_stay = " OR ".join(["(json_extract(change_json,'$.record.project_id') IS ? AND created_at>=? AND created_at<=?)"] * len(stays))
+        source = ("thread_messages WHERE item_type='table' AND kind='system' AND json_extract(change_json,'$.record.id')=? "
+                  f"AND ({in_stay}) AND created_at<=?")
+        values = [task_id, *(value for scope, since, until in stays for value in (scope, since, until or as_of)), as_of]
+        batch = [None] * BATCH
+        while len(batch) == BATCH:
+            batch = _newest(uow, source, values, "created_at", _key("'crm_membership'"), after, BATCH)
+            yield from (row for row in batch if reader.reads_discussion(row["project_id"]))
+            after = batch and (batch[-1]["_at"], batch[-1]["_key"])

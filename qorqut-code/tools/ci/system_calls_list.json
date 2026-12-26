@@ -37,10 +37,10 @@
       "proc_read": 1
     },
     "qorqut-code/app/qorqut/release_worker/io.py": {
-      "file_lock": 7,
+      "file_lock": 2,
       "proc_read": 1,
       "process_control": 3,
-      "system_module": 6
+      "system_module": 3
     },
     "qorqut-code/app/qorqut/source_snapshot.py": {
       "link": 2,
@@ -94,7 +94,7 @@
     "qorqut-code/extensions/telegram/code/qorqut_telegram/media_payloads.py": {
       "owner_check": 4,
       "permission_bits": 3,
-      "safe_file_access": 17
+      "safe_file_access": 13
     },
     "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/__main__.py": {
       "safe_file_access": 1

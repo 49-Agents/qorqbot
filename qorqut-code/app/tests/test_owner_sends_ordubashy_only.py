@@ -102,7 +102,7 @@ class TheRefusalReachesTheCallerTests(unittest.TestCase):
                                      plugin_requirement=None, global_capability_evidence=lambda capabilities: {})
         context = SimpleNamespace(principal_id="agent", project_id=None,
                                   global_capabilities=frozenset({fastmail_operations.CAPABILITY}))
-        return resolver._agent_decision(context, descriptor, SimpleNamespace(writable=True))
+        return resolver._agent_decision(context, descriptor, {}, SimpleNamespace(writable=True))
 
     def test_the_resolver_keeps_the_refusal_text_of_a_denial_and_adds_none_to_a_grant(self):
         refused = self.decision("session")

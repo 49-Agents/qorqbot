@@ -1,35 +1,16 @@
-"""Admission and reads of the graph-edit binding.
-
-A trusted adapter (the ``context_edit`` operation, ``qorqut_context.integration.filing.source_operations``) calls ``admit`` from ``prepare``. Nothing is written
-here: the companion binding and the GENERAL queue input are two prepared records of the adapter's plan, applied in that
-order in one transaction. The engine imports no Context library and does not interpret the edit: the host supplies the
-validated primitive plan, its canonical source text and digest, the reserved event ID, the original caller's attribution
-(which includes the closed delegation triplet of a delegated caller, or ``null``) and the frozen target evidence. What this module enforces is the queue and binding invariant: the payload is exactly the
-plan text at the reserved path with the fixed metadata and the original submitter, the digest is the SHA-256 of those
-bytes, the base is the plan's own ``expected_revision``, and the reserved event ID is one nothing used.
-
-``load`` is the one read. It never infers a binding from a path, JSON shape or metadata: a stored input is bound only by
-its companion row, and a reserved path with no (or a mismatched) companion is an integrity failure, not an ordinary input.
-"""
-
 from __future__ import annotations
 
-import hashlib
-import json
-import re
-import sqlite3
 from dataclasses import dataclass
+import json
+import sqlite3
 from uuid import UUID
 
-from qorqut_context.integration.graph_edits.schema import EXECUTION, METADATA, PREFIX
-from qorqut_context.integration.queue.queue import general_values, text
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import new_id, plain
 
-_EVENT_ID = re.compile(r"[a-z0-9]{5}")
-_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-_DIGEST = re.compile(r"[0-9a-f]{64}")
-_ATTRIBUTION = ("principal_id", "principal_kind")
-_DELEGATION = {"binding_id", "assignment_id", "generation"}
+from ...schema import FULL_HASH, matches, sha256
+from ..queue.queue import event_ids, general_values, require, stored_input, text
+from .schema import EXECUTION, METADATA, PREFIX
+
 INTEGRITY = "graph_edit_integrity"
 UNBOUND = "graph_edit_unbound"
 BINDING_ERRORS = (INTEGRITY, UNBOUND)
@@ -45,30 +26,23 @@ class Admission:
 
 
 def source_path(event_id: str) -> str:
-    return PREFIX + event_id + ".txt"
+    return f"{PREFIX}{event_id}.txt"
 
 
 def is_reserved(payload: dict) -> bool:
-    """Whether a stored GENERAL payload names the reserved graph-edit path. A pure shape test, never authority."""
-    path = payload.get("path") if isinstance(payload, dict) else None
-    return isinstance(path, str) and path.startswith(PREFIX)
+    return isinstance(payload, dict) and str(payload.get("path")).startswith(PREFIX)
 
 
-def _select(uow, sql: str, parameters=()):
-    """The binding table is a required part of the composed schema: a database without it is a composition error, never an
-    ordinary input and never an empty set of reservations. Nothing falls back and nothing is probed."""
+def _select(uow, sql, parameters=()):
     try:
         return uow.connection.execute(sql, parameters)
-    except sqlite3.OperationalError as problem:
-        if "no such table: context_graph_edits" in str(problem):
-            raise DomainError(COMPOSITION, "The context_graph_edits storage contribution is required by the Context queue and is not "
-                              "composed into this database") from None
+    except sqlite3.OperationalError as error:
+        require("no such table: context_graph_edits" not in str(error), "The context_graph_edits storage contribution is "
+                "required by the Context queue and is not composed into this database", COMPOSITION)
         raise
 
 
-# -- the original caller's delegation -------------------------------------------------------------------------------------
-
-def _canonical_uuid(value) -> bool:
+def _canonical_uuid(value):
     try:
         return isinstance(value, str) and str(UUID(value)) == value
     except ValueError:
@@ -76,152 +50,108 @@ def _canonical_uuid(value) -> bool:
 
 
 def check_delegation(attribution: dict, code: str = "validation_error") -> None:
-    """The attribution's closed ``delegation`` value: present, and ``None`` for a direct caller or exactly the delegated agent's
-    binding ID, assignment ID (canonical UUIDs) and positive integer generation. No credential, lease or decision is part of it."""
-    if "delegation" not in attribution:
-        _refuse("The graph edit's attribution must say whether the caller was delegated (null for a direct caller)", code)
-    value = attribution["delegation"]
-    if value is None:
-        return
-    if (not isinstance(value, dict) or set(value) != _DELEGATION or attribution.get("principal_kind") != "agent"
-            or not _canonical_uuid(value["binding_id"]) or not _canonical_uuid(value["assignment_id"])
-            or type(value["generation"]) is not int or value["generation"] < 1):
-        _refuse("A delegated graph edit records exactly its binding, assignment and positive generation on an agent principal", code)
+    require("delegation" in attribution, "The graph edit's attribution must say whether the caller was delegated (null for a "
+            "direct caller)", code)
+    held = attribution["delegation"]
+    require(held is None or isinstance(held, dict) and set(held) == {"binding_id", "assignment_id", "generation"}
+            and attribution.get("principal_kind") == "agent" and _canonical_uuid(held["binding_id"])
+            and _canonical_uuid(held["assignment_id"]) and type(held["generation"]) is int and held["generation"] > 0,
+            "A delegated graph edit records exactly its binding, assignment and positive generation on an agent principal", code)
 
-
-# -- event IDs ----------------------------------------------------------------------------------------------------------
 
 def reserved_event_ids(uow) -> set[str]:
-    """Every Context event ID some graph edit has reserved, whether or not that edit started."""
     return {row[0] for row in _select(uow, "SELECT reserved_event_id FROM context_graph_edits")}
 
 
 def taken_event_ids(uow) -> set[str]:
-    """Event IDs the queue or an earlier reservation already holds: a new reservation must be none of them."""
-    return (reserved_event_ids(uow)
-            | {row[0] for row in uow.connection.execute("SELECT context_event_id FROM context_inputs WHERE context_event_id IS NOT NULL")}
-            | {row[0] for row in uow.connection.execute(
-                "SELECT context_event_id FROM context_input_attempts WHERE context_event_id IS NOT NULL")})
+    return reserved_event_ids(uow) | event_ids(uow)
 
 
-# -- admission ----------------------------------------------------------------------------------------------------------
-
-def _sha256(content: str) -> str:
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-
-def _refuse(message: str, code: str = "validation_error"):
-    raise DomainError(code, message)
-
-
-def check_relation(plan, content, digest, event_id, revision, attribution, submitted_by, targets, *, code: str = "validation_error") -> None:
-    """The invariants between one binding's parts, shared by admission (a refusal) and reads (an integrity failure)."""
-    if not isinstance(event_id, str) or not _EVENT_ID.fullmatch(event_id):
-        _refuse("The reserved Context event ID is five lowercase letters or digits", code)
-    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest) or not isinstance(revision, str) or not _COMMIT.fullmatch(revision):
-        _refuse("A graph edit needs its plan digest and a full published base commit", code)
-    if not isinstance(plan, dict) or plan.get("expected_revision") != revision:
-        _refuse("The graph-edit plan must be for its recorded base", code)
-    if not isinstance(content, str):
-        _refuse("The graph-edit source text is missing", code)
+def _is_text_of(content, plan):
     try:
-        parsed = json.loads(content)
+        return json.loads(content) == plan
     except ValueError:
-        _refuse("The graph-edit source text is not a plan", code)
-    if parsed != plan or _sha256(content) != digest:
-        _refuse("The graph-edit source text is not exactly its plan and digest", code)
-    if (not isinstance(attribution, dict) or any(not isinstance(attribution.get(name), str) or not attribution[name]
-                                                 for name in _ATTRIBUTION) or attribution["principal_id"] != submitted_by):
-        _refuse("The graph edit's attribution must name its submitter", code)
+        return None
+
+
+def check_relation(plan, content, digest, event_id, revision, attribution, submitted_by, targets, *,
+                   code: str = "validation_error") -> None:
+    require(matches("[a-z0-9]{5}", event_id), "The reserved Context event ID is five lowercase letters or digits", code)
+    require(matches("[0-9a-f]{64}", digest) and matches(FULL_HASH, revision),
+            "A graph edit needs its plan digest and a full published base commit", code)
+    require(isinstance(plan, dict) and plan.get("expected_revision") == revision,
+            "The graph-edit plan must be for its recorded base", code)
+    require(isinstance(content, str), "The graph-edit source text is missing", code)
+    same = _is_text_of(content, plan)
+    require(same is not None, "The graph-edit source text is not a plan", code)
+    require(same and sha256(content.encode()) == digest, "The graph-edit source text is not exactly its plan and digest", code)
+    require(isinstance(attribution, dict) and all(isinstance(attribution.get(name), str) and attribution[name]
+                                                  for name in ("principal_id", "principal_kind"))
+            and attribution["principal_id"] == submitted_by, "The graph edit's attribution must name its submitter", code)
     check_delegation(attribution, code)
-    if not isinstance(targets, list) or any(not isinstance(item, dict) or not isinstance(item.get("kind"), str)
-                                           or not isinstance(item.get("id"), str) for item in targets):
-        _refuse("The graph edit's target evidence is a list of kind/ID subjects", code)
+    require(isinstance(targets, list) and all(isinstance(item, dict) and isinstance(item.get("kind"), str)
+                                              and isinstance(item.get("id"), str) for item in targets),
+            "The graph edit's target evidence is a list of kind/ID subjects", code)
 
 
 def admit(builder, uow, *, plan: dict, content: str, plan_digest: str, reserved_event_id: str, attribution: dict,
           targets: list, project_id: str | None, max_content_bytes: int | None = None) -> Admission:
-    """Prepare the two records of one graph edit (its binding, then its queue input) and return their identities.
-
-    ``plan`` is the host's normalized primitive plan (a JSON object that carries its own ``expected_revision``), ``content``
-    its canonical source text and ``plan_digest`` the SHA-256 of that text's UTF-8 bytes. ``attribution`` is the original
-    caller (``principal_id`` must be the builder's caller, ``principal_kind`` the caller's kind, ``delegation`` always ``None``: it is
-    kept in the stored attribution, which the schema requires) and ``targets`` the frozen target evidence. ``project_id`` is the selected owning namespace and must be the caller's selected scope."""
+    """``content`` is the canonical text of the normalized plan and ``plan_digest`` the SHA-256 of its bytes."""
     ctx = builder.ctx
-    if project_id != ctx.project_id:
-        _refuse("A graph edit is queued in the caller's selected scope", "forbidden")
-    text(content, "content")
-    if max_content_bytes is not None and len(content.encode("utf-8")) > max_content_bytes:
-        _refuse(f"content exceeds the configured limit of {max_content_bytes} bytes")
+    require(project_id == ctx.project_id, "A graph edit is queued in the caller's selected scope", "forbidden")
+    size = len(text(content, "content").encode())
+    require(max_content_bytes is None or size <= max_content_bytes,
+            f"content exceeds the configured limit of {max_content_bytes} bytes")
     plan, attribution, targets = plain(plan), plain(attribution), plain(targets)
-    check_relation(plan, content, plan_digest, reserved_event_id, plan.get("expected_revision") if isinstance(plan, dict) else None,
-                   attribution, ctx.principal_id, targets)
-    if attribution["principal_kind"] != ctx.principal.kind:
-        _refuse("The graph edit's attribution must name its submitter")
-    if attribution["delegation"] is not None:
-        _refuse("The graph edit's attribution carries no delegation: durable delegation is gone", "forbidden")
-    if reserved_event_id in taken_event_ids(uow):
-        raise DomainError("conflict", "The reserved Context event ID is already used; prepare the edit again",
-                          details={"reserved_event_id": reserved_event_id})
-    input_id = new_id()
-    arguments = {"operation": "add", "path": source_path(reserved_event_id), "content": content, "metadata": dict(METADATA)}
+    revision = plan.get("expected_revision") if isinstance(plan, dict) else None
+    check_relation(plan, content, plan_digest, reserved_event_id, revision, attribution, ctx.principal_id, targets)
+    require(attribution["principal_kind"] == ctx.principal.kind, "The graph edit's attribution must name its submitter")
+    require(attribution["delegation"] is None,
+            "The graph edit's attribution carries no delegation: durable delegation is gone", "forbidden")
+    require(reserved_event_id not in taken_event_ids(uow), "The reserved Context event ID is already used; prepare the edit "
+            "again", "conflict", details={"reserved_event_id": reserved_event_id})
+    input_id, path, project = new_id(), source_path(reserved_event_id), {"project_id": project_id}
     builder.record("context_graph_edits", input_id, None, {
         "input_id": input_id, "reserved_event_id": reserved_event_id, "plan_digest": plan_digest,
-        "expected_revision": plan["expected_revision"], "plan_json": plan, "attribution_json": attribution, "targets_json": targets},
-        project_id=project_id, label=f"Graph edit {reserved_event_id}")
-    builder.record("context_inputs", input_id, None, {**general_values(input_id, arguments, ctx.principal_id, builder.at),
-                   "project_id": project_id}, project_id=project_id, label=arguments["path"])
+        "expected_revision": revision, "plan_json": plan, "attribution_json": attribution, "targets_json": targets},
+        label=f"Graph edit {reserved_event_id}", **project)
+    builder.record("context_inputs", input_id, None, {**general_values(
+        input_id, {"operation": "add", "path": path, "content": content, "metadata": dict(METADATA)}, ctx.principal_id,
+        builder.at), **project}, label=path, **project)
     builder.effects.append(f"Queues one explicit graph edit (Context event {reserved_event_id}) in the shared Context order. "
                            "Nothing is published until the backend driver rechecks the caller's current authority and that "
                            "nothing the plan depends on changed since its base, and runs exactly this plan on the published "
                            "head with no model.")
-    return Admission(input_id, reserved_event_id, plan_digest, plan["expected_revision"])
+    return Admission(input_id, reserved_event_id, plan_digest, revision)
 
-
-# -- reads --------------------------------------------------------------------------------------------------------------
 
 def execution_facts(binding: dict) -> dict:
-    return {"kind": EXECUTION, "plan_digest": binding["plan_digest"], "expected_revision": binding["expected_revision"],
-            "reserved_event_id": binding["reserved_event_id"]}
+    return {"kind": EXECUTION, **{name: binding[name] for name in ("plan_digest", "expected_revision", "reserved_event_id")}}
 
 
 def load(uow, input_id: str) -> dict | None:
-    """The verified binding of a stored queue input, or ``None`` for an ordinary input.
-
-    A binding exists only as a companion row. An input on the reserved path with no companion, a companion on any other
-    kind of input, and every mismatch between the companion, the payload bytes, the submitter and the base are
-    integrity failures: nothing is dispatched or shown as an ordinary input."""
-    row = uow.connection.execute("SELECT * FROM context_inputs WHERE id=?", (input_id,)).fetchone()
-    if row is None:
-        raise DomainError("not_found", "Context input does not exist")
+    row = stored_input(uow, input_id)
     stored = _select(uow, "SELECT * FROM context_graph_edits WHERE input_id=?", (input_id,)).fetchone()
-    if row["input_kind"] != "general":
-        if stored is not None:
-            raise DomainError(INTEGRITY, "A graph-edit binding belongs to a GENERAL input")
-        return None
     payload = json.loads(row["payload_json"])
     if stored is None:
-        if is_reserved(payload):
-            raise DomainError(UNBOUND, "This input uses the reserved graph-edit path but has no graph-edit binding")
+        require(row["input_kind"] != "general" or not is_reserved(payload),
+                "This input uses the reserved graph-edit path but has no graph-edit binding", UNBOUND)
         return None
-    plan, attribution, targets = (json.loads(stored[name]) for name in ("plan_json", "attribution_json", "targets_json"))
-    event_id = stored["reserved_event_id"]
-    shape = {"operation": "add", "path": source_path(event_id), "metadata": METADATA, "submitted_by": row["submitted_by"]}
-    if (row["operation"] != "add" or set(payload) != {*shape, "content"} or any(payload.get(name) != value for name, value in shape.items())):
-        raise DomainError(INTEGRITY, "The input no longer matches its graph-edit binding")
-    try:
-        check_relation(plan, payload["content"], stored["plan_digest"], event_id, stored["expected_revision"], attribution,
-                       row["submitted_by"], targets, code=INTEGRITY)
-    except DomainError as problem:
-        raise DomainError(INTEGRITY, problem.message) from None
-    return {"input_id": input_id, "project_id": row["project_id"], "reserved_event_id": event_id,
-            "plan_digest": stored["plan_digest"], "expected_revision": stored["expected_revision"], "plan": plan,
-            "attribution": attribution, "targets": targets, "content": payload["content"], "submitted_by": row["submitted_by"]}
+    require(row["input_kind"] == "general", "A graph-edit binding belongs to a GENERAL input", INTEGRITY)
+    event_id, submitter, content = stored["reserved_event_id"], row["submitted_by"], payload.get("content")
+    require(row["operation"] == "add" and payload == {"operation": "add", "path": source_path(event_id), "content": content,
+                                                      "metadata": METADATA, "submitted_by": submitter},
+            "The input no longer matches its graph-edit binding", INTEGRITY)
+    result = {"input_id": input_id, "project_id": row["project_id"], "reserved_event_id": event_id,
+              "plan_digest": stored["plan_digest"], "expected_revision": stored["expected_revision"],
+              **{name: json.loads(stored[f"{name}_json"]) for name in ("plan", "attribution", "targets")},
+              "content": content, "submitted_by": submitter}
+    check_relation(result["plan"], content, result["plan_digest"], event_id, result["expected_revision"],
+                   result["attribution"], submitter, result["targets"], code=INTEGRITY)
+    return result
 
 
 class ExecutionFacts:
-    """The queue's ``executions`` contribution: the execution facts a graph-edit input exposes on every read, or ``None``."""
-
     def __call__(self, uow, row) -> dict | None:
         binding = load(uow, row["id"])
-        return None if binding is None else execution_facts(binding)
+        return binding and execution_facts(binding)

@@ -1,332 +1,303 @@
-"""Host configuration and task observation for the portable application executor."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
+import json
+from uuid import NAMESPACE_URL, uuid5
 
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import utc_now
 
+from . import continuation, inputs
+from .access import EvidenceAccess
 from .authority import current_overseer
+from .common import MANAGE, completed, iso_now, namespace_of, one, queue_event, refuse, writing
+from .evidence import host_provider
+from .provenance import content_hash
 
-_current_context = ContextVar('overseer_executor_context', default=None)
+RECEIPT_REFERENCE = {'provider', 'kind', 'application_id', 'check_run_id', 'check_id'}
+RECEIPT_RECORD = {'schema_version', 'application_id', 'check_run_id', 'phase', 'plan_revision', 'checked_commit',
+                  'checked_tree', 'run_state', 'receipt'}
+RECEIPT = {'check_id', 'kind', 'outcome', 'started_at', 'finished_at', 'exit_code', 'tool_receipt_ref', 'output_ref',
+           'diagnostic'}
+CHOICES = {'clarify': ('Clarify', 'Provide the requested direction.'),
+           'retry_checks': ('Retry checks', 'Request a new check attempt.'),
+           'repair': ('Repair', 'Discuss a repair.'),
+           'leave': ('Leave', 'Leave the merged change as it is.'),
+           'later': ('Later', 'Decide later.'),
+           'revert': ('Revert', 'Discuss a reversion.')}
+
+_caller = ContextVar('overseer_executor_context', default=None)
 
 
 @contextmanager
 def acting_as(context):
-    token = _current_context.set(context)
+    token = _caller.set(context)
     try:
         yield
     finally:
-        _current_context.reset(token)
+        _caller.reset(token)
 
 
-class ExternalTaskGateway:
+def installed(component, name, message):
+    method = getattr(component, name, None)
+    refuse(not callable(method), 'operation_unavailable', message)
+    return method
+
+
+def _current(runtime, context, capability=MANAGE):
+    with runtime.database.read() as uow:
+        return current_overseer(runtime, context, uow, capability=capability)[0]
+
+
+@contextmanager
+def _managing(runtime, context, operation):
+    runtime.require_authority()
+    with writing(runtime, operation) as uow:
+        yield uow, current_overseer(runtime, context, uow, capability=MANAGE)[0]
+
+
+def _check_scope(ctx, project):
+    refuse(project and project not in ctx.allowed_project_ids, 'forbidden', 'Task scope is unavailable')
+
+
+def _task_ref(task):
+    return {'provider': 'operations', 'kind': 'task', 'id': task['id'], 'revision': str(task['revision']),
+            'namespace': namespace_of(task['project_id'])}
+
+
+def _ascii(value):
+    """Unlike canonical(), escapes non-ASCII text: stored Task keys and references depend on it."""
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+class HostGateway:
+    """Both gateways of the application executor; they act for the caller inside acting_as()."""
+
     def __init__(self, runtime):
         self.runtime = runtime
 
     def resolve_task(self, task_ref):
-        context = _current_context.get()
-        if context is None or not isinstance(task_ref, dict):
-            raise DomainError('forbidden', 'An authenticated executor context is required')
+        context = _caller.get()
+        refuse(context is None or not isinstance(task_ref, dict),
+               'forbidden', 'An authenticated executor context is required')
         namespace = task_ref.get('namespace')
-        if (task_ref.get('provider') != 'operations' or task_ref.get('kind') != 'task'
-                or not isinstance(namespace, dict) or set(namespace) != {'kind', 'project_id'}):
-            raise DomainError('validation_error', 'A canonical Task reference is required')
+        refuse((task_ref.get('provider'), task_ref.get('kind')) != ('operations', 'task')
+               or not isinstance(namespace, dict) or set(namespace) != {'kind', 'project_id'},
+               'validation_error', 'A canonical Task reference is required')
         project = namespace['project_id']
-        if not (namespace['kind'] == 'global' and project is None or namespace['kind'] == 'project' and isinstance(project, str)):
-            raise DomainError('validation_error', 'Invalid Task namespace')
-        with self.runtime.database.read() as uow:
-            ctx, _ = current_overseer(self.runtime, context, uow, capability='manage_agentic_layer')
-            if project and project not in ctx.allowed_project_ids:
-                raise DomainError('forbidden', 'Task scope is unavailable')
-        args = {'task_id': task_ref.get('id'), **({'scope': 'global'} if project is None else {})}
-        options = {'project_id': project} if project else {}
-        result = self.runtime.application.invoke(ctx, 'tasks_get', args, options)
-        if result.status != 'ok':
-            error = plain(result.error) if result.error else {'code': 'operation_unavailable', 'message': 'Task is unavailable'}
-            raise DomainError(error['code'], error['message'], details=error.get('details'))
-        task = plain(result.data)['task']
-        if task['id'] != task_ref.get('id') or task['project_id'] != project:
-            raise DomainError('evidence_unavailable', 'Task identity does not match the reference')
-        # The ordinary Task reader resolves each typed reference under current authority.
-        # Only a real discussion entry with a summary and visible references is an
-        # outcome candidate; meaning relative to the plan remains agent judgment.
-        summary, refs = None, []
-        for note in reversed(task.get('notes', [])):
-            note_refs = note.get('refs') or []
-            if note.get('summary') and note_refs and all(isinstance(ref, dict) and not ref.get('unavailable') for ref in note_refs):
-                summary = note['summary']
-                refs = [{'provider': 'operations', 'kind': 'task_message', 'id': note['id'], 'revision': '1',
-                         'namespace': namespace, 'task_id': task['id']}]
-                break
-        return {'reference': {'provider': 'operations', 'kind': 'task', 'id': task['id'],
-                              'revision': str(task['revision']), 'namespace': namespace},
-                'state': task['status'], 'result_refs': refs, 'completion_summary': summary,
-                'observed_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')}
-
-
-class SatisfactionGateway:
-    def __init__(self, runtime):
-        self.runtime = runtime
+        refuse(not (namespace['kind'] == 'global' and project is None
+                    or namespace['kind'] == 'project' and isinstance(project, str)),
+               'validation_error', 'Invalid Task namespace')
+        ctx = _current(self.runtime, context)
+        _check_scope(ctx, project)
+        task = completed(self.runtime.application.invoke(
+            ctx, 'tasks_get', {'task_id': task_ref.get('id'), **({'scope': 'global'} if project is None else {})},
+            {'project_id': project} if project else {}), 'Task is unavailable')['task']
+        refuse(task['id'] != task_ref.get('id') or task['project_id'] != project,
+               'evidence_unavailable', 'Task identity does not match the reference')
+        # Only a note whose references the caller can all read may stand for the outcome.
+        note = next((note for note in reversed(task.get('notes', [])) if note.get('summary') and note.get('refs')
+                     and all(isinstance(ref, dict) and not ref.get('unavailable') for ref in note['refs'])), None)
+        return {'reference': _task_ref(task), 'state': task['status'],
+                'result_refs': [] if note is None else [{
+                    'provider': 'operations', 'kind': 'task_message', 'id': note['id'], 'revision': '1',
+                    'namespace': namespace, 'task_id': task['id']}],
+                'completion_summary': note and note['summary'], 'observed_at': iso_now()}
 
     def resolve_satisfaction_reference(self, reference, *, kind):
-        context = _current_context.get()
-        if context is None:
-            raise DomainError('forbidden', 'An authenticated executor context is required')
+        context = _caller.get()
+        refuse(context is None, 'forbidden', 'An authenticated executor context is required')
         if kind == 'source':
-            from .access import EvidenceAccess
-            from .coverage import AnalysisCoverage
-            from .evidence import EvidenceProvider
-            from .provenance import content_hash
-            with self.runtime.database.read() as uow:
-                ctx, _ = current_overseer(self.runtime, context, uow, capability='read_agent_experience')
-            provider = EvidenceProvider(self.runtime, ctx, self.runtime.paths.overseer_archive, EvidenceAccess(self.runtime, ctx),
-                                        overseer_ids={ctx.principal_id}, coverage=AnalysisCoverage(self.runtime.agentic_layer))
-            source = provider.get_source(reference)
-            digest = content_hash(source['content'])
-            if digest != reference.get('content_hash'):
-                raise DomainError('evidence_unavailable', 'The exact source failed integrity verification')
-            return {'reference': reference, 'content_hash': digest, 'outcome': None, 'checked_commit': None}
-        if kind == 'check_receipt':
-            import hashlib
-            import json
-            if (not isinstance(reference, dict) or set(reference) != {'provider', 'kind', 'application_id', 'check_run_id', 'check_id'}
-                    or reference['provider'] != 'qorqut_agentic' or reference['kind'] != 'check_receipt'):
-                raise DomainError('validation_error', 'A canonical check receipt reference is required')
-            with self.runtime.database.read() as uow:
-                ctx, _ = current_overseer(self.runtime, context, uow, capability='manage_agentic_layer')
-            component = self.runtime.agentic_layer.overseer.applications
-            application = component.get(reference['application_id'])
-            self.runtime.overseer._check_delta(ctx, self.runtime.agentic_layer.overseer.deltas.get(application['delta_id']))
-            method = getattr(component, 'get_check_receipt', None)
-            if not callable(method):
-                raise DomainError('operation_unavailable', 'Canonical check-receipt lookup is not installed')
-            result = method(reference)
-            record = result.get('record') if isinstance(result, dict) else None
-            if (not isinstance(record, dict) or result.get('reference') != reference
-                    or set(record) != {'schema_version', 'application_id', 'check_run_id', 'phase', 'plan_revision',
-                                       'checked_commit', 'checked_tree', 'run_state', 'receipt'}
-                    or record.get('schema_version') != 1
-                    or record.get('application_id') != reference['application_id']
-                    or record.get('check_run_id') != reference['check_run_id']
-                    or not isinstance(record.get('receipt'), dict)
-                    or set(record['receipt']) != {'check_id', 'kind', 'outcome', 'started_at', 'finished_at', 'exit_code',
-                                                  'tool_receipt_ref', 'output_ref', 'diagnostic'}
-                    or record['receipt'].get('check_id') != reference['check_id']):
-                raise DomainError('evidence_unavailable', 'The exact check receipt is unavailable')
-            raw = json.dumps(record, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
-            digest = hashlib.sha256(raw).hexdigest()
-            if (result.get('content_hash') != digest or record.get('run_state') != 'passed'
-                    or record['receipt'].get('outcome') != 'passed' or not record['receipt'].get('finished_at')
-                    or not isinstance(record.get('checked_commit'), str) or not record['checked_commit']):
-                raise DomainError('evidence_unavailable', 'The check receipt is not a finalized passed result')
-            return {'reference': reference, 'content_hash': digest, 'outcome': 'passed',
-                    'checked_commit': record['checked_commit']}
-        raise DomainError('validation_error', 'Unsupported satisfaction reference kind')
+            return self._source(context, reference)
+        refuse(kind != 'check_receipt', 'validation_error', 'Unsupported satisfaction reference kind')
+        return self._check_receipt(context, reference)
+
+    def _source(self, context, reference):
+        ctx = _current(self.runtime, context, 'read_agent_experience')
+        provider = host_provider(self.runtime, ctx, EvidenceAccess(self.runtime, ctx), ctx.principal_id)
+        digest = content_hash(provider.get_source(reference)['content'])
+        refuse(digest != reference.get('content_hash'),
+               'evidence_unavailable', 'The exact source failed integrity verification')
+        return {'reference': reference, 'content_hash': digest, 'outcome': None, 'checked_commit': None}
+
+    def _check_receipt(self, context, reference):
+        refuse(not isinstance(reference, dict) or set(reference) != RECEIPT_REFERENCE
+               or (reference['provider'], reference['kind']) != ('qorqut_agentic', 'check_receipt'),
+               'validation_error', 'A canonical check receipt reference is required')
+        ctx, overseer = _current(self.runtime, context), self.runtime.agentic_layer.overseer
+        application = overseer.applications.get(reference['application_id'])
+        self.runtime.overseer._check_delta(ctx, overseer.deltas.get(application['delta_id']))
+        found = installed(overseer.applications, 'get_check_receipt',
+                          'Canonical check-receipt lookup is not installed')(reference)
+        record = found.get('record') if isinstance(found, dict) else None
+        refuse(not isinstance(record, dict) or found.get('reference') != reference or set(record) != RECEIPT_RECORD
+               or record['schema_version'] != 1
+               or any(record[key] != reference[key] for key in ('application_id', 'check_run_id'))
+               or not isinstance(record['receipt'], dict) or set(record['receipt']) != RECEIPT
+               or record['receipt']['check_id'] != reference['check_id'],
+               'evidence_unavailable', 'The exact check receipt is unavailable')
+        digest, receipt, commit = content_hash(record), record['receipt'], record['checked_commit']
+        refuse(found.get('content_hash') != digest or record['run_state'] != 'passed' or receipt['outcome'] != 'passed'
+               or not receipt['finished_at'] or not isinstance(commit, str) or not commit,
+               'evidence_unavailable', 'The check receipt is not a finalized passed result')
+        return {'reference': reference, 'content_hash': digest, 'outcome': 'passed', 'checked_commit': commit}
 
 
 def configure(runtime):
-    component = runtime.agentic_layer.overseer.applications
-    method = getattr(component, 'configure_runtime', None)
-    if not callable(method):
-        return False
-    method(worktrees_root=runtime.paths.operations / '.agentic-worktrees',
-           states_root=runtime.paths.runtime / 'agentic-worktrees',
-           external_task_gateway=ExternalTaskGateway(runtime), satisfaction_gateway=SatisfactionGateway(runtime))
-    return True
+    """False when the installed learning layer has no application executor."""
+    install = getattr(runtime.agentic_layer.overseer.applications, 'configure_runtime', None)
+    if callable(install):
+        gateway = HostGateway(runtime)
+        install(external_task_gateway=gateway, satisfaction_gateway=gateway,
+                worktrees_root=runtime.paths.operations / '.agentic-worktrees',
+                states_root=runtime.paths.runtime / 'agentic-worktrees')
+    return callable(install)
+
+
+def _check_failure(need, check_run):
+    failure = need.get('failure_evidence')
+    refuse(not isinstance(failure, dict) or set(failure) != {'check_run_id', 'phase', 'uncertain'}
+           or failure['phase'] not in ('pre_merge', 'post_merge') or type(failure['uncertain']) is not bool
+           or not isinstance(failure['check_run_id'], str) or not failure['check_run_id'],
+           'invalid_transition', 'The executor did not provide canonical failure evidence')
+    refuse(not isinstance(check_run, dict) or not isinstance(check_run.get('receipts'), list)
+           or [check_run.get(key) for key in ('id', 'phase', 'plan_revision')] != [
+               failure['check_run_id'], failure['phase'], need['plan_revision']],
+           'evidence_unavailable', 'The exact failed check run must be available for presentation')
+    return failure
 
 
 def satisfy_input_need(runtime, context, result):
-    """Turn a durable executor InputNeed into the ordinary bound owner Signoff."""
-    from uuid import NAMESPACE_URL, uuid5
-    from .inputs import create_input_request
-
+    """Puts the input an executor result asks for to the owner; any other result is returned as it is."""
     need = result.get('required_input') if isinstance(result, dict) else None
     if need is None:
         return result
-    app = result['application']
-    if (need['application_id'] != app['id'] or need['application_revision'] != app['revision']
-            or need['plan_revision'] != app['plan_revision'] or need['purpose'] not in ('clarify', 'failure')):
-        raise DomainError('invalid_transition', 'Executor input does not match the current application')
-    saved = runtime.agentic_layer.overseer.applications.get(app['id'])
-    plan = saved.get('plan') or {}
-    target_revision = plan.get('delta_revision', app['accepted_revision'])
+    app, purpose = result['application'], need['purpose']
+    refuse([need[key] for key in ('application_id', 'application_revision', 'plan_revision')] != [
+        app['id'], app['revision'], app['plan_revision']] or purpose not in ('clarify', 'failure'),
+        'invalid_transition', 'Executor input does not match the current application')
+    applications = runtime.agentic_layer.overseer.applications
+    plan = applications.get(app['id']).get('plan') or {}
+    actions, evidence, warning = ['clarify', 'later'], {}, ''
+    if purpose == 'failure':
+        failure = _check_failure(need, result.get('check_run'))
+        evidence = {'failure_evidence': failure, 'failure_check_run': result['check_run']}
+        actions = ['retry_checks', 'repair', 'leave', 'later'] + ['revert'] * (failure['phase'] == 'post_merge')
+        if failure['uncertain']:
+            warning = (' The earlier process may have run without a known result; '
+                       'a new attempt could repeat its effects.')
     binding_id = str(uuid5(NAMESPACE_URL, 'qorqut:overseer-input:' + need['request_key']))
-    if need['purpose'] == 'failure':
-        failure = need.get('failure_evidence')
-        if (not isinstance(failure, dict) or set(failure) != {'check_run_id', 'phase', 'uncertain'}
-                or failure['phase'] not in ('pre_merge', 'post_merge') or type(failure['uncertain']) is not bool
-                or not isinstance(failure['check_run_id'], str) or not failure['check_run_id']):
-            raise DomainError('invalid_transition', 'The executor did not provide canonical failure evidence')
-        check_run = result.get('check_run')
-        if (not isinstance(check_run, dict) or check_run.get('id') != failure['check_run_id']
-                or check_run.get('phase') != failure['phase'] or check_run.get('plan_revision') != need['plan_revision']
-                or not isinstance(check_run.get('receipts'), list)):
-            raise DomainError('evidence_unavailable', 'The exact failed check run must be available for presentation')
-        actions = {'retry_checks': 'retry_checks', 'repair': 'repair', 'leave': 'leave', 'later': 'later'}
-        if failure['phase'] == 'post_merge':
-            actions['revert'] = 'revert'
-        labels = {'retry_checks': ('Retry checks', 'Request a new check attempt.'), 'repair': ('Repair', 'Discuss a repair.'),
-                  'revert': ('Revert', 'Discuss a reversion.'), 'leave': ('Leave', 'Leave the merged change as it is.'),
-                  'later': ('Later', 'Decide later.')}
-    else:
-        actions = {'clarify': 'clarify', 'later': 'later'}
-        labels = {'clarify': ('Clarify', 'Provide the requested direction.'), 'later': ('Later', 'Decide later.')}
-    binding = {'schema_version': 1, 'id': binding_id, 'purpose': need['purpose'], 'run_id': app['run_id'],
-               'targets': {'delta_id': app['delta_id'], 'delta_revision': target_revision, 'application_id': app['id'],
-                           'application_revision': app['revision'], 'plan_revision': app['plan_revision']},
-               'owner_scope': {'kind': 'global', 'project_id': None}, 'request_key': need['request_key'],
-               'request_ref': None, 'choice_actions': actions, 'evidence_refs': need.get('evidence_refs', [])}
-    if need['purpose'] == 'failure':
-        binding['failure_evidence'] = failure
-        binding['failure_check_run'] = check_run
-    warning = (' The earlier process may have run without a known result; a new attempt could repeat its effects.'
-               if need['purpose'] == 'failure' and failure['uncertain'] else '')
-    form = {'title': 'Application needs your input', 'explanation': 'The application needs direction: ' + need['reason'],
+    binding = {
+        'schema_version': 1, 'id': binding_id, 'purpose': purpose, 'run_id': app['run_id'],
+        'targets': {'delta_id': app['delta_id'],
+                    'delta_revision': plan.get('delta_revision', app['accepted_revision']),
+                    'application_id': app['id'], 'application_revision': app['revision'],
+                    'plan_revision': app['plan_revision']},
+        'owner_scope': namespace_of(None), 'request_key': need['request_key'], 'request_ref': None,
+        'choice_actions': {action: action for action in actions}, 'evidence_refs': need.get('evidence_refs', []),
+        **evidence}
+    form = {'title': 'Application needs your input',
+            'explanation': f'The application needs direction: {need["reason"]}{warning}',
             'kind': 'question', 'selection_mode': 'single', 'selection_required': False,
-            'choices': [{'id': key, 'label': labels[key][0], 'explanation': labels[key][1]} for key in actions]}
-    form['explanation'] += warning
-    create_input_request(runtime, context, binding, form, 'executor-input:' + binding_id)
-    component = runtime.agentic_layer.overseer.applications
-    attach = getattr(component, 'attach_input', None)
-    if not callable(attach):
-        raise DomainError('operation_unavailable', 'The application input attachment is not installed')
-    attached = attach(app['id'], binding_id, expected_revision=app['revision'], operation_id='executor-attach:' + binding_id)
+            'choices': [dict(zip(('id', 'label', 'explanation'), (action, *CHOICES[action]))) for action in actions]}
+    inputs.create_input_request(runtime, context, binding, form, 'executor-input:' + binding_id)
+    attach = installed(applications, 'attach_input', 'The application input attachment is not installed')
+    attached = attach(app['id'], binding_id, expected_revision=app['revision'],
+                      operation_id='executor-attach:' + binding_id)
     return {**result, 'application': attached['application']}
 
 
-def _approved_application(runtime, context, application_id, expected_revision, requirement_id=None):
+def _saved_link(uow, app, requirement_id):
+    saved = one(uow, 'SELECT task_ref_json FROM overseer_development_tasks '
+                     'WHERE application_id=? AND plan_revision=? AND requirement_id=?',
+                app['id'], app['plan_revision'], requirement_id)
+    return saved and json.loads(saved[0])
+
+
+def _agreed_application(runtime, context, application_id, expected_revision, requirement_id):
+    overseer = runtime.agentic_layer.overseer
     with runtime.database.read() as uow:
-        ctx, _ = current_overseer(runtime, context, uow, capability='manage_agentic_layer')
-    app = runtime.agentic_layer.overseer.applications.get(application_id)
-    if app['revision'] != expected_revision:
-        with runtime.database.read() as uow:
-            prior = (uow.connection.execute('SELECT 1 FROM overseer_development_tasks WHERE application_id=? AND plan_revision=? AND requirement_id=?',
-                     (application_id, app['plan_revision'], requirement_id)).fetchone() if requirement_id is not None else None)
-        if prior is None:
-            raise DomainError('stale_revision', 'Application revision changed')
-    from .continuation import require_run
-    with runtime.database.read() as uow:
-        ctx, _ = current_overseer(runtime, context, uow, capability='manage_agentic_layer')
-        require_run(runtime, ctx, uow, app['run_id'], kind='application', active=True)
-    if (app['phase'] not in ('planning', 'working', 'prepared') or app['merge'] is not None
-            or not app['agreement_ref'] or app['plan'] is None):
-        raise DomainError('owner_input_required', 'A currently admitted agreed application is required')
-    delta = runtime.agentic_layer.overseer.deltas.get(app['delta_id'])
-    if delta['decision'] != 'accepted' or delta['accepted_revision'] != app['accepted_revision']:
-        raise DomainError('stale_revision', 'The accepted application revision changed')
-    if requirement_id is not None and not any(r['id'] == requirement_id for r in app['plan']['external_requirements']):
-        raise DomainError('invalid_transition', 'The agreed plan has no such external requirement')
+        ctx, _ = current_overseer(runtime, context, uow, capability=MANAGE)
+        app = overseer.applications.get(application_id)
+        # Linking raises the revision, so a repeated call is known by its saved link.
+        refuse(app['revision'] != expected_revision and _saved_link(uow, app, requirement_id) is None,
+               'stale_revision', 'Application revision changed')
+        continuation.require_run(runtime, ctx, uow, app['run_id'], kind='application', active=True)
+    refuse(app['phase'] not in ('planning', 'working', 'prepared') or app['merge'] is not None
+           or not app['agreement_ref'] or app['plan'] is None,
+           'owner_input_required', 'A currently admitted agreed application is required')
+    delta = overseer.deltas.get(app['delta_id'])
+    refuse(delta['decision'] != 'accepted' or delta['accepted_revision'] != app['accepted_revision'],
+           'stale_revision', 'The accepted application revision changed')
+    refuse(all(item['id'] != requirement_id for item in app['plan']['external_requirements']),
+           'invalid_transition', 'The agreed plan has no such external requirement')
     return ctx, app
 
 
-def _association(runtime, context, app, requirement_id, task_ref):
-    import hashlib
-    import json
-    key = hashlib.sha256(json.dumps([app['id'], app['plan_revision'], requirement_id], separators=(',', ':')).encode()).hexdigest()
-    request_key = 'overseer-task:' + key
-    runtime.require_authority()
-    with runtime.database.transaction(operation='overseer.task-association') as uow:
-        runtime.application.ensure_writes_open(uow)
-        ctx, _ = current_overseer(runtime, context, uow, capability='manage_agentic_layer')
+def _create_task(runtime, context, ctx, app, requirement_id, request_key, task):
+    task_id = str(uuid5(NAMESPACE_URL, 'qorqut:' + request_key))
+    refuse(task.get('id', task_id) != task_id, 'validation_error', 'Task identity is fixed by the requirement')
+    task = {**task, 'id': task_id}
+    project = task.pop('project_id', None)
+    _check_scope(ctx, project)
+    fingerprint = content_hash({'task': task, 'project_id': project})
+    with _managing(runtime, context, 'overseer.task-create-reserve') as (uow, _):
+        prior = one(uow, 'SELECT fingerprint FROM overseer_development_task_requests WHERE request_key=?', request_key)
+        refuse(prior is not None and prior[0] != fingerprint,
+               'operation_conflict', 'The requirement already has a different Task creation request')
+        saved = _saved_link(uow, app, requirement_id)
+        refuse(saved is not None and (saved['id'], saved['namespace']['project_id']) != (task_id, project),
+               'operation_conflict', 'The requirement is already linked to a different Task')
+        if prior is None:
+            uow.connection.execute('INSERT INTO overseer_development_task_requests VALUES (?, ?)',
+                                   (request_key, fingerprint))
+    return completed(runtime.application.invoke(ctx, 'tasks_create', task, {
+        'idempotency_key': request_key, **({'project_id': project} if project else {})}),
+        'Task creation was not applied')['task']
+
+
+def _associate(runtime, context, app, requirement_id, request_key, task_ref):
+    with _managing(runtime, context, 'overseer.task-association') as (uow, ctx):
         project = task_ref['namespace']['project_id']
-        if project and project not in ctx.allowed_project_ids:
-            raise DomainError('forbidden', 'Task scope is unavailable')
-        from .access import EvidenceAccess
+        _check_scope(ctx, project)
         EvidenceAccess(runtime, ctx)._read(ctx, 'tasks_get', {'task_id': task_ref['id']}, project, uow)
-        row = uow.connection.execute('SELECT * FROM overseer_development_tasks WHERE request_key=?', (request_key,)).fetchone()
-        if row is None:
-            uow.connection.execute('INSERT INTO overseer_development_tasks VALUES (?, ?, ?, ?, ?, ?)',
-                (request_key, app['id'], app['plan_revision'], requirement_id, task_ref['id'],
-                 json.dumps(task_ref, sort_keys=True, separators=(',', ':'))))
-        elif (row['application_id'] != app['id'] or row['plan_revision'] != app['plan_revision']
-              or row['requirement_id'] != requirement_id or json.loads(row['task_ref_json']) != task_ref):
-            raise DomainError('operation_conflict', 'The requirement already names a different Task')
-    return request_key
+        saved = _saved_link(uow, app, requirement_id)
+        refuse(saved not in (None, task_ref), 'operation_conflict', 'The requirement already names a different Task')
+        if saved is None:
+            uow.connection.execute('INSERT INTO overseer_development_tasks VALUES (?, ?, ?, ?, ?, ?)', (
+                request_key, app['id'], app['plan_revision'], requirement_id, task_ref['id'], _ascii(task_ref)))
 
 
 def development_task(runtime, context, name, args):
-    import hashlib
-    import json
-    from uuid import NAMESPACE_URL, uuid5
-    component = runtime.agentic_layer.overseer.applications
-    method_name = 'reconcile_external_tasks' if name.endswith('reconcile') else 'link_external_task'
-    method = getattr(component, method_name, None)
-    if not callable(method):
-        raise DomainError('operation_unavailable', 'The external-task executor is not installed')
-    if name.endswith('reconcile'):
-        with runtime.database.read() as uow:
-            current_overseer(runtime, context, uow, capability='manage_agentic_layer')
+    applications = runtime.agentic_layer.overseer.applications
+    reconcile = name.endswith('reconcile')
+    method = installed(applications, 'reconcile_external_tasks' if reconcile else 'link_external_task',
+                       'The external-task executor is not installed')
+    guard = {key: args[key] for key in ('expected_revision', 'operation_id')}
+    if reconcile:
+        _current(runtime, context)
         with acting_as(context):
-            result = method(args['application_id'], expected_revision=args['expected_revision'], operation_id=args['operation_id'])
-            return satisfy_input_need(runtime, context, result)
-    ctx, app = _approved_application(runtime, context, args['application_id'], args['expected_revision'], args.get('requirement_id'))
+            return satisfy_input_need(runtime, context, method(args['application_id'], **guard))
+    requirement_id = args['requirement_id']
+    ctx, app = _agreed_application(runtime, context, args['application_id'], args['expected_revision'], requirement_id)
+    request_key = 'overseer-task:' + content_hash(_ascii([app['id'], app['plan_revision'], requirement_id]))
+    link, created = (app, requirement_id, request_key), None
     with acting_as(context):
         if name.endswith('create'):
-            task = dict(args['task'])
-            digest = hashlib.sha256(json.dumps([app['id'], app['plan_revision'], args['requirement_id']], separators=(',', ':')).encode()).hexdigest()
-            task_id = str(uuid5(NAMESPACE_URL, 'qorqut:overseer-task:' + digest))
-            if 'id' in task and task['id'] != task_id:
-                raise DomainError('validation_error', 'Task identity is fixed by the requirement')
-            task['id'] = task_id
-            project = task.pop('project_id', None)
-            if project and project not in ctx.allowed_project_ids:
-                raise DomainError('forbidden', 'Task scope is unavailable')
-            request_key = 'overseer-task:' + digest
-            fingerprint = hashlib.sha256(json.dumps({'task': task, 'project_id': project}, ensure_ascii=False,
-                sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
-            runtime.require_authority()
-            with runtime.database.transaction(operation='overseer.task-create-reserve') as uow:
-                runtime.application.ensure_writes_open(uow)
-                current_overseer(runtime, context, uow, capability='manage_agentic_layer')
-                prior = uow.connection.execute('SELECT fingerprint FROM overseer_development_task_requests WHERE request_key=?',
-                                               (request_key,)).fetchone()
-                if prior is not None and prior['fingerprint'] != fingerprint:
-                    raise DomainError('operation_conflict', 'The requirement already has a different Task creation request')
-                association = uow.connection.execute('SELECT task_ref_json FROM overseer_development_tasks WHERE request_key=?',
-                                                     (request_key,)).fetchone()
-                if association is not None:
-                    saved = json.loads(association['task_ref_json'])
-                    if saved['id'] != task_id or saved['namespace']['project_id'] != project:
-                        raise DomainError('operation_conflict', 'The requirement is already linked to a different Task')
-                if prior is None:
-                    uow.connection.execute('INSERT INTO overseer_development_task_requests VALUES (?, ?)', (request_key, fingerprint))
-            options = {'idempotency_key': 'overseer-task:' + digest, **({'project_id': project} if project else {})}
-            result = runtime.application.invoke(ctx, 'tasks_create', task, options)
-            if result.status != 'ok':
-                error = plain(result.error) if result.error else {'code': 'operation_unavailable', 'message': 'Task creation was not applied'}
-                raise DomainError(error['code'], error['message'], details=error.get('details'))
-            created = plain(result.data)['task']
-            namespace = {'kind': 'project', 'project_id': created['project_id']} if created['project_id'] else {'kind': 'global', 'project_id': None}
-            task_ref = {'provider': 'operations', 'kind': 'task', 'id': created['id'], 'revision': str(created['revision']), 'namespace': namespace}
-        else:
-            created = None
-            task_ref = args['task_ref']
-        gateway = ExternalTaskGateway(runtime)
-        observed = gateway.resolve_task(task_ref)
+            created = _create_task(runtime, context, ctx, *link, args['task'])
+        task_ref = args['task_ref'] if created is None else _task_ref(created)
+        observed = HostGateway(runtime).resolve_task(task_ref)
         with runtime.database.read() as uow:
-            previous = uow.connection.execute('SELECT task_ref_json FROM overseer_development_tasks WHERE application_id=? AND plan_revision=? AND requirement_id=?',
-                                              (app['id'], app['plan_revision'], args['requirement_id'])).fetchone()
-        same_saved = previous is not None and json.loads(previous['task_ref_json']) == task_ref
-        if observed['reference'] != task_ref and not same_saved:
-            raise DomainError('stale_revision', 'The Task reference is not current')
-        request_key = _association(runtime, context, app, args['requirement_id'], task_ref)
-        linked = method(app['id'], args['requirement_id'], task_ref, expected_revision=args['expected_revision'], operation_id=args['operation_id'])
-        result_app = linked.get('application') if isinstance(linked, dict) else None
-        links = result_app.get('external_tasks', []) if isinstance(result_app, dict) else []
-        if not any(item.get('requirement_id') == args['requirement_id'] and item.get('task_ref') == task_ref
-                   and item.get('linked_plan_revision') == app['plan_revision'] for item in links):
-            raise DomainError('evidence_unavailable', 'The application did not confirm the exact Task link')
-        from qorqut_operations.contracts import utc_now
-        runtime.require_authority()
-        with runtime.database.transaction(operation='overseer.task-link-observation') as uow:
-            runtime.application.ensure_writes_open(uow)
-            current_overseer(runtime, context, uow, capability='manage_agentic_layer')
+            saved = _saved_link(uow, app, requirement_id)
+        refuse(task_ref not in (observed['reference'], saved), 'stale_revision', 'The Task reference is not current')
+        _associate(runtime, context, *link, task_ref)
+        linked = method(app['id'], requirement_id, task_ref, **guard)
+        confirmed = linked.get('application') if isinstance(linked, dict) else None
+        links = confirmed.get('external_tasks', []) if isinstance(confirmed, dict) else []
+        refuse(not any([link.get(key) for key in ('requirement_id', 'task_ref', 'linked_plan_revision')] == [
+            requirement_id, task_ref, app['plan_revision']] for link in links),
+            'evidence_unavailable', 'The application did not confirm the exact Task link')
+        with _managing(runtime, context, 'overseer.task-link-observation') as (uow, _):
             uow.connection.execute('INSERT OR IGNORE INTO overseer_development_task_links VALUES (?, ?, ?)',
                                    (request_key, args['operation_id'], utc_now()))
-            uow.connection.execute('''INSERT OR IGNORE INTO overseer_retention_events
-                (event_key,kind,source_json,cursor_json,material_ref_json,state,updated_at)
-                VALUES (?, 'task', ?, NULL, NULL, 'pending', ?)''',
-                ('task:' + request_key.removeprefix('overseer-task:'),
-                 json.dumps({'request_key': request_key}, sort_keys=True, separators=(',', ':')), utc_now()))
+            queue_event(uow, request_key.removeprefix('overseer-'), 'task', {'request_key': request_key})
         linked = satisfy_input_need(runtime, context, linked)
-        return {'task': created, 'application_result': linked} if created is not None else linked
+    return linked if created is None else {'task': created, 'application_result': linked}

@@ -1,130 +1,121 @@
-"""Shared launch/build/switch/prune exclusion and PID/start lifetime references."""
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import socket
 
-from qorqut_system import locks as _locks
-from qorqut_system import platform as _platform
-from qorqut_system import private_files as _private_files
-from qorqut_system import processes as _processes
+from qorqut_system import locks, platform, private_files, processes
 
 
 def atomic_json(path, value):
     path = Path(path)
-    missing=[];directory=path.parent
-    while not directory.exists():
-        missing.append(directory);directory=directory.parent
+    created = []
+    folder = path.parent
+    while not folder.exists():
+        created.append(folder)
+        folder = folder.parent
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = _private_files.make_temporary_file(folder=path.parent, prefix=".write-")
+    descriptor, temporary = private_files.make_temporary_file(folder=path.parent, prefix=".write-")
     try:
-        with os.fdopen(fd, "w") as stream:
+        with open(descriptor, "w") as stream:
             json.dump(value, stream, sort_keys=True)
             stream.flush()
-            os.fsync(stream.fileno())
+            os.fsync(descriptor)
         os.replace(temporary, path)
-        # Persist both the renamed file and any newly created directory entries.
-        for directory in dict.fromkeys([path.parent,*[item.parent for item in missing]]):
-            _private_files.fsync_directory(directory)
+        for changed in dict.fromkeys([path.parent, *(folder.parent for folder in created)]):
+            private_files.fsync_directory(changed)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
 @contextmanager
-def exclusion(root, *, shared=False, blocking=True):
-    path = Path(root) / "state/deployment.lock"
+def _locked(root, name, **options):
+    path = Path(root, "state", name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream, _locks.held(stream, exclusive=not shared, wait=blocking):
+    with path.open("a") as stream, locks.held(stream, **options):
         yield
 
 
+def exclusion(root, *, shared=False, blocking=True):
+    """Shared by launches, exclusive for switches and cleanup."""
+    return _locked(root, "deployment.lock", exclusive=not shared, wait=blocking)
+
+
+def reference_lock(root):
+    """Serializes changes of the reference records, which holders of a shared exclusion make too."""
+    return _locked(root, "reference-records.lock")
+
+
 def identity(pid):
+    """The token of this start of the process; None when it has ended or cannot be read."""
     try:
-        if _platform.family() in ("mac", "windows"):
-            # Neither has the stat line this reads: the layer answers whether the process has ended and which start it was.
-            return None if _processes.is_zombie(pid) else _processes.start_token(pid)
-        fields = _processes.fields_as_given(pid)
-        return fields[19] if fields[0] != "Z" else None
+        if platform.family() in ("mac", "windows"):
+            return None if processes.is_zombie(pid) else processes.start_token(pid)
+        fields = processes.fields_as_given(pid)
+        return None if fields[0] == "Z" else fields[19]
     except (OSError, IndexError):
         return None
 
 
 def exited_process(pid):
     try:
-        if _platform.family() == "windows":
-            return _processes.is_zombie(pid)
-        return _processes.is_zombie_as_given(pid)
-    except (FileNotFoundError, ProcessLookupError):return True
-    except (OSError,IndexError):return False
+        windows = platform.family() == "windows"
+        return (processes.is_zombie if windows else processes.is_zombie_as_given)(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
 
 
 def local_instance():
-    """Target identity, boot and PID namespace are separate observations."""
-    return {'host': socket.gethostname(), 'target': 'local',
-            'target_instance': _processes.machine_id(), 'boot_id': _processes.boot_id_plain(),
-            'pid_namespace': _processes.namespace_id()}
-
-
-@contextmanager
-def reference_lock(root):
-    """Serialize reference union/attestation; shared deployment locks do not."""
-    path = Path(root) / 'state/reference-records.lock'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a') as stream, _locks.held(stream):
-        yield
+    return {"host": socket.gethostname(), "target": "local", "target_instance": processes.machine_id(),
+            "boot_id": processes.boot_id_plain(), "pid_namespace": processes.namespace_id()}
 
 
 def process_state(value):
-    """Never compare a foreign or unknown process lifetime to local /proc."""
-    current = local_instance()
-    if value.get('host', current['host']) != current['host']:
-        return 'unknown', 'foreign_execution_target'
-    if value.get('target', 'local') != 'local':
-        return 'unknown', 'target_inspection_required'
-    if not value.get('target_instance') or not value.get('boot_id') or not value.get('pid_namespace'):
-        return 'unknown', 'legacy_target_identity_unproved'
-    if value['target_instance'] != current['target_instance']:
-        return 'unknown', 'target_instance_changed'
-    if value['boot_id'] != current['boot_id']:
-        return 'exited', 'verified_host_reboot'
-    if value['pid_namespace'] != current['pid_namespace']:
-        return 'unknown', 'pid_namespace_changed'
-    observed = identity(value['pid'])
-    if observed == value['started']:
-        return 'alive', 'exact_process_lifetime'
-    if observed is not None or exited_process(value['pid']):
-        return 'exited', 'verified_process_exit_or_pid_reuse'
-    return 'unknown', 'unreadable_process_identity'
+    """(alive, exited or unknown, reason); only a record of this very machine is compared with its processes."""
+    here = local_instance()
+    if value.get("host", here["host"]) != here["host"]:
+        return "unknown", "foreign_execution_target"
+    if value.get("target", "local") != "local":
+        return "unknown", "target_inspection_required"
+    if not all(value.get(key) for key in ("target_instance", "boot_id", "pid_namespace")):
+        return "unknown", "legacy_target_identity_unproved"
+    for key, state, reason in (("target_instance", "unknown", "target_instance_changed"),
+                               ("boot_id", "exited", "verified_host_reboot"),
+                               ("pid_namespace", "unknown", "pid_namespace_changed")):
+        if value[key] != here[key]:
+            return state, reason
+    observed = identity(value["pid"])
+    if observed == value["started"]:
+        return "alive", "exact_process_lifetime"
+    if observed is not None or exited_process(value["pid"]):
+        return "exited", "verified_process_exit_or_pid_reuse"
+    return "unknown", "unreadable_process_identity"
+
+
+def _is_plain_pin(value):
+    # Older launchers wrote no cached_client.
+    return (isinstance(value, dict) and value.get("cached_client", False) is False
+            and type(value.get("pid")) is int and value["pid"] > 0
+            and isinstance(value.get("started"), str) and value["started"] != ""
+            and isinstance(value.get("references"), list)
+            and all(isinstance(reference, str) for reference in value["references"]))
 
 
 def retire_process_pin(root, path):
-    """Retire one proven-exited ordinary pin during background maintenance.
-
-    Never wait behind a launch/release, follow a symlink, or retire a cached
-    client's references. Read and classify again under both writer exclusions.
-    The caller scans the directory without holding either lock.
-    """
+    """Remove an ordinary pin whose process has provably ended; gives up instead of waiting for a launch."""
     root, path = Path(root), Path(path)
-    directory = root / 'state/process-pins'
-    if path.parent != directory or path.suffix != '.json':
+    if path.parent != root / "state/process-pins" or path.suffix != ".json":
         return False
     try:
         with exclusion(root, blocking=False), reference_lock(root):
-            if any(parent.is_symlink() for parent in (path, *path.parents)) or path.stat().st_size > 1024 * 1024:
+            if any(part.is_symlink() for part in (path, *path.parents)) or path.stat().st_size > 1 << 20:
                 return False
             value = json.loads(path.read_text())
-            # Stable launchers predate the optional cached_client flag. Their
-            # ordinary pins still carry full target/lifetime identity.
-            if (not isinstance(value, dict) or value.get('cached_client', False) is not False
-                    or type(value.get('pid')) is not int or value['pid'] <= 0
-                    or not isinstance(value.get('started'), str) or not value['started']
-                    or not isinstance(value.get('references'), list)
-                    or not all(isinstance(ref, str) for ref in value['references'])):
-                return False
-            if process_state(value)[0] != 'exited':
-                return False
-            path.unlink()
-            return True
+            ended = _is_plain_pin(value) and process_state(value)[0] == "exited"
+            if ended:
+                path.unlink()
+            return ended
     except (OSError, ValueError, KeyError, TypeError):
         return False

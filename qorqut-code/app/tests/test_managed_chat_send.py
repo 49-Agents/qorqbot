@@ -311,13 +311,14 @@ class SendOpenTests(ChatCase):
         self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in handing_over,
                                                   under_way=lambda agent_id: agent_id in handing_over)
         message = InputRequest(AGENT, TYPE_TELEGRAM, "telegram:one", "Stop all sends.", principal_id=OWNER, steer=True)
-        with mock.patch.object(self.arbiter, "_attempt", return_value="attempted") as attempt:
+        attempted = InputResult("attempted")
+        with mock.patch.object(self.arbiter, "_attempt", return_value=attempted) as attempt:
             for held in (self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), self.arbiter.submit(message)):
                 self.assertEqual((held.state, held.reason), ("deferred", "session_starting"))
             self.assertFalse(attempt.called)
             handing_over.clear()                                   # the fresh conversation has its opening
-            self.assertEqual(self.arbiter.submit(message), "attempted")
-            self.assertEqual(self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), "attempted")
+            self.assertEqual(self.arbiter.submit(message), attempted)
+            self.assertEqual(self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), attempted)
 
     def test_a_message_to_a_closed_agent_at_its_usage_limit_is_not_what_opens_it(self):
         account_state.reset_for_tests()

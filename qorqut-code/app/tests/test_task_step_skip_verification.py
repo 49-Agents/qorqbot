@@ -5,6 +5,7 @@ import json
 from threading import Barrier, Event
 from unittest.mock import patch
 
+from qorqut_agentic import workflows
 from qorqut_agentic.errors import StateConflictError, VerificationBlockedError
 from qorqut_agentic.runtime import ExecutionResult
 from test_workflow_step_model import LEAD, WORKER, StepModelCase
@@ -163,7 +164,7 @@ class EngineSkipDuringVerificationTests(StepModelCase):
     def skip_while_recording(self, passed, event):
         """Send the skip while the transaction that records the verdict is open, right after its ``event``; answers the
         skip's refusal, if any. The skip can read the step only once that transaction has committed."""
-        verifier, original, sent, started = self.verifier(passed), self.workflows._event, [], Event()
+        verifier, original, sent, started = self.verifier(passed), workflows._Run.event, [], Event()
         verifier.release.set()
         pool = ThreadPoolExecutor(max_workers=1)
 
@@ -171,13 +172,13 @@ class EngineSkipDuringVerificationTests(StepModelCase):
             started.set()
             return self.skip()
 
-        def record(conn, run_id, kind, actor, payload):
-            original(conn, run_id, kind, actor, payload)
+        def record(run, kind, /, **payload):
+            original(run, kind, **payload)
             if kind == event:
                 sent.append(pool.submit(skip))
                 self.assertTrue(started.wait(TIMEOUT))
         try:
-            with patch.object(self.workflows, '_event', record):
+            with patch.object(workflows._Run, 'event', record):
                 self.finish()
                 self.assertEqual((len(sent), len(verifier.calls)), (1, 1))
                 return sent[0].exception(timeout=TIMEOUT)

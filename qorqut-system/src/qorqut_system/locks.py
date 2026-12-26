@@ -1,11 +1,3 @@
-"""Whole-file locks, on the version this system uses.
-
-A lock file is opened once as a ``LockFile`` when the caller must check it, take the lock later or hold it in a
-registry; the simple callers use ``lock()``.
-"""
-
-from __future__ import annotations
-
 import sys
 
 if sys.platform == "win32":

@@ -1,109 +1,107 @@
-"""Admission of host-verified invocations into the existing workflow runner."""
-import hashlib
+"""Workflow runs that a trusted gateway of the host has admitted."""
 import json
 
-from ..errors import AgenticError
 from ..util import check_operation_id
-from . import validation as v
-from .records import canonical
+from .records import canonical, digest, is_reserved, must, obj, one, text, texts, uuid, valid
 
-_REFS = {'extraction': 'overseer/extract', 'review': 'overseer/review', 'application': 'overseer/apply'}
+# The workflow of each kind of run, and the arguments it may have.
+_KINDS = {"extraction": ("overseer/extract", {"selection"}), "review": ("overseer/review", set()),
+          "application": ("overseer/apply", {"application_id"})}
+
+
+def _admission(gateway, kind, invocation, arguments):
+    """What the gateway says of the invocation, refused unless it allows this kind of run."""
+    def admit(ok, message):
+        must(ok, "owner_input_required", message)
+
+    admit(gateway is not None, "trusted invocation gateway is required")
+    valid(isinstance(kind, str) and kind in _KINDS, "kind")
+    obj(invocation, "invocation", ("reference",))
+    ref = invocation["reference"]
+    obj(ref, "reference", ("provider", "kind", "id", "revision"))
+    texts(ref, "", "provider", "id", "revision")
+    valid(ref["kind"] in ("owner_message", "signoff_response", "extraction_due"), "reference.kind")
+    found = gateway.resolve_invocation(kind, ref)
+    obj(found, "gateway invocation", ("invocation_key", "reference", "allowed_kinds", "origin", "owner_principal_id",
+                                      "conversation_id", "executor", "arguments", "source_text", "source_hash"))
+    texts(found, "", "invocation_key", "conversation_id", "source_hash")
+    valid(isinstance(found["source_text"], str), "source_text")
+    kinds, owner = found["allowed_kinds"], found["owner_principal_id"]
+    admit(found["reference"] == ref and isinstance(kinds, list) and kind in kinds,
+          "invocation is not admitted for this workflow")
+    if found["origin"] == "routine":
+        admit(kinds == ["extraction"] and ref["kind"] == "extraction_due" and owner is None,
+              "routine invocation cannot authorize this workflow")
+    else:
+        admit(found["origin"] == "owner", "invocation origin is not admitted")
+        admit(ref["kind"] != "extraction_due" and owner, "owner invocation is not admitted")
+    obj(found["executor"], "executor", ("actor_id", "actor_kind"))
+    admit(found["executor"]["actor_kind"] == "agent", "executor must be the admitted agent")
+    text(found["executor"]["actor_id"], "executor.actor_id")
+    must(isinstance(found["arguments"], dict) and arguments in (None, found["arguments"]), "operation_conflict",
+         "caller arguments differ from admitted invocation")
+    return found
+
+
+def take_application(ctx, conn, application_id, run_id, reference):
+    """Gives a queued application to a run; without ``run_id`` it only checks that this is possible."""
+    app = one(conn, "SELECT a.run_id FROM delta_applications a JOIN deltas d ON d.id=a.delta_id WHERE a.id=? AND "
+              "a.phase='queued' AND d.decision='accepted' AND a.accepted_revision=d.accepted_revision", application_id)
+    must(app and (run_id is None or app["run_id"] in (None, run_id)), "invalid_transition",
+         "application is not available for selection")
+    if run_id is not None:
+        conn.execute("UPDATE delta_applications SET run_id=?, invocation_ref=?, phase='planning', revision=revision+1, "
+                     "updated_at=? WHERE id=?", (run_id, canonical(reference), ctx.now(), application_id))
 
 
 def start(ctx, workflows, kind, invocation, *, operation_id, gateway=None, arguments=None):
-    if gateway is None:
-        raise AgenticError('trusted invocation gateway is required', code='owner_input_required')
-    if not isinstance(kind, str) or kind not in _REFS:
-        v.invalid('kind')
-    v.obj(invocation, 'invocation', ('reference',))
-    ref = invocation['reference']
-    v.obj(ref, 'reference', ('provider', 'kind', 'id', 'revision'))
-    for field in ('provider', 'id', 'revision'):
-        v.string(ref[field], field)
-    if ref['kind'] not in ('owner_message', 'signoff_response', 'extraction_due'):
-        v.invalid('reference.kind')
-    resolved = gateway.resolve_invocation(kind, ref)
-    v.obj(resolved, 'gateway invocation', ('invocation_key', 'reference', 'allowed_kinds', 'origin', 'owner_principal_id', 'conversation_id', 'executor', 'arguments', 'source_text', 'source_hash'))
-    v.string(resolved['invocation_key'], 'invocation_key')
-    v.string(resolved['conversation_id'], 'conversation_id')
-    v.string(resolved['source_hash'], 'source_hash')
-    if not isinstance(resolved['source_text'], str):
-        v.invalid('source_text')
-    if resolved['reference'] != ref or not isinstance(resolved['allowed_kinds'], list) or kind not in resolved['allowed_kinds']:
-        raise AgenticError('invocation is not admitted for this workflow', code='owner_input_required')
-    if resolved['origin'] == 'routine':
-        if kind != 'extraction' or ref['kind'] != 'extraction_due' or resolved['owner_principal_id'] is not None or resolved['allowed_kinds'] != ['extraction']:
-            raise AgenticError('routine invocation cannot authorize this workflow', code='owner_input_required')
-    elif resolved['origin'] == 'owner':
-        if ref['kind'] not in ('owner_message', 'signoff_response') or not resolved['owner_principal_id']:
-            raise AgenticError('owner invocation is not admitted', code='owner_input_required')
-    else:
-        raise AgenticError('invocation origin is not admitted', code='owner_input_required')
-    v.obj(resolved['executor'], 'executor', ('actor_id', 'actor_kind'))
-    if resolved['executor']['actor_kind'] != 'agent':
-        raise AgenticError('executor must be the admitted agent', code='owner_input_required')
-    v.string(resolved['executor']['actor_id'], 'executor.actor_id')
-    if not isinstance(resolved['arguments'], dict) or (arguments is not None and arguments != resolved['arguments']):
-        raise AgenticError('caller arguments differ from admitted invocation', code='operation_conflict')
+    found = _admission(gateway, kind, invocation, arguments)
     check_operation_id(operation_id)
-    if operation_id.lower().startswith('run:'):
-        v.invalid('operation_id', 'uses the reserved invocation namespace')
-    argument_values = resolved['arguments']
-    if kind == 'review' and argument_values:
-        v.invalid('arguments')
-    if kind == 'extraction' and set(argument_values) - {'selection'}:
-        v.invalid('arguments')
-    if kind == 'application' and set(argument_values) - {'application_id'}:
-        v.invalid('arguments')
-    app_id = argument_values.get('application_id')
-    if app_id is not None:
-        v.uuid(app_id, 'application_id')
-    identity = hashlib.sha256(canonical([resolved['invocation_key'], kind]).encode()).hexdigest()
-    key = 'run:' + identity
-    runner_op = 'overseer-run-' + identity
-    fingerprint = hashlib.sha256(canonical({'kind': kind, 'gateway': resolved}).encode()).hexdigest()
+    valid(not is_reserved(operation_id), "operation_id", "uses the reserved invocation namespace")
+    values = found["arguments"]
+    workflow, allowed = _KINDS[kind]
+    valid(values.keys() <= allowed, "arguments")
+    application_id = values.get("application_id")
+    if application_id is not None:
+        uuid(application_id, "application_id")
+    # An invocation starts one run, whatever operation IDs it comes with: the key stands for the invocation.
+    identity = digest([found["invocation_key"], kind])
+    key, runner_operation = "run:" + identity, "overseer-run-" + identity
+    fingerprint = digest({"kind": kind, "gateway": found})
+    saved = "SELECT fingerprint, result FROM overseer_operations WHERE operation_id=?"
     with ctx.store.lock(exclusive=True), ctx.store.transaction() as conn:
-        ctx.guard_overseer_admission(conn, application_id=app_id)
-        for op in (operation_id, key):
-            row = conn.execute('SELECT fingerprint FROM overseer_operations WHERE operation_id=?', (op,)).fetchone()
-            if row and row['fingerprint'] != fingerprint:
-                raise AgenticError('invocation or operation ID reused with different content', code='operation_conflict')
-        row = conn.execute('SELECT result FROM overseer_operations WHERE operation_id=?', (key,)).fetchone()
-        reservation = json.loads(row['result']) if row else {'state': 'reserved', 'kind': kind, 'invocation': resolved, 'runner_operation_id': runner_op}
-        if reservation['state'] != 'linked' and app_id is not None:
-            app = conn.execute('''SELECT a.phase, a.accepted_revision, d.decision, d.accepted_revision AS delta_accepted_revision
-                                  FROM delta_applications a JOIN deltas d ON d.id=a.delta_id WHERE a.id=?''', (app_id,)).fetchone()
-            if app is None or app['phase'] != 'queued' or app['decision'] != 'accepted' or app['accepted_revision'] != app['delta_accepted_revision']:
-                raise AgenticError('application is not available for selection', code='invalid_transition')
-        for op in (operation_id, key):
-            conn.execute('INSERT OR IGNORE INTO overseer_operations VALUES (?, ?, ?, ?)', (op, fingerprint, canonical(reservation), ctx.now()))
-    if reservation['state'] == 'linked':
+        ctx.guard_overseer_admission(conn, application_id=application_id)
+        rows = [one(conn, saved, name) for name in (operation_id, key)]
+        must(all(row is None or row["fingerprint"] == fingerprint for row in rows), "operation_conflict",
+             "invocation or operation ID reused with different content")
+        reservation = json.loads(rows[1]["result"]) if rows[1] else {
+            "state": "reserved", "kind": kind, "invocation": found, "runner_operation_id": runner_operation}
+        linked = reservation["state"] == "linked"
+        if application_id is not None and not linked:
+            take_application(ctx, conn, application_id, None, None)
+        for name in (operation_id, key):
+            conn.execute("INSERT OR IGNORE INTO overseer_operations VALUES (?,?,?,?)",
+                         (name, fingerprint, canonical(reservation), ctx.now()))
+    if linked:
         return reservation
-    runner_args = {name: {'value': value, 'source': 'admitted_invocation'} for name, value in argument_values.items()}
-    run = workflows.start(_REFS[kind], resolved['executor'], arguments=runner_args, operation_id=runner_op)['run']
-    ctx.hook('overseer_after_run_start', run_id=run['run_id'])
+    run_id = workflows.start(
+        workflow, found["executor"], operation_id=runner_operation,
+        arguments={name: {"value": value, "source": "admitted_invocation"} for name, value in values.items()})["run"]["run_id"]
+    ctx.hook("overseer_after_run_start", run_id=run_id)
     with ctx.store.lock(exclusive=True), ctx.store.transaction() as conn:
-        ctx.guard_overseer_admission(conn, application_id=app_id)
-        old = json.loads(conn.execute('SELECT result FROM overseer_operations WHERE operation_id=?', (key,)).fetchone()['result'])
-        if old['state'] == 'linked':
-            reservation = old
-        else:
-            if app_id is not None:
-                app = conn.execute('''SELECT a.*, d.decision, d.accepted_revision AS delta_accepted_revision
-                                      FROM delta_applications a JOIN deltas d ON d.id=a.delta_id WHERE a.id=?''', (app_id,)).fetchone()
-                if app is None or app['phase'] != 'queued' or app['run_id'] not in (None, run['run_id']) or app['decision'] != 'accepted' or app['accepted_revision'] != app['delta_accepted_revision']:
-                    raise AgenticError('application is not available for selection', code='invalid_transition')
-                conn.execute("UPDATE delta_applications SET run_id=?, invocation_ref=?, phase='planning', revision=revision+1, updated_at=? WHERE id=?",
-                             (run['run_id'], canonical(ref), ctx.now(), app_id))
-            reservation = {'state': 'linked', 'kind': kind, 'invocation': resolved, 'runner_operation_id': runner_op, 'run_id': run['run_id']}
-            conn.execute('UPDATE overseer_operations SET result=? WHERE operation_id=?', (canonical(reservation), key))
-        conn.execute('UPDATE overseer_operations SET result=? WHERE operation_id=?', (canonical(reservation), operation_id))
+        ctx.guard_overseer_admission(conn, application_id=application_id)
+        reservation = json.loads(one(conn, saved, key)["result"])
+        if reservation["state"] != "linked":
+            if application_id is not None:
+                take_application(ctx, conn, application_id, run_id, found["reference"])
+            reservation = {"state": "linked", "kind": kind, "invocation": found, "runner_operation_id": runner_operation,
+                           "run_id": run_id}
+        conn.execute("UPDATE overseer_operations SET result=? WHERE operation_id IN (?,?)",
+                     (canonical(reservation), key, operation_id))
     return reservation
 
 
 def admitted_run(conn, run_id, kind):
-    for row in conn.execute("SELECT result FROM overseer_operations WHERE operation_id GLOB 'run:*'"):
-        rec = json.loads(row['result'])
-        if rec.get('state') == 'linked' and rec.get('kind') == kind and rec.get('run_id') == run_id:
-            return rec
-    return None
+    row = one(conn, "SELECT result FROM overseer_operations WHERE operation_id GLOB 'run:*' AND json_extract(result, "
+              "'$.state')='linked' AND json_extract(result, '$.kind')=? AND json_extract(result, '$.run_id')=?", kind, run_id)
+    return row and json.loads(row[0])

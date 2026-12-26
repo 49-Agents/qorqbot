@@ -1,19 +1,4 @@
-"""What follows a change of what an agent has in effect from the installed extensions: its open session is restarted.
-
-An extension's skills reach an agent when its session is prepared (``AgentConfigResolver.managed_skills``), and a session
-whose skill set changed cannot repair itself: its next hook is refused with ``reprepare_required`` until it is opened again.
-So after each change of the set of extensions in effect for some agents (``ExtensionRegistry.subscribe``: a switch, a
-change of status into or out of ``ready``, a plugin part installed, updated or removed at start, or an extension taken out
-of effect for a fault in its layer copy), the session of each of them that is open is closed and opened again
-(``SessionOpener.restart``), resuming its conversation, and the opener sends the new session its one general restart notice
-(``SessionOpener.RESTART_NOTICE``). As with a change of account (``account_switch.py``), nothing asks, waits for a quiet moment
-or protects a running turn.
-
-Restarts run off the committing thread. Changes made while the service starts (``sync``) are held until Chat has started
-(``release``). An agent with no session open, or one that is off or paused, is left alone: its next session is prepared
-with what is in effect then. A restart that fails is logged and not tried again. In Terminals mode nothing is restarted:
-the owner closes the agent and opens it again.
-"""
+"""A session keeps the skills it was prepared with, so a change of the extensions in effect restarts the open sessions it concerns."""
 
 from __future__ import annotations
 
@@ -22,18 +7,20 @@ import threading
 import uuid
 
 from qorqut.managed_runtime import mode
+
 from . import store
 from .account_switch import restart_session
+from .launch_options import session_open
 
 LOG = logging.getLogger(__name__)
-
-# What happens to the agent's session, for the owner's switch and the log line of every change.
+# Shown to the owner and logged: what happens to the agent's session.
 SESSION = {
     "restarted": "Its session is being restarted now, so the change takes effect at once.",
     "not_open": "It has no session open, so it gets the change when its session next opens.",
     "terminal": "It runs in a terminal, so the owner has to close it and open it again for the change to take effect.",
     "unchanged": "What it has in effect did not change, so its session is left as it is.",
 }
+FAILED = "Its session could not be restarted; it gets the change when its session next opens."
 
 
 def _in_background(work):
@@ -41,27 +28,24 @@ def _in_background(work):
 
 
 class ExtensionRestarts:
-    """Subscribed to the registry of installed extensions; restarts the open sessions whose extensions in effect changed.
-    ``start`` runs the restarts off the committing thread (a thread of their own unless a test gives another). With
-    ``held``, work waits until ``release``."""
+    """Subscribes itself to ``extensions``. With ``held``, work waits for ``release``: Chat has to run before a session can open."""
 
     def __init__(self, chat, extensions, *, start=_in_background, held=False):
         self.chat, self.extensions, self._start = chat, extensions, start
-        self._lock = threading.Lock()
-        self._held = [] if held else None
+        self._lock, self._held = threading.Lock(), [] if held else None
         extensions.subscribe(self.changed)
 
     def changed(self, changes):
-        """The registry's subscriber, on the committing thread. Only schedules the restarts."""
-        affected = {}
+        """Called on the committing thread."""
+        affected: dict[str, dict] = {}  # agent id: its (extension, what) changes, as an ordered set
         for change in changes:
             for agent_id in change.affected:
-                found = affected.setdefault(agent_id, [])
-                if (change.extension, change.what) not in found:
-                    found.append((change.extension, change.what))
+                affected.setdefault(agent_id, {})[change.extension, change.what] = None
         if not affected:
             return
-        work = lambda: self.restart(affected)  # noqa: E731
+
+        def work():
+            return self.restart({agent_id: list(found) for agent_id, found in affected.items()})
         with self._lock:
             if self._held is not None:
                 self._held.append(work)
@@ -69,21 +53,16 @@ class ExtensionRestarts:
         self._start(work)
 
     def release(self):
-        """Run what was held, once the opener can open sessions (Chat has started); later work runs at once."""
         with self._lock:
-            held, self._held = self._held or [], None
-        for work in held:
+            waiting, self._held = self._held, None
+        for work in waiting or ():
             self._start(work)
 
     def _open(self, agent_id) -> bool:
-        managed = self.chat.managed
-        try:
-            return managed is not None and managed.handle(agent_id) is not None
-        except Exception:  # noqa: BLE001 - a session that cannot be verified is left alone
-            return False
+        return session_open(self.chat.managed, agent_id, unverified=False)
 
     def expected(self, agent_id, changed) -> str:
-        """What happens to the agent's session after a committed change: a key of ``SESSION``."""
+        """A key of ``SESSION``."""
         if not changed:
             return "unchanged"
         if mode.is_terminal(self.chat.runtime.paths):
@@ -91,24 +70,18 @@ class ExtensionRestarts:
         return "restarted" if self._open(agent_id) else "not_open"
 
     def restart(self, affected) -> dict:
-        """Restart the open session of each agent in ``affected`` (agent id to its ``(extension, what)`` changes). Returns
-        each agent's outcome: a key of ``SESSION``, or ``failed``."""
+        """The outcome for each agent: a key of ``SESSION``, or ``failed``."""
         outcomes = {}
-        for agent_id, items in affected.items():
+        for agent_id, changes in affected.items():
             outcome = self.expected(agent_id, True)
             if outcome == "restarted":
-                outcome = self._restart(agent_id, items)
+                with self.chat.database.read() as uow:
+                    profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
+                if profile is None:
+                    outcome = "not_open"
+                elif not restart_session(self.chat, profile, f"extensions:{uuid.uuid4().hex}", "an extension change"):
+                    outcome = "failed"
             outcomes[agent_id] = outcome
-            LOG.info("extension_change agent=%s extensions=%s %s", agent_id,
-                     ",".join(dict.fromkeys(ext_id for ext_id, _ in items)),
-                     SESSION.get(outcome, "Its session could not be restarted; it gets the change when its session next opens."))
+            names = ",".join(dict.fromkeys(extension for extension, _ in changes))
+            LOG.info("extension_change agent=%s extensions=%s %s", agent_id, names, SESSION.get(outcome, FAILED))
         return outcomes
-
-    def _restart(self, agent_id, items) -> str:
-        with self.chat.database.read() as uow:
-            profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
-        if profile is None:
-            return "not_open"
-        restarted = restart_session(self.chat, profile, f"extensions:{uuid.uuid4().hex}",
-                                    "an extension change")
-        return "restarted" if restarted else "failed"

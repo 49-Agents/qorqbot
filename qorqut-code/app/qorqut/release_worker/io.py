@@ -1,91 +1,65 @@
-"""Small, dependency-free durability and redaction primitives for releases."""
-
 from __future__ import annotations
 
-import copy
 from contextlib import contextmanager
 import hashlib
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+from textwrap import indent
 import threading
 import time
 from typing import Any, Iterator
 import uuid
 
-from .errors import ReleaseError, UncertainRemoteEffect
 from qorqut_system import private_files, processes
 
-_SECRET_KEY = re.compile(
-    r"(?:token|secret|password|passwd|credential|private[_-]?key|api[_-]?key|bearer|cookie)",
-    re.I,
-)
-_SECRET_VALUE = re.compile(
-    r"(?i)(\b(?:bearer|token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)([^\s,;]+)"
-)
-_BEARER_VALUE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)([^\s,;]+)")
-_COOKIE_VALUE = re.compile(r"(?i)(\b(?:cookie):\s*)([^\r\n]+)")
-_AUTH_VALUE = re.compile(r"(?i)(\b(?:authorization|proxy-authorization):)([^\r\n]*)")
-_SECRET_FLAG = re.compile(
-    r"(?i)^(?:--?|/)(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|private[_-]?key)$"
-)
-_HEADER_NAME = re.compile(r"(?i)^(?:authorization|proxy-authorization|cookie):?$")
+from .errors import ReleaseError, UncertainRemoteEffect, refuse
+
 _REDACTED = "<redacted>"
+_SECRET_KEY = re.compile(r"token|secret|password|passwd|credential|private[_-]?key|api[_-]?key|bearer|cookie", re.I)
+# Applied in this order; group 1 is what stays readable.
+_SECRET_TEXT = [re.compile(pattern, re.I) for pattern in (
+    r"(\b(?:bearer|token|password|passwd|secret|api[_-]?key)\s*[=:]\s*)[^\s,;]+",
+    r"(\b(?:bearer|basic)\s+)[^\s,;]+",
+    r"(\bcookie:\s*)[^\r\n]+",
+)]
+_AUTH_HEADER = re.compile(r"(\b(?:authorization|proxy-authorization):)([^\r\n]*)", re.I)
+_AUTH_SCHEME = re.compile(r"\s*(?:bearer|basic)\s", re.I)
+_SECRET_FLAG = re.compile(
+    r"(?:--?|/)(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|private[_-]?key)", re.I)
+_HEADER_NAME = re.compile(r"(?:authorization|proxy-authorization|cookie):?", re.I)
 
 
-def _redact_text(value: str) -> str:
-    value = _SECRET_VALUE.sub(lambda match: match.group(1) + _REDACTED, value)
-    value = _BEARER_VALUE.sub(lambda match: match.group(1) + _REDACTED, value)
-    value = _COOKIE_VALUE.sub(lambda match: match.group(1) + _REDACTED, value)
-
-    def redact_auth(match: re.Match[str]) -> str:
-        if re.match(r"\s*(?:bearer|basic)\s+", match.group(2), re.I):
-            return match.group(0)
-        return match.group(1) + " " + _REDACTED
-
-    return _AUTH_VALUE.sub(redact_auth, value)
+def _redact_items(items):
+    following = None  # what the previous item announced: a secret "value", or a "header" whose scheme may come first
+    for item in items:
+        text = item.strip() if isinstance(item, str) else ""
+        if following == "header" and text.lower() in {"bearer", "basic"}:
+            following = "value"
+            yield item
+        elif following:
+            following = None
+            yield _REDACTED
+        else:
+            following = "value" if _SECRET_FLAG.fullmatch(text) else "header" if _HEADER_NAME.fullmatch(text) else None
+            yield item if following else redact(item)
 
 
 def redact(value: Any, *, key: str | None = None) -> Any:
-    """Return a JSON-safe copy with credential-shaped values removed."""
-
     if key and _SECRET_KEY.search(key):
         return _REDACTED
     if isinstance(value, dict):
-        return {str(k): redact(v, key=str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        result: list[Any] = []
-        secret_values = 0
-        header_pending: str | None = None
-        for item in value:
-            if secret_values:
-                result.append(_REDACTED)
-                secret_values -= 1
-                continue
-            if header_pending is not None:
-                if isinstance(item, str) and item.strip().lower() in {"bearer", "basic"}:
-                    result.append(item)
-                    secret_values = 1
-                else:
-                    result.append(_REDACTED)
-                header_pending = None
-                continue
-            if isinstance(item, str) and _SECRET_FLAG.fullmatch(item.strip()):
-                result.append(item)
-                secret_values = 1
-            elif isinstance(item, str) and _HEADER_NAME.fullmatch(item.strip()):
-                result.append(item)
-                header_pending = item.strip().rstrip(":").lower()
-            else:
-                result.append(redact(item))
-        return result
-    if isinstance(value, tuple):
-        return redact(list(value))
+        return {str(name): redact(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return list(_redact_items(value))
     if isinstance(value, str):
-        return _redact_text(value)
+        for pattern in _SECRET_TEXT:
+            value = pattern.sub(rf"\1{_REDACTED}", value)
+        return _AUTH_HEADER.sub(lambda found: found[0] if _AUTH_SCHEME.match(found[2]) else f"{found[1]} {_REDACTED}", value)
     return value
 
 
@@ -97,143 +71,129 @@ def digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
 
 
+def text_digest(text):
+    """Bare hex, without the sha256: prefix of the other digests."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def file_digest(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
+        while block := stream.read(1 << 20):
             hasher.update(block)
     return "sha256:" + hasher.hexdigest()
 
 
-def _plain_path(value: Any) -> Path:
-    if not isinstance(value, (str, os.PathLike)):
-        raise ReleaseError("Release paths must be absolute and normalized")
-    path = Path(value)
-    if not path.is_absolute() or ".." in path.parts:
-        raise ReleaseError("Release paths must be absolute and normalized")
-    if path.parent == path:
-        raise ReleaseError("Release paths may not be the filesystem root")
-    # Do not resolve/follow a symlink: reject it before anything is read through it.
-    if any(part.is_symlink() for part in (path, *path.parents)):
-        raise ReleaseError("Release paths may not cross symbolic links")
+def _plain_path(value):
+    path = Path(value) if isinstance(value, (str, os.PathLike)) else Path()
+    refuse(not path.is_absolute() or ".." in path.parts, "Release paths must be absolute and normalized")
+    refuse(path.parent == path, "Release paths may not be the filesystem root")
+    refuse(any(part.is_symlink() for part in (path, *path.parents)), "Release paths may not cross symbolic links")
     return path
 
 
 def checked_path(value: Any, root: Path | None = None) -> Path:
-    """Return an absolute, normalized, symlink-free path, inside ``root`` when one is selected.
-
-    The explicit workspace ``root`` is held to the same rules as the path itself;
-    there is no discovery of a root and no environment fallback.
-    """
-
     path = _plain_path(value)
     if root is not None:
-        root = _plain_path(root)
-        if path != root and root not in path.parents:
-            raise ReleaseError("Every release input/output must be inside the selected independent workspace")
+        refuse(not path.is_relative_to(_plain_path(root)),
+               "Every release input/output must be inside the selected independent workspace")
     return path
 
 
-def fsync_directory(path: Path) -> None:
+def normalized_path(value, field, root=None):
+    path = checked_path(value, root) if value and isinstance(value, str) else None
+    refuse(str(path) != value, f"{field} must be a normalized absolute path")
+    return path
+
+
+def fsync_directory(path):
     private_files.fsync_directory(path)
 
 
 def durable_makedirs(path: Path, *, anchor: Path | None = None, mode: int = 0o700) -> None:
-    """Flush each new entry's parent; partial creation is retained and retried.
-
-    This visits only the selected path's ancestors. An explicit ownership anchor
-    must already exist, so a missing mountpoint is never provisioned as fallback.
-    """
+    """anchor must exist, so that a missing mountpoint is never created."""
     path = Path(os.path.abspath(path))
-    pending = []
-    current = path
+    chain = [path, *path.parents]
     if anchor is not None:
         anchor = Path(os.path.abspath(anchor))
-        if not path.is_relative_to(anchor) or not anchor.is_dir():
-            raise ReleaseError('directory must belong to an existing owned anchor')
-        while current != anchor:
-            pending.append(current)
-            current = current.parent
+        refuse(anchor not in chain or not anchor.is_dir(), "directory must belong to an existing owned anchor")
+        pending = chain[:chain.index(anchor)]
     else:
-        while not current.exists():
-            pending.append(current)
-            current = current.parent
-        if current.is_symlink() or not current.is_dir():
-            raise ReleaseError('directory creation has a nonregular ancestor')
-        fsync_directory(current.parent)
+        pending = list(takewhile(lambda directory: not directory.exists(), chain))
+        ancestor = chain[len(pending)]
+        refuse(ancestor.is_symlink() or not ancestor.is_dir(), "directory creation has a nonregular ancestor")
+        fsync_directory(ancestor.parent)
     for directory in reversed(pending):
         try:
             directory.mkdir(mode=mode)
         except FileExistsError:
-            if directory.is_symlink() or not directory.is_dir():
-                raise ReleaseError('owned directory path is nonregular')
+            refuse(directory.is_symlink() or not directory.is_dir(), "owned directory path is nonregular")
         fsync_directory(directory.parent)
     fsync_directory(path)
 
 
 def atomic_write(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Write and fsync a file, then atomically replace it and its directory."""
-
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    descriptor = private_files.open_entry(path.parent, temporary.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode=mode)
+    folder = path.parent
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = folder / f".{path.name}.{os.getpid()}.tmp"
+    descriptor = private_files.open_entry(folder, temporary.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode=mode)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        with open(descriptor, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            os.fsync(descriptor)
         os.replace(temporary, path)
         private_files.set_private(path, mode=mode)
-        private_files.fsync_directory(path.parent)
+        fsync_directory(folder)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
-def atomic_json(path: Path, value: Any, *, mode: int = 0o600, redact_values: bool = True) -> None:
-    serialized = redact(value) if redact_values else value
-    atomic_write(path, canonical(serialized), mode=mode)
+def atomic_json(path: Path, value: Any, *, mode: int = 0o600, redact_values: bool=True) -> None:
+    atomic_write(path, canonical(redact(value) if redact_values else value), mode=mode)
 
 
 _LOCK_LEASE_SECONDS = 120.0
 _LOCK_HEARTBEAT_SECONDS = 20.0
 _LOCK_ACTIVE_GRACE_SECONDS = 600.0
 
+# Python programs that keep the lock's owner record on a remote destination. Hosts run versions of them side by side: every
+# byte that is sent is fixed.
+_PATHS = '''owner_path = os.path.join(directory, "owner.json")
+owner_lock_path = os.path.join(directory, "owner.lock")
+'''
+_READ = '''try:
+    with open(owner_lock_path, "a+") as owner_lock:
+        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
+        with open(owner_path, encoding="utf-8") as stream:
+            owner = json.load(stream)
+'''
+_WRITE = indent('''temporary = owner_path + ".tmp-" + uuid.uuid4().hex
+with open(temporary, "w", encoding="utf-8") as stream:
+    json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
+    stream.flush()
+    os.fsync(stream.fileno())
+os.replace(temporary, owner_path)
+''', " " * 8)
+_IMPORTS = '''
+import fcntl, json, os, sys, time, uuid
+'''
+_COMMAND = f'''{_IMPORTS}directory, token, command = sys.argv[1], sys.argv[2], sys.argv[3]
+{_PATHS}{_READ}'''
+_MISMATCH = '''        if owner.get("owner") != token:
+            print("owner-mismatch")
+            raise SystemExit(2)
+'''
+_LOST = '''except (OSError, ValueError):
+    print("lost")
+    raise SystemExit(2)
+'''
 
-def _process_start(pid: int) -> str | None:
-    try:
-        return processes.start_token(pid)
-    except (OSError, IndexError):
-        return None
-
-
-def _owner_process_live(owner: dict[str, Any], host: str) -> bool | None:
-    if owner.get("host") != host:
-        return None
-    try:
-        pid = int(owner["pid"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OverflowError:
-        return None
-    except PermissionError:
-        return True
-    recorded_start = owner.get("process_start")
-    current_start = _process_start(pid)
-    return not recorded_start or not current_start or recorded_start == current_start
-
-
-_REMOTE_LOCK_ACQUIRE = r'''
+_LOCK_ACQUIRE = '''
 import fcntl, json, os, shutil, signal, socket, sys, time, uuid
 
 directory, token, lease = sys.argv[1], sys.argv[2], float(sys.argv[3])
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-parent = os.path.dirname(directory)
+''' + _PATHS + '''parent = os.path.dirname(directory)
 os.makedirs(parent, mode=0o700, exist_ok=True)
 
 def process_start(pid):
@@ -279,12 +239,7 @@ def write_owner(value):
     os.replace(temporary, owner_path)
 
 def cancel_pending(expected_owner=None):
-    try:
-        with open(owner_lock_path, "a+") as owner_lock:
-            fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-            with open(owner_path, encoding="utf-8") as stream:
-                owner = json.load(stream)
-            if expected_owner is not None and owner.get("owner") != expected_owner:
+''' + indent(_READ, "    ") + '''            if expected_owner is not None and owner.get("owner") != expected_owner:
                 return "owner-mismatch"
             now = time.time()
             if float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) > now:
@@ -387,13 +342,7 @@ for attempt in range(20):
             "heartbeat_at": time.time(),
             "lease_seconds": lease,
         }
-        temporary = owner_path + ".tmp-" + uuid.uuid4().hex
-        with open(temporary, "w", encoding="utf-8") as stream:
-            json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, owner_path)
-        os.write(write_fd, f"acquired:{os.getpid()}".encode())
+''' + _WRITE + '''        os.write(write_fd, f"acquired:{os.getpid()}".encode())
         os.close(write_fd)
         for fd in (0, 1, 2):
             try:
@@ -435,46 +384,25 @@ print("acquire-failed")
 raise SystemExit(3)
 '''
 
-_REMOTE_LOCK_REFRESH = r'''
-import fcntl, json, os, sys, time, uuid
-directory, token, lease = sys.argv[1], sys.argv[2], float(sys.argv[3])
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-try:
-    with open(owner_lock_path, "a+") as owner_lock:
-        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-        with open(owner_path, encoding="utf-8") as stream:
-            owner = json.load(stream)
-        if owner.get("owner") != token:
-            print("owner-mismatch")
-            raise SystemExit(2)
-        now = time.time()
+_LOCK_REFRESH = f'''{_IMPORTS}directory, token, lease = sys.argv[1], sys.argv[2], float(sys.argv[3])
+{_PATHS}{_READ}{_MISMATCH}''' + '''        now = time.time()
         owner["heartbeat_at"] = now
         active = owner.get("active_command")
         if isinstance(active, dict):
             active["expires_at"] = now + 600.0
-        temporary = owner_path + ".tmp-" + uuid.uuid4().hex
-        with open(temporary, "w", encoding="utf-8") as stream:
-            json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, owner_path)
-    print("refreshed")
+''' + _WRITE + '''    print("refreshed")
 except (OSError, ValueError):
     print("refresh-failed")
     raise SystemExit(1)
 '''
 
-_REMOTE_LOCK_ASSERT = r'''
+_LOCK_ASSERT = '''
 import json, os, sys, time
 directory, token = sys.argv[1], sys.argv[2]
 try:
     with open(os.path.join(directory, "owner.json"), encoding="utf-8") as stream:
         owner = json.load(stream)
-except (OSError, ValueError):
-    print("lost")
-    raise SystemExit(2)
-if owner.get("owner") != token:
+''' + _LOST + '''if owner.get("owner") != token:
     print("lost")
     raise SystemExit(2)
 if float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) <= time.time():
@@ -483,17 +411,7 @@ if float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) <=
 print("owned")
 '''
 
-_REMOTE_LOCK_MARK = r'''
-import fcntl, json, os, sys, time, uuid
-directory, token, command = sys.argv[1], sys.argv[2], sys.argv[3]
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-try:
-    with open(owner_lock_path, "a+") as owner_lock:
-        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-        with open(owner_path, encoding="utf-8") as stream:
-            owner = json.load(stream)
-        now = time.time()
+_LOCK_MARK = _COMMAND + '''        now = time.time()
         if owner.get("owner") != token or float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) <= now:
             print("lost")
             raise SystemExit(2)
@@ -504,32 +422,10 @@ try:
             "started_at": now,
             "expires_at": now + 600.0,
         }
-        temporary = owner_path + ".tmp-" + uuid.uuid4().hex
-        with open(temporary, "w", encoding="utf-8") as stream:
-            json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, owner_path)
-    print("marked")
-except (OSError, ValueError):
-    print("lost")
-    raise SystemExit(2)
-'''
+''' + _WRITE + '''    print("marked")
+''' + _LOST
 
-_REMOTE_LOCK_CANCEL = r'''
-import fcntl, json, os, sys, time, uuid
-directory, token, command = sys.argv[1], sys.argv[2], sys.argv[3]
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-try:
-    with open(owner_lock_path, "a+") as owner_lock:
-        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-        with open(owner_path, encoding="utf-8") as stream:
-            owner = json.load(stream)
-        if owner.get("owner") != token:
-            print("owner-mismatch")
-            raise SystemExit(2)
-        active = owner.get("active_command")
+_LOCK_CANCEL = _COMMAND + _MISMATCH + '''        active = owner.get("active_command")
         if not isinstance(active, dict) or active.get("id") != command:
             print("missing")
             raise SystemExit(0)
@@ -540,64 +436,29 @@ try:
         active["state"] = "cancelled"
         active["cancelled_at"] = now
         owner["heartbeat_at"] = now
-        temporary = owner_path + ".tmp-" + uuid.uuid4().hex
-        with open(temporary, "w", encoding="utf-8") as stream:
-            json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, owner_path)
-    print("cancelled")
+''' + _WRITE + '''    print("cancelled")
 except (OSError, ValueError):
     print("cancel-failed")
     raise SystemExit(1)
 '''
 
-_REMOTE_LOCK_CLEAR = r'''
-import fcntl, json, os, sys, time, uuid
-directory, token, command = sys.argv[1], sys.argv[2], sys.argv[3]
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-try:
-    with open(owner_lock_path, "a+") as owner_lock:
-        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-        with open(owner_path, encoding="utf-8") as stream:
-            owner = json.load(stream)
-        if owner.get("owner") != token:
+_LOCK_CLEAR = _COMMAND + '''        if owner.get("owner") != token:
             print("lost")
             raise SystemExit(2)
         active = owner.get("active_command")
         if isinstance(active, dict) and active.get("id") == command:
             owner.pop("active_command", None)
             owner["heartbeat_at"] = time.time()
-            temporary = owner_path + ".tmp-" + uuid.uuid4().hex
-            with open(temporary, "w", encoding="utf-8") as stream:
-                json.dump(owner, stream, sort_keys=True, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, owner_path)
-    print("cleared")
-except (OSError, ValueError):
-    print("lost")
-    raise SystemExit(2)
-'''
+''' + indent(_WRITE, "    ") + '''    print("cleared")
+''' + _LOST
 
-_REMOTE_LOCK_RELEASE = r'''
+_LOCK_RELEASE = '''
 import fcntl, json, os, shutil, signal, sys, uuid
 directory, token = sys.argv[1], sys.argv[2]
-owner_path = os.path.join(directory, "owner.json")
-owner_lock_path = os.path.join(directory, "owner.lock")
-if not os.path.isdir(directory):
+''' + _PATHS + '''if not os.path.isdir(directory):
     print("missing")
     raise SystemExit(0)
-try:
-    with open(owner_lock_path, "a+") as owner_lock:
-        fcntl.flock(owner_lock.fileno(), fcntl.LOCK_EX)
-        with open(owner_path, encoding="utf-8") as stream:
-            owner = json.load(stream)
-        if owner.get("owner") != token:
-            print("owner-mismatch")
-            raise SystemExit(2)
-        try:
+''' + _READ + _MISMATCH + '''        try:
             os.kill(int(owner.get("pid", 0)), signal.SIGTERM)
         except (ProcessLookupError, ValueError):
             pass
@@ -615,511 +476,331 @@ print("released")
 '''
 
 
+def _process_start(pid):
+    try:
+        return processes.start_token(pid)
+    except (OSError, IndexError):
+        return None
+
+
+def _process_ended(owner, host):
+    """True only on proof: a foreign or unreadable identity counts as running."""
+    if owner.get("host") != host:
+        return False
+    try:
+        pid = int(owner["pid"])
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (KeyError, TypeError, ValueError, OverflowError, PermissionError):
+        return False
+    recorded, current = owner.get("process_start"), _process_start(pid)
+    return bool(recorded and current and recorded != current)
+
+
+def _lease_end(owner):
+    return float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0))
+
+
 class InstallationLock:
-    """An advisory per-installation lock.
+    """A lock directory with an owner record that a heartbeat thread renews.
 
-    Read-only inspection and status never acquire this lock.  Mutating
-    lifecycle actions do. ReleaseWorker derives the lock from the frozen
-    destination configuration rather than the operator's records directory.
-    Local and SSH callers use the same destination-side owner-recorded lock
-    directory, with a renewable lease so interrupted remote holders can be
-    reclaimed without taking over a live release.
-    """
+    When the executor has a host, the directory is there and a guardian process on that host owns it."""
 
-    def __init__(self, root: Path | dict[str, Any], installation: str, *, executor: Any = None):
-        safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", installation)
+    def __init__(self, root: Path | dict[str, Any], installation: str, *, executor: Any=None):
+        name = re.sub(r"[^a-zA-Z0-9_.-]", "_", installation) + ".lock"
         self.installation = installation
         self.executor = executor
-        self.remote_path: str | None = None
+        self.remote_path = None
         if isinstance(root, dict):
-            configured = root.get("lock_path")
             release_root = root.get("release_root")
-            if configured:
-                self.remote_path = str(configured)
-            elif release_root:
-                self.remote_path = str(Path(str(release_root)) / ".release-worker" / f"{safe}.lock")
-            else:
-                self.remote_path = str(Path("/tmp/qorqut-release-locks") / f"{safe}.lock")
-            self.path = Path(self.remote_path)
-        else:
-            # Compatibility for callers that do not have an installation
-            # configuration yet. ReleaseWorker passes the canonical
-            # destination configuration below.
-            self.path = root / ".locks" / f"{safe}.lock"
-        self.lock_directory = Path(str(self.path) + ".d")
+            folder = Path(str(release_root), ".release-worker") if release_root else Path("/tmp/qorqut-release-locks")
+            self.remote_path = str(root.get("lock_path") or folder / name)
+        self.path = Path(self.remote_path) if self.remote_path else root / ".locks" / name
+        self.lock_directory = Path(f"{self.path}.d")
         self.owner_path = self.lock_directory / "owner.json"
         self.owner_token = uuid.uuid4().hex
         self.host = socket.gethostname()
         self.lease_seconds = _LOCK_LEASE_SECONDS
         self._heartbeat_stop = threading.Event()
-        self._heartbeat_thread: threading.Thread | None = None
+        self._heartbeat_thread = None
         self._owner_mutex = threading.Lock()
-        self._remote_acquired = False
-        self._local_acquired = False
+        self._remote_acquired = self._local_acquired = False
         self._lease_lost = False
-        self._heartbeat_failed = False
         self._command_depth = 0
-        self._command_id: str | None = None
+        self._command_id = None
+        # Set when a remote command may still run: the lock then outlives this process.
         self._uncertain_command = False
-        self._retain_on_exit = False
 
-    def _owner(self, pid: int) -> dict[str, Any]:
-        now = time.time()
-        return {
-            "protocol": 1,
-            "owner": self.owner_token,
-            "pid": pid,
-            "host": self.host,
-            "process_start": _process_start(pid),
-            "started_at": now,
-            "heartbeat_at": now,
-            "lease_seconds": self.lease_seconds,
-        }
+    def _error(self, problem):
+        return ReleaseError(f"{problem} for installation {self.installation}")
 
-    def _read_owner(self) -> dict[str, Any]:
+    def _lost(self):
+        self._lease_lost = True
+        return self._error("release lock ownership was lost")
+
+    def _remote(self, program, *arguments, check=False):
+        argv = ["python3", "-I", "-c", program, f"{self.remote_path}.d", self.owner_token, *arguments]
+        return self.executor.run(argv, check=check).strip()
+
+    def _read_owner(self):
         try:
-            value = json.loads(self.owner_path.read_text())
+            owner = json.loads(self.owner_path.read_text())
         except (OSError, ValueError) as exc:
             raise ReleaseError(f"lock owner record is missing or invalid for {self.installation}") from exc
-        if not isinstance(value, dict) or not value.get("owner"):
-            raise ReleaseError(f"lock owner record is invalid for {self.installation}")
-        return value
+        refuse(not isinstance(owner, dict) or not owner.get("owner"), f"lock owner record is invalid for {self.installation}")
+        return owner
 
-    def _reclaim_local_stale(self) -> None:
-        owner = self._read_owner()
-        active = owner.get("active_command")
-        if isinstance(active, dict) and float(active.get("expires_at", 0)) > time.time():
-            raise ReleaseError(f"active destination command requires reconciliation for {self.installation}")
+    @contextmanager
+    def _renewed_owner(self):
+        """The local owner record, written back afterwards, and the one time that everything stored in it now shares."""
+        with self._owner_mutex:
+            owner, now = self._read_owner(), time.time()
+            if owner["owner"] != self.owner_token:
+                raise self._lost()
+            yield owner, now
+            owner["heartbeat_at"] = now
+            atomic_json(self.owner_path, owner, redact_values=False)
+
+    def _discard_directory(self, suffix):
+        # Renamed first, so that nobody sees a lock directory that is half removed.
+        moved = Path(f"{self.lock_directory}.{suffix}-{uuid.uuid4().hex}")
         try:
-            expired = float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) <= time.time()
-        except (TypeError, ValueError) as exc:
-            raise ReleaseError(f"lock owner lease is invalid for {self.installation}") from exc
-        if not expired:
-            raise ReleaseError(f"release already running for installation {self.installation}")
-        live = _owner_process_live(owner, self.host)
-        if live is not False:
-            raise ReleaseError(f"stale lock owner is still live or cannot be verified for {self.installation}")
-        stale = self.lock_directory.with_name(self.lock_directory.name + ".stale-" + uuid.uuid4().hex)
-        try:
-            os.rename(self.lock_directory, stale)
+            os.rename(self.lock_directory, moved)
         except FileNotFoundError:
             return
-        shutil.rmtree(stale, ignore_errors=True)
+        shutil.rmtree(moved, ignore_errors=True)
 
-    def _write_local_owner(self) -> None:
-        atomic_json(self.owner_path, self._owner(os.getpid()), redact_values=False)
-
-    def _refresh_remote(self) -> bool:
-        if self.remote_path is None:
-            return False
-        observed = self.executor.run(
-            [
-                "python3",
-                "-I",
-                "-c",
-                _REMOTE_LOCK_REFRESH,
-                self.remote_path + ".d",
-                self.owner_token,
-                str(self.lease_seconds),
-            ],
-            check=False,
-        )
-        return observed.strip() == "refreshed"
-
-    def _set_lease_lost(self) -> None:
-        self._lease_lost = True
+    def _reclaim_stale(self):
+        owner = self._read_owner()
+        active = owner.get("active_command")
+        refuse(isinstance(active, dict) and float(active.get("expires_at", 0)) > time.time(),
+               f"active destination command requires reconciliation for {self.installation}")
+        try:
+            running = _lease_end(owner) > time.time()
+        except (TypeError, ValueError) as exc:
+            raise ReleaseError(f"lock owner lease is invalid for {self.installation}") from exc
+        if running:
+            raise self._error("release already running")
+        refuse(not _process_ended(owner, self.host),
+               f"stale lock owner is still live or cannot be verified for {self.installation}")
+        self._discard_directory("stale")
 
     def assert_owned(self) -> None:
         if self._lease_lost:
-            raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-        if self._remote_acquired and self.remote_path is not None:
-            observed = self.executor.run(
-                [
-                    "python3",
-                    "-I",
-                    "-c",
-                    _REMOTE_LOCK_ASSERT,
-                    self.remote_path + ".d",
-                    self.owner_token,
-                ],
-                check=False,
-            ).strip()
-            if observed != "owned":
-                self._set_lease_lost()
-                raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-            return
-        if not self._local_acquired:
-            raise ReleaseError(f"release lock is not held for installation {self.installation}")
-        try:
-            owner = self._read_owner()
-            valid = owner.get("owner") == self.owner_token and (
-                float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) > time.time()
-            )
-        except (ReleaseError, TypeError, ValueError):
-            valid = False
-        if not valid:
-            self._set_lease_lost()
-            raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-
-    def _mark_command(self, command: str) -> None:
-        if self._uncertain_command:
-            raise ReleaseError(
-                f"uncertain remote command requires reconciliation for installation {self.installation}"
-            )
-        self.assert_owned()
-        if self._command_depth:
-            self._command_depth += 1
-            return
-        command_id = f"{self.owner_token}:{uuid.uuid4().hex}:{command}"
-        if self._remote_acquired and self.remote_path is not None:
-            observed = self.executor.run(
-                [
-                    "python3",
-                    "-I",
-                    "-c",
-                    _REMOTE_LOCK_MARK,
-                    self.remote_path + ".d",
-                    self.owner_token,
-                    command_id,
-                ],
-                check=False,
-            ).strip()
-            if observed != "marked":
-                self._set_lease_lost()
-                raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-        else:
-            with self._owner_mutex:
+            raise self._lost()
+        if self._remote_acquired:
+            owned = self._remote(_LOCK_ASSERT) == "owned"
+        elif self._local_acquired:
+            try:
                 owner = self._read_owner()
-                if owner.get("owner") != self.owner_token:
-                    self._set_lease_lost()
-                    raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-                now = time.time()
-                if float(owner.get("heartbeat_at", 0)) + float(owner.get("lease_seconds", 0)) <= now:
-                    self._set_lease_lost()
-                    raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
-                owner["heartbeat_at"] = now
-                owner["active_command"] = {
-                    "id": command_id,
-                    "started_at": now,
-                    "expires_at": now + _LOCK_ACTIVE_GRACE_SECONDS,
-                }
-                atomic_json(self.owner_path, owner, redact_values=False)
-        self._command_id = command_id
-        self._command_depth = 1
+                owned = owner["owner"] == self.owner_token and _lease_end(owner) > time.time()
+            except (ReleaseError, TypeError, ValueError):
+                owned = False
+        else:
+            raise self._error("release lock is not held")
+        if not owned:
+            raise self._lost()
 
-    def _retain_command(self) -> None:
-        self._uncertain_command = True
-        self._retain_on_exit = True
+    def _mark_command(self, command):
+        if self._uncertain_command:
+            raise self._error("uncertain remote command requires reconciliation")
+        self.assert_owned()
+        if not self._command_depth:
+            command_id = f"{self.owner_token}:{uuid.uuid4().hex}:{command}"
+            if self._remote_acquired:
+                if self._remote(_LOCK_MARK, command_id) != "marked":
+                    raise self._lost()
+            else:
+                with self._renewed_owner() as (owner, now):
+                    if _lease_end(owner) <= now:
+                        raise self._lost()
+                    owner["active_command"] = {"id": command_id, "started_at": now, "expires_at": now + _LOCK_ACTIVE_GRACE_SECONDS}
+            self._command_id = command_id
+        self._command_depth += 1
 
-    def _cancel_pending_command(self) -> bool:
-        if not self._remote_acquired or self.remote_path is None or self._command_id is None:
-            return False
+    def _cancel_pending_command(self):
         try:
-            observed = self.executor.run(
-                [
-                    "python3",
-                    "-I",
-                    "-c",
-                    _REMOTE_LOCK_CANCEL,
-                    self.remote_path + ".d",
-                    self.owner_token,
-                    self._command_id,
-                ],
-                check=False,
-            ).strip()
+            return self._remote_acquired and self._remote(_LOCK_CANCEL, self._command_id) == "cancelled"
         except Exception:
             return False
-        return observed == "cancelled"
 
-    def _clear_command(self) -> None:
-        if not self._command_depth:
-            return
+    def _clear_command(self):
         self._command_depth -= 1
-        if self._command_depth or self._command_id is None or self._lease_lost:
+        if self._command_depth or self._uncertain_command or self._lease_lost:
             return
-        command_id = self._command_id
-        self._command_id = None
+        command_id, self._command_id = self._command_id, None
         try:
             self.assert_owned()
-            if self._remote_acquired and self.remote_path is not None:
-                observed = self.executor.run(
-                    [
-                        "python3",
-                        "-I",
-                        "-c",
-                        _REMOTE_LOCK_CLEAR,
-                        self.remote_path + ".d",
-                        self.owner_token,
-                        command_id,
-                    ],
-                    check=False,
-                ).strip()
-                if observed != "cleared":
-                    self._set_lease_lost()
-            else:
-                with self._owner_mutex:
-                    owner = self._read_owner()
-                    if owner.get("owner") == self.owner_token:
-                        owner.pop("active_command", None)
-                        owner["heartbeat_at"] = time.time()
-                        atomic_json(self.owner_path, owner, redact_values=False)
+            if not self._remote_acquired:
+                with self._renewed_owner() as (owner, _):
+                    owner.pop("active_command", None)
+            elif self._remote(_LOCK_CLEAR, command_id) != "cleared":
+                self._lease_lost = True
         except ReleaseError:
-            self._set_lease_lost()
+            self._lease_lost = True
+
+    @contextmanager
+    def _loss_reported(self):
+        uncertain = False
+        try:
+            yield
+        except UncertainRemoteEffect:
+            uncertain = True
+            raise
+        finally:
+            if self._lease_lost and not uncertain:
+                raise self._lost()
 
     @contextmanager
     def command_scope(self, command: str) -> Iterator[None]:
         self._mark_command(command)
-        uncertain = False
-        try:
-            yield
-        except UncertainRemoteEffect:
-            # A transport failure is not proof that the destination command
-            # stopped.  A pending launch is first cancelled on the
-            # destination while holding the owner-record lock; if the
-            # bootstrap has already won that race, keep the active command
-            # identity and guardian alive until reconciliation proves the
-            # process is gone.
-            uncertain = True
-            if self._command_depth == 1 and self._cancel_pending_command():
-                self._uncertain_command = False
-                self._retain_on_exit = False
-            else:
-                self._retain_command()
-            raise
-        finally:
-            if self._uncertain_command:
-                if self._command_depth:
-                    self._command_depth -= 1
-            else:
+        with self._loss_reported():
+            try:
+                yield
+            except UncertainRemoteEffect:
+                # Only a launch that the destination still can cancel is known not to run.
+                self._uncertain_command = self._command_depth != 1 or not self._cancel_pending_command()
+                raise
+            finally:
                 self._clear_command()
-            if self._lease_lost and not uncertain:
-                raise ReleaseError(f"release lock ownership was lost for installation {self.installation}")
 
     @contextmanager
     def hold_scope(self, operation: str) -> Iterator[None]:
-        """Hold and fence the lock without reserving a process-launch identity."""
-
         self.assert_owned()
-        uncertain = False
-        try:
+        with self._loss_reported():
             yield
-        except UncertainRemoteEffect:
-            uncertain = True
-            raise
-        finally:
-            if self._lease_lost and not uncertain:
-                raise ReleaseError(
-                    f"release lock ownership was lost for installation {self.installation}"
-                )
 
     def guarded(self, executor: Any) -> "LeaseCheckedExecutor":
         return LeaseCheckedExecutor(self, executor)
 
-    def _heartbeat(self) -> None:
+    def _heartbeat(self):
         interval = min(_LOCK_HEARTBEAT_SECONDS, self.lease_seconds / 3)
         while not self._heartbeat_stop.wait(interval):
             try:
                 if self._remote_acquired:
-                    if not self._refresh_remote():
-                        self._heartbeat_failed = True
-                    else:
-                        self._heartbeat_failed = False
-                elif self._local_acquired:
-                    with self._owner_mutex:
-                        owner = self._read_owner()
-                        if owner.get("owner") != self.owner_token:
-                            self._set_lease_lost()
-                            return
-                        now = time.time()
-                        owner["heartbeat_at"] = now
-                        active = owner.get("active_command")
-                        if isinstance(active, dict):
+                    self._remote(_LOCK_REFRESH, str(self.lease_seconds))
+                else:
+                    with self._renewed_owner() as (owner, now):
+                        if isinstance(active := owner.get("active_command"), dict):
                             active["expires_at"] = now + _LOCK_ACTIVE_GRACE_SECONDS
-                        atomic_json(self.owner_path, owner, redact_values=False)
-                        self._heartbeat_failed = False
             except (OSError, ReleaseError):
-                self._heartbeat_failed = True
+                pass  # the next beat retries; assert_owned notices a lease that ran out
 
-    def _start_heartbeat(self) -> None:
-        self._heartbeat_stop.clear()
-        self._heartbeat_thread = threading.Thread(target=self._heartbeat, name="release-lock-heartbeat", daemon=True)
-        self._heartbeat_thread.start()
-
-    def _stop_heartbeat(self) -> None:
-        self._heartbeat_stop.set()
-        if self._heartbeat_thread is not None:
-            self._heartbeat_thread.join(timeout=2)
-            self._heartbeat_thread = None
-
-    def _acquire_local(self) -> None:
+    def _acquire_local(self):
         self.lock_directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         for _ in range(3):
             try:
                 os.mkdir(self.lock_directory, 0o700)
             except FileExistsError:
-                self._reclaim_local_stale()
+                self._reclaim_stale()
                 continue
+            now, pid = time.time(), os.getpid()
             try:
-                self._write_local_owner()
+                atomic_json(self.owner_path, {
+                    "protocol": 1, "owner": self.owner_token, "pid": pid, "host": self.host,
+                    "process_start": _process_start(pid), "started_at": now, "heartbeat_at": now,
+                    "lease_seconds": self.lease_seconds,
+                }, redact_values=False)
             except Exception:
                 shutil.rmtree(self.lock_directory, ignore_errors=True)
                 raise
             self._local_acquired = True
-            self._start_heartbeat()
             return
-        raise ReleaseError(f"release already running for installation {self.installation}")
+        raise self._error("release already running")
 
-    def __enter__(self) -> "InstallationLock":
-        if self.remote_path is not None and getattr(self.executor, "host", None):
-            observed = self.executor.run(
-                [
-                    "python3",
-                    "-I",
-                    "-c",
-                    _REMOTE_LOCK_ACQUIRE,
-                    self.remote_path + ".d",
-                    self.owner_token,
-                    str(self.lease_seconds),
-                ]
-            )
-            if not observed.strip().startswith("acquired:"):
-                raise ReleaseError(f"release already running for installation {self.installation}")
+    def __enter__(self):
+        if self.remote_path and getattr(self.executor, "host", None):
+            if not self._remote(_LOCK_ACQUIRE, str(self.lease_seconds), check=True).startswith("acquired:"):
+                raise self._error("release already running")
             self._remote_acquired = True
-            self._start_heartbeat()
-            return self
-        self._acquire_local()
+        else:
+            self._acquire_local()
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat, name="release-lock-heartbeat", daemon=True)
+        self._heartbeat_thread.start()
         return self
 
-    def __exit__(self, *_: object) -> None:
-        self._stop_heartbeat()
-        if self._retain_on_exit:
-            # Leave the destination guardian and active command marker in
-            # place.  A later operator may take over only after the recorded
-            # command is confirmed dead and the owner lease is reconciled.
+    def __exit__(self, *_):
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread:
+            self._heartbeat_thread.join(timeout=2)
+            self._heartbeat_thread = None
+        if self._uncertain_command:
             return
-        if self._remote_acquired and self.remote_path is not None:
-            self.executor.run(
-                [
-                    "python3",
-                    "-I",
-                    "-c",
-                    _REMOTE_LOCK_RELEASE,
-                    self.remote_path + ".d",
-                    self.owner_token,
-                ],
-                check=False,
-            )
+        if self._remote_acquired:
+            self._remote(_LOCK_RELEASE)
             self._remote_acquired = False
-            return
-        if self._local_acquired:
+        elif self._local_acquired:
             try:
-                owner = self._read_owner()
-                if owner.get("owner") != self.owner_token:
+                if self._read_owner()["owner"] != self.owner_token:
                     return
             except ReleaseError:
                 return
-            releasing = self.lock_directory.with_name(self.lock_directory.name + ".releasing-" + uuid.uuid4().hex)
-            try:
-                os.rename(self.lock_directory, releasing)
-            except FileNotFoundError:
-                pass
-            else:
-                shutil.rmtree(releasing, ignore_errors=True)
+            self._discard_directory("releasing")
             self._local_acquired = False
 
 
-class LeaseCheckedExecutor:
-    """Executor facade that fences every destination operation by the lock."""
+def _fenced(name, label):
+    def call(self, path, *args, **kwargs):
+        with self._scope(f"{label}:{path}"):
+            return getattr(self.delegate, name)(path, *args, **kwargs)
+    return call
 
-    def __init__(self, lock: InstallationLock, delegate: Any):
+
+class LeaseCheckedExecutor:
+    def __init__(self, lock, delegate):
         self.lock = lock
         self.delegate = delegate
-        if hasattr(delegate, "host"):
-            self.host = delegate.host
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name):
         return getattr(self.delegate, name)
 
     @contextmanager
-    def _delegate_scope(self) -> Iterator[None]:
-        owner_context = getattr(self.delegate, "owner_context", None)
-        if callable(owner_context) and self.lock.remote_path and self.lock._command_id:
-            with owner_context(
-                self.lock.remote_path + ".d",
-                self.lock.owner_token,
-                self.lock._command_id,
-            ):
-                yield
-            return
-        yield
-
-    @contextmanager
-    def _launch_scope(self, command: str) -> Iterator[None]:
-        with self.lock.command_scope(command):
-            with self._delegate_scope():
+    def _scope(self, command):
+        lock = self.lock
+        with lock.command_scope(command):
+            owner_context = getattr(self.delegate, "owner_context", None)
+            if callable(owner_context) and lock.remote_path and lock._command_id:
+                with owner_context(f"{lock.remote_path}.d", lock.owner_token, lock._command_id):
+                    yield
+            else:
                 yield
 
-    def run(self, argv: list[str], *, check: bool = True) -> str:
-        with self.lock.command_scope("run:" + (argv[0] if argv else "unknown")):
-            with self._delegate_scope():
-                return self.delegate.run(argv, check=check)
+    def run(self, argv, *, check=True):
+        with self._scope("run:" + (argv[0] if argv else "unknown")):
+            return self.delegate.run(argv, check=check)
 
-    def write_file(self, path: Path, data: bytes, *, mode: int = 0o600) -> None:
-        with self.lock.command_scope("write:" + str(path)):
-            with self._delegate_scope():
-                self.delegate.write_file(path, data, mode=mode)
-
-    def copy_tree(self, source: Path, destination: Path) -> None:
+    def copy_tree(self, source, destination):
+        command = f"copy:{destination}"
         if callable(getattr(self.delegate, "owner_context", None)):
-            with self.lock.hold_scope("copy:" + str(destination)):
-                self.delegate.copy_tree(
-                    source,
-                    destination,
-                    launch_context=self._launch_scope,
-                )
-            return
-        with self.lock.command_scope("copy:" + str(destination)):
-            with self._delegate_scope():
+            with self.lock.hold_scope(command):
+                self.delegate.copy_tree(source, destination, launch_context=self._scope)
+        else:
+            with self._scope(command):
                 self.delegate.copy_tree(source, destination)
 
-    def tree_digest(self, root: Path) -> str:
-        with self.lock.command_scope("tree-digest:" + str(root)):
-            with self._delegate_scope():
-                return self.delegate.tree_digest(root)
+    def tree_digest(self, root):
+        with self._scope(f"tree-digest:{root}"):
+            return self.delegate.tree_digest(root)
 
-    def file_digest(self, path: Path) -> str:
-        with self.lock.command_scope("file-digest:" + str(path)):
-            with self._delegate_scope():
-                return self.delegate.file_digest(path)
-
-    def read_file(self, path: Path) -> bytes:
-        with self.lock.command_scope("read:" + str(path)):
-            with self._delegate_scope():
-                return self.delegate.read_file(path)
-
-    def entry_digest(self, path: Path, relative: str = "") -> str:
-        with self.lock.command_scope("entry-digest:" + str(path)):
-            with self._delegate_scope():
-                return self.delegate.entry_digest(path, relative)
-
-    def entry_exists(self, path: Path) -> bool:
-        with self.lock.command_scope("entry-exists:" + str(path)):
-            with self._delegate_scope():
-                return self.delegate.entry_exists(path)
+    write_file = _fenced("write_file", "write")
+    file_digest = _fenced("file_digest", "file-digest")
+    read_file = _fenced("read_file", "read")
+    entry_digest = _fenced("entry_digest", "entry-digest")
+    entry_exists = _fenced("entry_exists", "entry-exists")
 
 
-def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    result = copy.deepcopy(base)
+def _merge(base, patch):
+    merged = dict(base)
     for key, value in patch.items():
-        if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = _merge(result[key], value)
-        else:
-            result[key] = copy.deepcopy(value)
-    return result
+        nested = isinstance(value, dict) and isinstance(merged.get(key), dict)
+        merged[key] = _merge(merged[key], value) if nested else value
+    return merged
 
 
 class RecordStore:
-    """Separate immutable plan and durable, hash-chained execution record."""
+    """The frozen plan, its hash-chained journal and record.json, the state after the journal's last event."""
 
     def __init__(self, root: Path, release_id: str):
         self.directory = root / release_id
@@ -1129,67 +810,48 @@ class RecordStore:
 
     def create(self, plan: dict[str, Any]) -> dict[str, Any]:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        expected = plan["plan_digest"]
+        expected = plan["plan_digest"]  # before anything is frozen: a plan without a digest leaves no plan.json
         if self.plan_path.exists():
-            existing = json.loads(self.plan_path.read_text())
-            if existing.get("plan_digest") != expected:
-                raise ReleaseError(f"frozen plan already exists with a different digest: {self.plan_path}")
-            plan = existing
+            frozen = self.plan()
+            refuse(frozen.get("plan_digest") != expected,
+                   f"frozen plan already exists with a different digest: {self.plan_path}")
+            plan = frozen
         else:
-            # The frozen plan is executable input. Its digest was computed
-            # over this exact value, so redacting it would make it unloadable.
+            # Never redacted: the plan is executed, and its digest covers these exact values.
             atomic_json(self.plan_path, plan, redact_values=False)
         if self.record_path.exists():
             return self.load()
         record = {
-            "schema_version": 1,
-            "release_id": plan["release_id"],
-            "installation": plan["installation"],
-            "plan_digest": expected,
-            "state": "planned",
-            "approvals": {},
-            "steps": {},
-            "observations": [],
-            "failures": [],
-            "recovery": [],
-            "cleanup": [],
-            "last_event_digest": None,
-            "event_count": 0,
+            "schema_version": 1, "release_id": plan["release_id"], "installation": plan["installation"],
+            "plan_digest": expected, "state": "planned", "approvals": {}, "steps": {}, "observations": [],
+            "failures": [], "recovery": [], "cleanup": [], "last_event_digest": None, "event_count": 0,
         }
         atomic_json(self.record_path, record)
         return record
 
     def plan(self) -> dict[str, Any]:
-        if not self.plan_path.exists():
-            raise ReleaseError(f"no frozen plan: {self.plan_path}")
+        refuse(not self.plan_path.exists(), f"no frozen plan: {self.plan_path}")
         return json.loads(self.plan_path.read_text())
 
     def load(self) -> dict[str, Any]:
-        if not self.record_path.exists():
-            raise ReleaseError(f"no release record: {self.record_path}")
+        refuse(not self.record_path.exists(), f"no release record: {self.record_path}")
         state = json.loads(self.record_path.read_text())
-        if state.get("plan_digest") != self.plan().get("plan_digest"):
-            raise ReleaseError("release record is bound to a different frozen plan")
-        snapshot_count = int(state.get("event_count", 0))
-        if self.events_path.exists():
-            chain: str | None = None
-            lines = self.events_path.read_text().splitlines()
-            for index, line in enumerate(lines):
-                event = json.loads(line)
-                event_digest = event.pop("event_digest", None)
-                if not event_digest or digest(event) != event_digest or event.get("previous_event_digest") != chain:
-                    raise ReleaseError(f"release event chain is corrupt: {self.events_path}:{index + 1}")
-                chain = event_digest
-                # The snapshot already contains every event through
-                # snapshot_count.  Only replay a tail left by a crash between
-                # the fsynced event append and the atomic snapshot replace.
-                if index < snapshot_count:
-                    continue
-                state = _merge(state, event.get("record_patch", {}))
-                state["last_event_digest"] = event_digest
-                state["event_count"] = index + 1
-            if lines and snapshot_count >= len(lines) and state.get("last_event_digest") != chain:
-                raise ReleaseError(f"release snapshot does not match event chain: {self.record_path}")
+        refuse(state.get("plan_digest") != self.plan().get("plan_digest"),
+               "release record is bound to a different frozen plan")
+        recorded = int(state.get("event_count", 0))
+        lines = self.events_path.read_text().splitlines() if self.events_path.exists() else []
+        chain = None
+        for number, line in enumerate(lines, 1):
+            event = json.loads(line)
+            event_digest = event.pop("event_digest", None)
+            refuse(not event_digest or digest(event) != event_digest or event.get("previous_event_digest") != chain,
+                   f"release event chain is corrupt: {self.events_path}:{number}")
+            chain = event_digest
+            # A crash can leave events that were flushed but are not in the snapshot yet.
+            if number > recorded:
+                state = {**_merge(state, event.get("record_patch", {})), "last_event_digest": chain, "event_count": number}
+        refuse(lines and state.get("last_event_digest") != chain,
+               f"release snapshot does not match event chain: {self.record_path}")
         return state
 
     def append(self, event_type: str, *, record_patch: dict[str, Any] | None = None, **data: Any) -> dict[str, Any]:
@@ -1203,62 +865,42 @@ class RecordStore:
             "created_at": time.time(),
         }
         event["event_digest"] = digest(event)
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.events_path.open("ab") as stream:
             stream.write(canonical(event))
             stream.flush()
             os.fsync(stream.fileno())
-        updated = _merge(state, event["record_patch"])
-        updated["last_event_digest"] = event["event_digest"]
-        updated["event_count"] = int(state.get("event_count", 0)) + 1
-        atomic_json(self.record_path, updated)
-        return updated
+        state = {**_merge(state, event["record_patch"]), "last_event_digest": event["event_digest"],
+                 "event_count": int(state.get("event_count", 0)) + 1}
+        atomic_json(self.record_path, state)
+        return state
+
+    def _step(self, event_type, state, step_id, known, outcome, **patch):
+        steps = {step_id: {**known, "status": state, **outcome}}
+        return self.append(event_type, record_patch={"state": state, "steps": steps, **patch}, step_id=step_id)
 
     def step_started(self, step_id: str, *, before: Any) -> dict[str, Any]:
-        return self.append(
-            "step_started",
-            record_patch={"state": "running", "steps": {step_id: {"status": "running", "before": redact(before)}}},
-            step_id=step_id,
-        )
+        return self._step("step_started", "running", step_id, {}, {"before": redact(before)})
 
     def step_finished(self, step_id: str, *, after: Any) -> dict[str, Any]:
         current = self.load().get("steps", {}).get(step_id, {})
-        return self.append(
-            "step_finished",
-            record_patch={
-                "state": "succeeded",
-                "steps": {step_id: {**current, "status": "succeeded", "after": redact(after)}},
-            },
-            step_id=step_id,
-        )
+        return self._step("step_finished", "succeeded", step_id, current, {"after": redact(after)})
 
-    def step_failed(self, step_id: str, *, error: str, after: Any = None) -> dict[str, Any]:
-        current = self.load().get("steps", {}).get(step_id, {})
-        failure = {"step_id": step_id, "error": redact(error), "after": redact(after)}
-        return self.append(
-            "step_failed",
-            record_patch={
-                "state": "failed",
-                "steps": {step_id: {**current, "status": "failed", "after": redact(after), "error": redact(error)}},
-                "failures": self.load().get("failures", []) + [failure],
-            },
-            step_id=step_id,
-        )
+    def step_failed(self, step_id: str, *, error: str, after: Any=None) -> dict[str, Any]:
+        record = self.load()
+        error, after = redact(error), redact(after)
+        return self._step("step_failed", "failed", step_id, record.get("steps", {}).get(step_id, {}),
+                          {"after": after, "error": error},
+                          failures=record.get("failures", []) + [{"step_id": step_id, "error": error, "after": after}])
 
     def observation(self, value: Any) -> dict[str, Any]:
-        current = self.load()
-        return self.append(
-            "observation",
-            record_patch={"observations": current.get("observations", []) + [redact(value)]},
-            observation=redact(value),
-        )
+        value = redact(value)
+        return self.append("observation", observation=value,
+                           record_patch={"observations": self.load().get("observations", []) + [value]})
 
     def authorize(self, scope: str, evidence: dict[str, Any]) -> dict[str, Any]:
         plan = self.plan()
-        if evidence.get("plan_digest") != plan["plan_digest"]:
-            raise ReleaseError("authorization evidence does not bind the frozen plan")
-        if evidence.get("scope") != scope:
-            raise ReleaseError(f"authorization evidence scope is not {scope}")
-        if not evidence.get("evidence"):
-            raise ReleaseError("authorization evidence must describe the owner instruction")
+        refuse(evidence.get("plan_digest") != plan["plan_digest"],
+               "authorization evidence does not bind the frozen plan")
+        refuse(evidence.get("scope") != scope, f"authorization evidence scope is not {scope}")
+        refuse(not evidence.get("evidence"), "authorization evidence must describe the owner instruction")
         return self.append("authorization", record_patch={"approvals": {scope: redact(evidence)}}, scope=scope)

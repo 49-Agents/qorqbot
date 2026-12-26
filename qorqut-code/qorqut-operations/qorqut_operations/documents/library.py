@@ -1,53 +1,53 @@
-"""Bounded source-library projections and a disposable SQLite text-search cache.
+"""Bounded reads of the Context documents, with a text index that can be rebuilt at any time from the files. Changed files are noticed
+and never written back to the register."""
 
-Registered authored files remain authoritative. The cache observes file drift;
-it never reconciles that drift into the document registry. No model calls.
-
-Selection, parsing, the one cache/index, search, chunking and the cursors are source behavior and live here. A
-publication adapter (Context filing, supplied by the host) composes one read through the narrow
-``present(item, row, ctx, uow)`` callback, applied at the same points inside list, get and search (and their response-size
-accounting) as every other field of an item; without one the identity presentation is used.
-"""
+from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
-import hashlib
 import json
 import re
 import sqlite3
 
 from markdown_it import MarkdownIt
 
-from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash
 from qorqut_operations.application.plans import IDENTITY, PAGE, TEXT, UUID, page, rows
-from qorqut_operations.storage.repositories import decode_row
-from qorqut_operations.documents.serialization import split_document
+from qorqut_operations.contracts import canonical_bytes, canonical_hash
+from qorqut_operations.errors import DomainError, require
 from qorqut_operations.records import public_ids
+from qorqut_operations.records.locate import marks
+from qorqut_operations.storage.repositories import decode_row
 from .materials import FILTERS as MATERIAL_FILTERS, classification, matches
-from .relationships import projection
+from .serialization import split_document
+from .store import bare, projection, require_ready, sha256
 
-KINDS = {"context_topic", "context_note", "context_person", "context_upload", "context_dump", "context_map", "context", "pillar", "content", "shared_instruction"}
-FILTERS = {**MATERIAL_FILTERS, "scope": {"enum": ["project", "shared", "all"]}, "kind": TEXT,
-           "topic_id": UUID, "person_id": UUID,
+KINDS = {"context_topic", "context_note", "context_person", "context_upload", "context_dump", "context_map", "context", "pillar", "content",
+         "shared_instruction"}
+FILTERS = {**MATERIAL_FILTERS, "scope": {"enum": ["project", "shared", "all"]}, "kind": TEXT, "topic_id": UUID, "person_id": UUID,
            "include_archived": {"type": "boolean"}}
 CURSOR = {"type": "string", "maxLength": 2000}
+LINE = {"type": "integer", "minimum": 1, "maximum": 2000000}
 READ_ARGUMENTS = {
     "context_list": {**PAGE, **FILTERS},
     "context_search": {**PAGE, **FILTERS, "query": {**TEXT, "maxLength": 500}, "refresh_cursor": CURSOR},
-    "context_get": {"document_id": IDENTITY, "scope": FILTERS["scope"], "cursor": CURSOR,
-        "heading": {**TEXT, "maxLength": 300}, "start_line": {"type": "integer", "minimum": 1, "maximum": 2000000},
-        "end_line": {"type": "integer", "minimum": 1, "maximum": 2000000},
-        "max_chars": {"type": "integer", "minimum": 100, "maximum": 12000}},
+    "context_get": {"document_id": IDENTITY, "scope": FILTERS["scope"], "cursor": CURSOR, "heading": {**TEXT, "maxLength": 300},
+                    "start_line": LINE, "end_line": LINE, "max_chars": {"type": "integer", "minimum": 100, "maximum": 12000}},
 }
+# The limits of one refresh of the index: documents looked at, documents indexed again, and their bytes.
 MAX_SCAN = 2000
 MAX_REBUILD = 64
 MAX_READ_BYTES = 8_000_000
 MAX_MATCHES = 2000
 MAX_RESPONSE_BYTES = 48000
+AMONG = "id IN (SELECT value FROM json_each(?))"
+
+
+def outside():
+    return DomainError("not_found", "Document is not in the selected context library")
 
 
 def token(value):
-    return base64.urlsafe_b64encode(canonical_bytes(value)).decode("ascii")
+    return base64.urlsafe_b64encode(canonical_bytes(value)).decode()
 
 
 def untoken(value, binding):
@@ -55,25 +55,42 @@ def untoken(value, binding):
         decoded = json.loads(base64.urlsafe_b64decode(value.encode("ascii")))
         if not isinstance(decoded, dict) or decoded.get("binding") != binding:
             raise ValueError
-        return decoded
-    except (ValueError, TypeError, UnicodeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise DomainError("validation_error", "Cursor belongs to a different query, scope or document version") from exc
+    return decoded
+
+
+def offset_of(cursor, binding, maximum, message):
+    offset = untoken(cursor, binding).get("offset") if cursor else 0
+    require(type(offset) is int and 0 <= offset <= maximum, message)
+    return offset
 
 
 def signature(path):
+    """What changes with a file: device, inode, size, and the times of its content and of its entry."""
     stat = path.stat()
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
 def identity_presentation(item, row, ctx, uow):
-    """The presentation of a source-only caller: the item exactly as the source library composed it."""
     return item
+
+
+def _asked(ctx, args):
+    """What a cursor depends on besides the documents."""
+    return {"query": {name: value for name, value in args.items() if name not in ("cursor", "refresh_cursor", "limit", "max_chars")},
+            "project_id": ctx.project_id, "allowed": sorted(ctx.allowed_project_ids), "global": sorted(ctx.global_capabilities)}
+
+
+def _headings(body):
+    tokens = MarkdownIt("commonmark").parse(body)
+    return [{"title": text.content[:300], "line": heading.map[0] + 1, "level": int(heading.tag[1:])}
+            for heading, text in zip(tokens, tokens[1:]) if heading.type == "heading_open"]
 
 
 class SourceLibrary:
     def __init__(self, store, *, present=identity_presentation):
-        """``present(item, row, ctx, uow)`` is the host's publication composition of one read item (its filing fields), or the
-        identity presentation when nothing is published over the sources."""
+        """``present(item, row, ctx, uow)`` adds to each item that is read what the host has published about it."""
         if not callable(present):
             raise TypeError("The source library presentation is a callable present(item, row, ctx, uow)")
         self.store, self.present = store, present
@@ -81,17 +98,15 @@ class SourceLibrary:
 
     @contextmanager
     def cache(self):
-        # Rebuildable derived state is kept outside the authority transaction,
-        # exports and backups. It contains only explicit context-library sources.
+        """The index, in a database of its own that neither transactions nor exports and backups include."""
         db = None
         try:
             db = sqlite3.connect(self.cache_path, timeout=2)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA journal_mode=WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, binding TEXT NOT NULL, stat TEXT, digest TEXT, status TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS sources "
+                       "(id TEXT PRIMARY KEY, binding TEXT NOT NULL, stat TEXT, digest TEXT, status TEXT NOT NULL)")
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, title, body)")
-            db.execute("CREATE TEMP TABLE authorized (id TEXT PRIMARY KEY)")
-            db.execute("CREATE TEMP TABLE matching_scope (id TEXT PRIMARY KEY)")
             yield db
             db.commit()
         except sqlite3.Error as exc:
@@ -104,311 +119,253 @@ class SourceLibrary:
 
     @staticmethod
     def eligible(row):
-        if row["kind"] not in KINDS or row["owning_agent_id"] is not None:
-            return False
-        if row["project_id"] is None:
-            return row["namespace"] == "global" and row["path"].startswith(("context/", "files/instructions/"))
-        return True
+        shared = row["namespace"] == "global" and row["path"].startswith(("context/", "files/instructions/"))
+        return row["kind"] in KINDS and row["owning_agent_id"] is None and (row["project_id"] is not None or shared)
 
     @staticmethod
     def require_shared(ctx):
-        if "read_global_context" not in ctx.global_capabilities:
-            raise DomainError("forbidden", "Shared context capability is not granted")
+        require("read_global_context" in ctx.global_capabilities, "Shared context capability is not granted", "forbidden")
 
     def namespaces(self, ctx, args):
-        """The namespaces a library read may select from for ``args``, after its scope and capability checks."""
+        """The project ids to read from; None is the shared library."""
         scope = args.get("scope", "project" if ctx.project_id else "shared")
-        if scope in {"project", "all"} and not ctx.project_id:
-            raise DomainError("scope_required", "Select a project for its context library")
-        if scope in {"shared", "all"}:
+        require(scope == "shared" or ctx.project_id, "Select a project for its context library", "scope_required")
+        if scope != "project":
             self.require_shared(ctx)
-        return ([ctx.project_id] if scope in {"project", "all"} else []) + ([None] if scope in {"shared", "all"} else [])
+        return {"project": [ctx.project_id], "shared": [None], "all": [ctx.project_id, None]}[scope]
 
     def excerpt(self, ctx, args, uow):
-        """The opening of one library document, for a trusted caller that reads inside a write transaction.
-
-        It serves what ``context_get`` would for the same ``document_id`` and ``scope``: the same scope and capability
-        checks, the same eligibility (so private, agent-owned and unregistered-kind documents are not found), and the same
-        observation of the current bytes and their hash. Its cost is bounded by the text file limit alone: the document is
-        found by one lookup per selected namespace instead of loading the library, and nothing is parsed, so there is no
-        heading outline, line range or cursor. The host's presentation of filing fields is not applied."""
-        row = None
-        for project in self.namespaces(ctx, args):
-            found = uow.repository("documents", project_id=project).get(args["document_id"])
-            if found is not None and self.eligible(found):
-                row = {**found, "metadata_json": projection(found, uow)}
-                break
+        """The start of the document that ``context_get`` would read, at the cost of that one document, for a caller in a write
+        transaction. ``present`` does not apply."""
+        found = (uow.repository("documents", project_id=project).get(args["document_id"]) for project in self.namespaces(ctx, args))
+        row = next((row for row in found if row is not None and self.eligible(row)), None)
         if row is None:
-            raise DomainError("not_found", "Document is not in the selected context library")
+            raise outside()
+        row = {**row, "metadata_json": projection(row, uow)}
+        body, observed = self._opened(row, uow)
+        part = body[:args.get("max_chars", 6000)]
+        return {"document": {**self.summary(row), **observed, "body": part}, "complete": len(part) == len(body)}
+
+    def select(self, ctx, args, uow):
+        found = [row for project in self.namespaces(ctx, args)
+                 for row in rows(uow, "documents", project, where=f"kind IN {marks(KINDS)} AND owning_agent_id IS NULL",
+                                 parameters=sorted(KINDS))
+                 if self.eligible(row) and (args.get("include_archived") or not row["archived"])]
+        return sorted(({**row, "metadata_json": projection(row, uow)} for row in found), key=lambda row: row["id"])
+
+    @staticmethod
+    def filtered(row, args):
+        metadata = row["metadata_json"]
+        return (matches(classification(row), args) and args.get("kind", row["kind"]) == row["kind"]
+                and ("topic_id" not in args or args["topic_id"] in metadata.get("topic_ids", []))
+                and ("person_id" not in args or args["person_id"] in metadata.get("people", [])))
+
+    @staticmethod
+    def summary(row):
+        metadata = row["metadata_json"]
+        topic = metadata.get("topic_id")
+        return {**classification(row), "id": row["id"], "project_id": row["project_id"],
+                "scope": "project" if row["project_id"] else "shared", "kind": row["kind"],
+                "title": str(metadata.get("title", metadata.get("name", row["path"])))[:240],
+                "summary": str(metadata.get("summary", ""))[:400], "revision": row["revision"], "content_hash": row["content_hash"],
+                "availability": row["availability"],
+                "filing_status": metadata.get("status") if row["kind"] in ("context_upload", "context_dump") else None,
+                "topic_id": str(topic)[:64] if topic else None, "topic_ids": metadata.get("topic_ids", []),
+                "parent_ids": metadata.get("parent_ids", []), "archived": bool(row.get("archived")),
+                "people_ids": [str(person)[:64] for person in metadata.get("people", [])[:20]]}
+
+    @staticmethod
+    def binding(row):
+        return canonical_hash([row[name] for name in ("project_id", "namespace", "path", "kind", "revision", "content_hash", "availability",
+                                                      "metadata_json")])
+
+    def path(self, row, uow):
+        return self.store._row_path(row, uow)
+
+    def observe(self, row, uow):
+        """The body, the hash of the file, its ``signature`` and its size."""
+        require_ready(row, "Context document")
+        path = self.path(row, uow)
+        before, raw = signature(path), self.store.read_bytes(row, uow)
+        require(signature(path) == before, "Context source changed during reading", "revision_conflict", retryable=True)
+        return split_document(raw)[1], sha256(raw), before, len(raw)
+
+    def _opened(self, row, uow):
         try:
             body, digest, _, _ = self.observe(row, uow)
         except OSError as exc:
             raise DomainError("document_unavailable", "Registered context source is unavailable") from exc
-        part = body[:args.get("max_chars", 6000)]
-        return {"document": {**self.summary(row), "content_hash": digest,
-                             "metadata_stale": digest != (row["content_hash"] or "").removeprefix("sha256:"), "body": part},
-                "complete": len(part) == len(body)}
-
-    def select(self, ctx, args, uow):
-        namespaces = self.namespaces(ctx, args)
-        marks = ",".join("?" for _ in KINDS)
-        found = [row for project in namespaces for row in rows(uow, "documents", project,
-            where="kind IN (" + marks + ") AND owning_agent_id IS NULL", parameters=sorted(KINDS)) if self.eligible(row)]
-        found = [{**row, "metadata_json": projection(row, uow)} for row in found if args.get("include_archived") or not row.get("archived")]
-        return sorted(found, key=lambda row: row["id"])
+        return body, self._observed(row, digest)
 
     @staticmethod
-    def filtered(row, args):
-        meta = row["metadata_json"]
-        return (matches(classification(row), args) and ("kind" not in args or row["kind"] == args["kind"])
-                and ("topic_id" not in args or args["topic_id"] in meta.get("topic_ids", []))
-                and ("person_id" not in args or args["person_id"] in meta.get("people", [])))
-
-    @staticmethod
-    def summary(row):
-        meta = row["metadata_json"]
-        return {**classification(row), "id": row["id"], "project_id": row["project_id"], "scope": "project" if row["project_id"] else "shared",
-            "kind": row["kind"], "title": str(meta.get("title", meta.get("name", row["path"])))[:240],
-            "summary": str(meta.get("summary", ""))[:400], "revision": row["revision"],
-            "content_hash": row["content_hash"], "availability": row["availability"],
-            "filing_status": meta.get('status') if row['kind'] in {'context_upload', 'context_dump'} else None,
-            "topic_id": str(meta["topic_id"])[:64] if meta.get("topic_id") else None,
-            "topic_ids": meta.get("topic_ids", []), "parent_ids": meta.get("parent_ids", []), "archived": bool(row.get("archived")),
-            "people_ids": [str(x)[:64] for x in meta.get("people", [])[:20]]}
-
-    @staticmethod
-    def binding(row):
-        return canonical_hash([row["project_id"], row["namespace"], row["path"], row["kind"], row["revision"],
-                               row["content_hash"], row["availability"], row["metadata_json"]])
-
-    def path(self, row, uow):
-        return self.store._file_target(self.store.file_ref(row["id"], row["path"], row["project_id"]), uow).resolve()
-
-    def observe(self, row, uow):
-        if row["availability"] != "ready":
-            raise DomainError("busy", "Context document has an unfinished application", retryable=True)
-        path = self.path(row, uow)
-        before = signature(path)
-        raw = self.store.read_bytes(row, uow)
-        if before != signature(path):
-            raise DomainError("revision_conflict", "Context source changed during reading", retryable=True)
-        digest = hashlib.sha256(raw).hexdigest()
-        body = split_document(raw)[1]
-        return body, digest, before, len(raw)
+    def _observed(row, digest):
+        return {"content_hash": digest, "metadata_stale": digest != bare(row["content_hash"])}
 
     def reconcile(self, db, selected, args, binding, uow):
+        """Brings the index up to date from where ``refresh_cursor`` left off. Returns the next such cursor and whether any
+        document is left."""
         start = 0
         if args.get("refresh_cursor"):
             after = untoken(args["refresh_cursor"], binding).get("after")
-            if not isinstance(after, str):
-                raise DomainError("validation_error", "Invalid context refresh cursor")
-            start = next((i + 1 for i, row in enumerate(selected) if row["id"] == after), -1)
-            if start < 0:
-                raise DomainError("validation_error", "Context refresh source is no longer selected")
-        indexed, byte_count, checked, last = 0, 0, 0, None
+            require(isinstance(after, str), "Invalid context refresh cursor")
+            start = next((index for index, row in enumerate(selected, 1) if row["id"] == after), 0)
+            require(start, "Context refresh source is no longer selected")
+        checked = indexed = size_read = 0
         for row in selected[start:]:
-            if checked >= MAX_SCAN or indexed >= MAX_REBUILD or byte_count >= MAX_READ_BYTES:
+            if checked >= MAX_SCAN or indexed >= MAX_REBUILD or size_read >= MAX_READ_BYTES:
                 break
-            old = db.execute("SELECT * FROM sources WHERE id = ?", (row["id"],)).fetchone()
-            bind = self.binding(row)
+            old, bind = db.execute("SELECT * FROM sources WHERE id = ?", (row["id"],)).fetchone(), self.binding(row)
             stat, digest, body, status = None, None, "", "unavailable"
             try:
                 stat = signature(self.path(row, uow))
-                if old and old["status"] in {"current", "stale"} and old["binding"] == bind and old["stat"] == json.dumps(stat) and row["availability"] == "ready":
-                    last, checked = row["id"], checked + 1
+                if (old and old["status"] != "unavailable" and row["availability"] == "ready"
+                        and (old["binding"], old["stat"]) == (bind, json.dumps(stat))):
+                    checked += 1
                     continue
-                if stat[2] + byte_count > MAX_READ_BYTES and checked:
+                if checked and stat[2] + size_read > MAX_READ_BYTES:
                     break
                 body, digest, stat, size = self.observe(row, uow)
-                byte_count += size
-                status = "current" if digest == (row["content_hash"] or "").removeprefix("sha256:") else "stale"
+                size_read += size
+                status = "current" if digest == bare(row["content_hash"]) else "stale"
             except (DomainError, OSError):
                 pass
             db.execute("DELETE FROM search WHERE id = ?", (row["id"],))
             if digest is not None:
                 db.execute("INSERT INTO search(id,title,body) VALUES (?,?,?)", (row["id"], self.summary(row)["title"], body))
             db.execute("INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?)", (row["id"], bind, json.dumps(stat), digest, status))
-            last, checked, indexed = row["id"], checked + 1, indexed + 1
+            checked, indexed = checked + 1, indexed + 1
         pending = start + checked < len(selected)
-        return token({"binding": binding, "after": last}) if pending and last else None, pending
+        return token({"binding": binding, "after": selected[start + checked - 1]["id"]}) if pending and checked else None, pending
 
     def read(self, operation, ctx, args, uow):
-        selected = self.select(ctx, {**args, **({"include_archived": True} if operation == "context_get" else {})}, uow)
         if operation == "context_get":
-            identity = args["document_id"]
-            # Resolve only names of documents in this authorized selection. A literal legacy ID can
-            # collide with another document's public name; do not silently select either document.
-            tables = uow.database.assembly.tables
-            # The host registry also accepts five-character historical names; standalone source
-            # assemblies may have no registry at all. Long IDs retain their literal meaning.
-            named = (public_ids.resolve(uow.connection, identity)
-                     if 5 <= len(identity) <= 6 and {"public_ids", "tasks"} <= tables.keys() else None)
-            target = named[1] if named and named[0] == "record" else None
-            candidates = [row for row in selected if row["id"] == identity or row["id"] == target]
+            selected, identity = self.select(ctx, {**args, "include_archived": True}, uow), args["document_id"]
+            # Assemblies without a host may have no register of public names; its historical names have five characters.
+            named = 5 <= len(identity) <= 6 and {"public_ids", "tasks"} <= uow.database.assembly.tables.keys()
+            found = public_ids.resolve(uow.connection, identity) if named else None
+            wanted = {identity, found[1] if found and found[0] == "record" else identity}
+            candidates = [row for row in selected if row["id"] in wanted]
+            # An id can also be the public name of another document: then neither is meant for sure.
             if len(candidates) != 1:
-                raise DomainError("not_found", "Document is not in the selected context library")
+                raise outside()
             row = candidates[0]
             args = {**args, "document_id": row["id"]}
             return self.get(row, args, self.document_binding(row, ctx, args), ctx, uow)
-        binding = canonical_hash({"sources": [(row["id"], self.binding(row)) for row in selected],
-            "query": {key: value for key, value in args.items() if key not in {"cursor", "refresh_cursor", "limit", "max_chars"}},
-            "project_id": ctx.project_id, "allowed": sorted(ctx.allowed_project_ids), "global": sorted(ctx.global_capabilities)})
-        if operation == "context_list":
-            values = [self.summary(row) for row in selected if self.filtered(row, args)]
-            by_id = {row["id"]: row for row in selected}
+        selected = self.select(ctx, args, uow)
+        binding = canonical_hash({"sources": [(row["id"], self.binding(row)) for row in selected], **_asked(ctx, args)})
+        if operation != "context_list":
+            return self.search(selected, args, binding, ctx, uow)
+        listed = {row["id"]: row for row in selected if self.filtered(row, args)}
+        values = [self.summary(row) for row in listed.values()]
 
-            def listed(limit):
-                chosen, following = page(values, {**args, "limit": limit}, binding, operation, key=lambda row: (row["id"],), reverse=False)
-                return [self.present(item, by_id[item["id"]], ctx, uow) for item in chosen], following
-            items, cursor = listed(min(args.get("limit", 30), 50))
-            used, count = 0, 0
-            for item in items:
-                size = len(canonical_bytes(item))
-                if count and used + size > MAX_RESPONSE_BYTES:
-                    break
-                used, count = used + size, count + 1
-            if count < len(items):
-                items, cursor = listed(count)
-            return {"items": items, "next_cursor": cursor, "total": len(values), "projection": "registered_metadata"}
-        return self.search(selected, args, binding, ctx, uow)
+        def taken(limit):
+            return page(values, {**args, "limit": limit}, binding, operation, key=lambda item: (item["id"],), reverse=False)
+
+        chosen, cursor = taken(min(args.get("limit", 30), 50))
+        items, used = [], 0
+        for item in chosen:
+            item = self.present(item, listed[item["id"]], ctx, uow)
+            used += len(canonical_bytes(item))
+            if items and used > MAX_RESPONSE_BYTES:
+                cursor = taken(len(items))[1]
+                break
+            items.append(item)
+        return {"items": items, "next_cursor": cursor, "total": len(values), "projection": "registered_metadata"}
 
     @staticmethod
     def document_binding(row, ctx, args):
-        """What a body cursor is bound to: the document's identity, the query and the caller's scope. The body bytes it pages
-        are bound separately (``get``). The document's row revision and stored metadata are deliberately not part of it: a filing
-        completion rewrites both, and that bookkeeping must not strand a reader in the middle of an unchanged body."""
-        return canonical_hash({"document": [row["id"], row["project_id"], row["kind"]],
-            "query": {key: value for key, value in args.items() if key not in {"cursor", "refresh_cursor", "limit", "max_chars"}},
-            "project_id": ctx.project_id, "allowed": sorted(ctx.allowed_project_ids), "global": sorted(ctx.global_capabilities)})
+        """Without the revision and metadata, which filing changes while the body that a reader pages through stays the same."""
+        return canonical_hash({"document": [row["id"], row["project_id"], row["kind"]], **_asked(ctx, args)})
 
     def refresh_managed(self, identities, uow):
-        """Opportunistic cache refresh after verified managed effects; reads repair misses."""
+        """Indexes documents that were just written. A failure does not matter, since every search checks the index."""
         if not identities:
             return
-        selected = []
-        for identity in identities:
-            record = uow.connection.execute("SELECT * FROM documents WHERE id = ?", (identity,)).fetchone()
-            if record:
-                row = decode_row(record)
-                if self.eligible(row):
-                    selected.append({**row, "availability": "ready"})
+        found = (decode_row(uow.connection.execute("SELECT * FROM documents WHERE id = ?", (identity,)).fetchone())
+                 for identity in sorted(identities))
+        # The file receipt makes them ready only when this transaction ends.
+        selected = [{**row, "availability": "ready"} for row in found if row and self.eligible(row)]
         try:
             with self.cache() as db:
-                for identity in identities:
-                    db.execute("DELETE FROM sources WHERE id = ?", (identity,))
-                    db.execute("DELETE FROM search WHERE id = ?", (identity,))
-                self.reconcile(db, sorted(selected, key=lambda row: row["id"]), {}, "managed", uow)
+                for table in ("sources", "search"):
+                    db.executemany(f"DELETE FROM {table} WHERE id = ?", [(identity,) for identity in identities])
+                self.reconcile(db, selected, {}, "managed", uow)
         except DomainError:
-            # Disposable index availability must not decide the authority commit.
-            # Search always checks revisions and file fingerprints before use.
             pass
 
     def search(self, selected, args, binding, ctx, uow):
         terms = list(dict.fromkeys(re.findall(r"\w+", args["query"].casefold())))
-        if not 1 <= len(terms) <= 32:
-            raise DomainError("validation_error", "Search needs 1 to 32 words")
-        query = " AND ".join('"' + term + '"' for term in terms)
+        require(1 <= len(terms) <= 32, "Search needs 1 to 32 words")
+        allowed = {row["id"]: row for row in selected}
+        in_scope = [identity for identity, row in allowed.items() if self.filtered(row, args)]
         with self.cache() as db:
             refresh, pending = self.reconcile(db, selected, args, binding, uow)
-            allowed = {row["id"]: row for row in selected}
-            db.executemany("INSERT INTO authorized VALUES (?)", [(identity,) for identity in allowed])
-            db.executemany("INSERT INTO matching_scope VALUES (?)", [(row["id"],) for row in selected if self.filtered(row, args)])
-            sources = {row["id"]: row for row in db.execute("SELECT s.* FROM sources s JOIN authorized a ON a.id=s.id")}
-            unknown = [row["id"] for row in selected if row["id"] not in sources or sources[row["id"]]["binding"] != self.binding(row)]
-            stale = [identity for identity, row in sources.items() if row["status"] != "current"]
-            generation = canonical_hash([(identity, row["binding"], row["digest"], row["status"]) for identity, row in sorted(sources.items())])
+            sources = {row["id"]: row for row in db.execute(f"SELECT * FROM sources WHERE {AMONG} ORDER BY id", (json.dumps([*allowed]),))}
+            unknown = {identity for identity, row in allowed.items()
+                       if identity not in sources or sources[identity]["binding"] != self.binding(row)}
+            stale = sum(row["status"] != "current" for row in sources.values())
+            generation = canonical_hash([(identity, row["binding"], row["digest"], row["status"]) for identity, row in sources.items()])
             cursor_binding = canonical_hash([binding, generation])
-            offset = 0
-            if args.get("cursor"):
-                offset = untoken(args["cursor"], cursor_binding).get("offset")
-                if type(offset) is not int or not 0 <= offset <= MAX_MATCHES:
-                    raise DomainError("validation_error", "Invalid context result cursor")
-            matches = []
-            # Authorization precedes matching, result counting, excerpts and pagination.
-            # Scores use only a matching document's own title, never corpus-wide stats.
-            results = db.execute("SELECT search.id, search.title FROM search JOIN matching_scope a ON a.id=search.id WHERE search MATCH ? ORDER BY search.id LIMIT ?", (query, MAX_MATCHES + 1)).fetchall()
-            for result in results:
-                row = allowed[result["id"]]
-                if result["id"] in unknown:
-                    continue
-                score = sum(term in result["title"].casefold() for term in terms)
-                matches.append((score, row["id"]))
-            matches.sort(key=lambda item: (-item[0], item[1]))
+            offset = offset_of(args.get("cursor"), cursor_binding, MAX_MATCHES, "Invalid context result cursor")
+            # Nothing outside the caller's scope is matched, counted or scored.
+            results = db.execute(f"SELECT id, title FROM search WHERE search MATCH ? AND {AMONG} ORDER BY id LIMIT ?", (
+                " AND ".join(f'"{term}"' for term in terms), json.dumps(in_scope), MAX_MATCHES + 1)).fetchall()
             limited = len(results) > MAX_MATCHES
-            matches = matches[:MAX_MATCHES]
-            items, used_bytes, read_bytes, consumed = [], 0, 0, 0
-            for _, identity in matches[offset:offset + min(args.get("limit", 20), 50)]:
+            found = sorted((-sum(term in result["title"].casefold() for term in terms), result["id"])
+                           for result in results if result["id"] not in unknown)[:MAX_MATCHES]
+            items, used, size_read, following = [], 0, 0, offset
+            for _, identity in found[offset:offset + min(args.get("limit", 20), 50)]:
                 row = allowed[identity]
                 try:
-                    size = signature(self.path(row, uow))[2]
-                    if read_bytes + size > MAX_READ_BYTES:
+                    if size_read + signature(self.path(row, uow))[2] > MAX_READ_BYTES:
                         break
                     body, digest, _, size = self.observe(row, uow)
-                    read_bytes += size
+                    size_read += size
                 except (DomainError, OSError):
                     pending = True
-                    consumed += 1
+                    following += 1
                     continue
-                if digest != sources[identity]["digest"]:
-                    raise DomainError("revision_conflict", "Search source changed during retrieval; repeat the search", retryable=True)
+                require(digest == sources[identity]["digest"],
+                        "Search source changed during retrieval; repeat the search", "revision_conflict", retryable=True)
                 folded = body.casefold()
-                hits = [folded.find(term) for term in terms if term in folded]
-                at = max(0, min(hits, default=0) - 100)
-                item = self.present({**self.summary(row), "excerpt": body[at:at + 500],
-                    "content_hash": digest, "metadata_stale": digest != (row["content_hash"] or "").removeprefix("sha256:"),
-                    "line": body.count("\n", 0, at) + 1}, row, ctx, uow)
-                size = len(canonical_bytes(item))
-                if items and used_bytes + size > MAX_RESPONSE_BYTES:
+                at = max(0, min((folded.find(term) for term in terms if term in folded), default=0) - 100)
+                item = self.present({**self.summary(row), "excerpt": body[at:at + 500], **self._observed(row, digest),
+                                     "line": body.count("\n", 0, at) + 1}, row, ctx, uow)
+                used += len(canonical_bytes(item))
+                if items and used > MAX_RESPONSE_BYTES:
                     break
                 items.append(item)
-                used_bytes += size
-                consumed += 1
-            next_cursor = token({"binding": cursor_binding, "offset": offset + consumed}) if offset + consumed < len(matches) else None
-            reasons = (["refresh_incomplete"] if pending or unknown else []) + (["source_drift_or_unavailable"] if stale else []) + (["match_limit"] if limited else [])
-            return {"items": items, "next_cursor": next_cursor, "refresh_cursor": refresh, "complete": not reasons,
-                "incomplete_reasons": reasons, "matched": len(matches), "generation": generation,
-                "coverage": {"selected": len(selected), "indexed": len(sources), "stale_or_unavailable": len(stale)},
-                "observation": "File checks span the refresh pass; this is not an atomic filesystem snapshot."}
+                following += 1
+            reasons = [reason for reason, holds in (("refresh_incomplete", pending or unknown), ("source_drift_or_unavailable", stale),
+                                                    ("match_limit", limited)) if holds]
+            cursor = token({"binding": cursor_binding, "offset": following}) if following < len(found) else None
+            return {"items": items, "next_cursor": cursor, "refresh_cursor": refresh, "complete": not reasons, "incomplete_reasons": reasons,
+                    "matched": len(found), "generation": generation,
+                    "coverage": {"selected": len(selected), "indexed": len(sources), "stale_or_unavailable": stale},
+                    "observation": "File checks span the refresh pass; this is not an atomic filesystem snapshot."}
 
     def get(self, row, args, binding, ctx, uow):
-        try:
-            body, digest, _, _ = self.observe(row, uow)
-        except OSError as exc:
-            raise DomainError("document_unavailable", "Registered context source is unavailable") from exc
-        lines = body.splitlines(keepends=True)
+        body, observed = self._opened(row, uow)
+        lines, headings = body.splitlines(keepends=True), _headings(body)
         start, end = args.get("start_line", 1) - 1, args.get("end_line", len(lines))
-        if "end_line" in args and args["end_line"] < args.get("start_line", 1):
-            raise DomainError("validation_error", "End line precedes start line")
-        headings = []
-        tokens = MarkdownIt("commonmark").parse(body)
-        for i, parsed in enumerate(tokens):
-            if parsed.type == "heading_open":
-                headings.append({"title": tokens[i + 1].content[:300], "line": parsed.map[0] + 1, "level": int(parsed.tag[1:])})
+        require("end_line" not in args or end > start, "End line precedes start line")
         if "heading" in args:
-            if "start_line" in args or "end_line" in args:
-                raise DomainError("validation_error", "Choose a heading or a line range")
-            matches = [i for i, heading in enumerate(headings) if heading["title"] == args["heading"]]
-            if len(matches) != 1:
-                raise DomainError("validation_error", "Heading must identify exactly one section; use lines for duplicate headings")
-            i = matches[0]
-            start = headings[i]["line"] - 1
-            end = next((heading["line"] - 1 for heading in headings[i + 1:] if heading["level"] <= headings[i]["level"]), len(lines))
-        if start < 0 or end < start or (start >= len(lines) and (start or lines)):
-            raise DomainError("validation_error", "Line range is outside the document")
+            require("start_line" not in args and "end_line" not in args, "Choose a heading or a line range")
+            named = [index for index, heading in enumerate(headings) if heading["title"] == args["heading"]]
+            require(len(named) == 1, "Heading must identify exactly one section; use lines for duplicate headings")
+            section, *later = headings[named[0]:]
+            start = section["line"] - 1
+            end = next((heading["line"] - 1 for heading in later if heading["level"] <= section["level"]), len(lines))
+        require(0 <= start <= end and (not start or start < len(lines)), "Line range is outside the document")
         selected = "".join(lines[start:end])
-        # The pages are bound to the body text itself, not to the file digest: the digest also covers the frontmatter that a filing
-        # completion rewrites, which must not invalidate a cursor into an unchanged body.
-        cursor_binding = canonical_hash([binding, hashlib.sha256(body.encode()).hexdigest(), start, end])
-        offset = untoken(args["cursor"], cursor_binding).get("offset") if args.get("cursor") else 0
-        if type(offset) is not int or not 0 <= offset <= len(selected):
-            raise DomainError("validation_error", "Invalid context read cursor")
-        part = selected[offset:offset + args.get("max_chars", 6000)].encode()[:24000].decode("utf-8", errors="ignore")
+        cursor_binding = canonical_hash([binding, sha256(body.encode()), start, end])
+        offset = offset_of(args.get("cursor"), cursor_binding, len(selected), "Invalid context read cursor")
+        part = selected[offset:offset + args.get("max_chars", 6000)].encode()[:24000].decode(errors="ignore")
         following = offset + len(part)
-        return {"document": self.present({**self.summary(row), "content_hash": digest,
-            "metadata_stale": digest != (row["content_hash"] or "").removeprefix("sha256:"), "body": part,
-            "start_line": start + selected.count("\n", 0, offset) + 1, "character_offset": offset,
-            "total_lines": len(lines),
-            "headings": [{**heading, "title": heading["title"][:120]} for heading in headings[:25]],
-            "headings_truncated": len(headings) > 25}, row, ctx, uow),
-            "next_cursor": token({"binding": cursor_binding, "offset": following}) if following < len(selected) else None,
-            "complete": following == len(selected)}
+        complete = following == len(selected)
+        return {"document": self.present({
+                    **self.summary(row), **observed, "body": part, "start_line": start + selected.count("\n", 0, offset) + 1,
+                    "character_offset": offset, "total_lines": len(lines),
+                    "headings": [{**heading, "title": heading["title"][:120]} for heading in headings[:25]],
+                    "headings_truncated": len(headings) > 25}, row, ctx, uow),
+                "next_cursor": None if complete else token({"binding": cursor_binding, "offset": following}), "complete": complete}

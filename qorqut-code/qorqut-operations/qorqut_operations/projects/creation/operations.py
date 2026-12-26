@@ -1,78 +1,54 @@
-"""Project creation: the configured Ordubashy creates one local project with an empty ``code`` folder and an empty ``work`` folder.
-
-The one Global operation ``project_create`` (the internal operation, route and table names keep ``project``) takes a name, an
-optional description (``summary``) and an optional folder slug. The only caller is the installation's configured, active
-Ordubashy holding ``coordinate_projects`` (plus the ordinary operation grant and policy). The installation owner, every other
-human or agent (including a worker with an old setup capability or an explicit allow) and every system program are refused at
-preparation, validation and application, and again on recovery: the owner asks Ordubashy. The owner is still the new project's
-owner member. Nothing here starts a session, a provider action or any provisioning."""
+from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
+
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PlanBuilder, TEXT, UUID, schema
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.application.plans import TEXT, UUID, PlanBuilder, schema
+from qorqut_operations.errors import require
+from qorqut_operations.documents.serialization import SLUG
 from .creation import Creation
 
-# The Global capability the operation descriptor requires. Holding it is necessary and never sufficient: the creator is
-# decided by the host-supplied ``creator_actor(uow, identity)`` on every phase.
 COORDINATION_CAPABILITY = "coordinate_projects"
-
-# The name is trimmed and bounded to 200 characters when the plan is prepared (surrounding whitespace is not counted).
-NAME = {"type": "string", "minLength": 1, "maxLength": 1000}
-SLUG = {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$"}
-# The project's Description: short, optional, and empty is allowed.
-SUMMARY = {"type": "string", "maxLength": 2000}
-PROJECT = schema({"id": {"type": "string"}, "slug": {"type": "string"}, "name": {"type": "string"}, "summary": {"type": "string"},
-                  "workspace_path": {"type": "string"}, "parent_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
-                 ["id", "slug", "name", "summary", "workspace_path"])
-OUTPUT = schema({"project": PROJECT, "project_id": {"type": "string"}, "slug": {"type": "string"}}, ["project", "project_id", "slug"])
 VERSION = 2
-DESCRIPTION = (
-    instruction_text('operations-create-a-new-project-an-empty-container-for'))
+STRING = {"type": "string"}
+PROJECT = schema({"id": STRING, "slug": STRING, "name": STRING, "summary": STRING, "workspace_path": STRING,
+                  "parent_id": {"anyOf": [STRING, {"type": "null"}]}}, ("id", "slug", "name", "summary", "workspace_path"))
 
 
 class ProjectCreationOperations:
-    """The ``project_create`` operation over explicit host facts; it reads no installation paths of its own.
+    """``operations_root`` and ``staging_root``, where folders are made before they are published, are directories of the host.
+    ``project_root(row)`` checks and returns the folder of a project with this ``slug`` and ``folder``, ``relative_path(path)`` is a path
+    relative to ``operations_root``, and ``projects_directory`` is the name of the projects directory. ``creator_actor(uow, identity)`` is
+    None for whoever may not create projects."""
 
-    ``operations_root`` is the installation's operations directory and ``staging_root`` its private project-folder staging
-    area; ``project_root(row)`` is the host's validating location function for a registered
-    project row (``{"slug": ...}``), ``relative_path(path)`` the operations-relative form of an absolute location, and
-    ``projects_directory`` the projects directory's name. The functions are called at each validation point, never cached.
-    ``creator_actor(uow, identity)`` returns the creator's role when ``identity`` is the one identity allowed to create
-    projects, else ``None``; it is required and is consulted afresh on every phase."""
-
-    def __init__(self, application, *, operations_root, staging_root, project_root, relative_path,
-                 projects_directory, creator_actor):
-        self.application = application
-        self.operations_root, self.staging_root = operations_root, staging_root
+    def __init__(self, application, *, operations_root, staging_root, project_root, relative_path, projects_directory, creator_actor):
+        self.application, self.operations_root, self.staging_root = application, operations_root, staging_root
         self.project_root, self.relative_path = project_root, relative_path
         self.projects_directory, self.creator_actor = projects_directory, creator_actor
         self.creation = Creation(self)
 
     def register(self, registry):
-        properties = {"name": NAME, "slug": SLUG, "summary": SUMMARY, "rationale": TEXT,
-                      "parent_project_id": {**UUID, "description": instruction_text('operations-the-active-parent-project-of-a-new-subproject')}}
-        registry.register(OperationDescriptor("project_create", schema(properties, ["name"]), OUTPUT, version=VERSION,
+        registry.register(OperationDescriptor(
+            "project_create", schema({
+                "name": {**STRING, "minLength": 1, "maxLength": 1000}, "slug": SLUG, "summary": {**STRING, "maxLength": 2000},
+                "rationale": TEXT,
+                "parent_project_id": {**UUID, "description": instruction_text("operations-the-active-parent-project-of-a-new-subproject")}},
+                ("name",)),
+            schema({"project": PROJECT, "project_id": STRING, "slug": STRING}, ("project", "project_id", "slug")), version=VERSION,
             scope_kinds=frozenset({"global"}), global_capability=COORDINATION_CAPABILITY, effect_kind="compound",
-            description=DESCRIPTION, prepare=self.prepare, apply=self.apply, validate_targets=self.validate))
+            description=instruction_text("operations-create-a-new-project-an-empty-container-for"), prepare=self.prepare, apply=self.apply,
+            validate_targets=self.validate))
         self.creation.register_targets()
 
     def access(self, ctx, uow):
-        """Refuse everyone but the configured, active Ordubashy; re-checked on every phase, including recovery.
-
-        There is no owner path, no forwarding and no direct-apply bypass: the identity is resolved from the installation's
-        configured Ordubashy and its stored active profile each time, never from the transport, a name or a role label."""
-        if ctx.project_id is not None:
-            raise DomainError("forbidden", "Project creation is a Global operation; do not select a project")
-        if ctx.principal_kind == "agent" and self.creator_actor(uow, ctx.principal_id) is not None:
-            return
-        raise DomainError("forbidden", "Only the configured Ordubashy can create projects; ask Ordubashy to create it")
+        """Holding the capability is not enough: only the configured Ordubashy creates projects, not even the owner."""
+        require(ctx.project_id is None, "Project creation is a Global operation; do not select a project", "forbidden")
+        require(ctx.principal_kind == "agent" and self.creator_actor(uow, ctx.principal_id) is not None,
+                "Only the configured Ordubashy can create projects; ask Ordubashy to create it", "forbidden")
 
     def prepare(self, ctx, args, opts, uow):
         self.access(ctx, uow)
-        builder = PlanBuilder(ctx, "project_create", args, "Project Create", namespace="global", affected_scope={"kind": "global"},
-                              version=VERSION)
-        return self.creation.prepare(builder, args, uow)
+        return self.creation.prepare(PlanBuilder(ctx, "project_create", args, "Project Create", version=VERSION), args, uow)
 
     def validate(self, ctx, plan, uow):
         self.access(ctx, uow)
@@ -81,4 +57,3 @@ class ProjectCreationOperations:
     def apply(self, ctx, plan, uow):
         self.access(ctx, uow)
         return self.creation.apply(ctx, plan, uow)
-

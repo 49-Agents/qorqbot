@@ -1,5 +1,3 @@
-"""Internal repositories over the assembly's table catalog, with scoped keys and revision CAS."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -14,153 +12,133 @@ UNSET = object()
 def decode_row(row) -> dict[str, Any] | None:
     if row is None:
         return None
-    return {key: json.loads(value) if key.endswith("_json") and value is not None else value
-            for key, value in dict(row).items() if key != "scope_key"}
+    return {name: json.loads(value) if value is not None and name.endswith("_json") else value
+            for name, value in dict(row).items() if name != "scope_key"}
+
+
+def _conflict(current=None):
+    return DomainError("revision_conflict", "Resource changed", current_revision=current)
+
+
+def _where(values):
+    condition = " AND ".join(f'"{name}" IS NULL' if value is None else f'"{name}" = ?' for name, value in values.items())
+    return condition or "1", [value for value in values.values() if value is not None]
 
 
 class Repository:
     def __init__(self, uow, table: str, project_id=UNSET):
-        tables = uow.database.assembly.tables
-        if table not in tables:
+        assembly = uow.database.assembly
+        if table not in assembly.tables:
             raise ValueError("Unknown repository")
-        self.uow, self.table, self.spec = uow, table, tables[table]
+        self.uow, self.table, self.spec = uow, table, assembly.tables[table]
         self.columns = uow.database.columns(table)
-        inherited = uow.project_id
-        if project_id is UNSET:
-            project_id = inherited
-        if self.spec.scope_column and inherited is not UNSET and project_id != inherited:
-            raise DomainError("forbidden", "Repository scope cannot differ from invocation scope")
-        if self.spec.scope_column and project_id is UNSET:
-            raise DomainError("scope_required", "A scoped repository requires an explicit project namespace")
-        self.project_id = project_id
+        self.project_id = uow.project_id if project_id is UNSET else project_id
+        self._own_keys = [name for name in self.spec.keys if name != self.spec.scope_column]
+        if self.spec.scope_column:
+            if uow.project_id is not UNSET and self.project_id != uow.project_id:
+                raise DomainError("forbidden", "Repository scope cannot differ from invocation scope")
+            if self.project_id is UNSET:
+                raise DomainError("scope_required", "A scoped repository requires an explicit project namespace")
 
-    def _values(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        values = dict(values)
-        if set(values) - self.columns:
-            raise ValueError(f"Unknown fields for {self.table}: {sorted(set(values) - self.columns)}")
-        for key, value in values.items():
-            if key.endswith("_json") and value is not None:
-                values[key] = canonical_bytes(json.loads(value) if isinstance(value, str) else value).decode("utf-8")
+    def _encoded(self, values):
+        if unknown := values.keys() - self.columns:
+            raise ValueError(f"Unknown fields for {self.table}: {sorted(unknown)}")
+        return {name: value if value is None or not name.endswith("_json")
+                else canonical_bytes(json.loads(value) if isinstance(value, str) else value).decode()
+                for name, value in values.items()}
+
+    def _scoped(self, values):
+        values = dict(values or {})
+        if values.keys() - self.columns:
+            raise ValueError("Unknown filter field")
+        if scope := self.spec.scope_column:
+            if values.setdefault(scope, self.project_id) != self.project_id:
+                raise DomainError("forbidden", "Resource is outside the repository scope")
         return values
 
-    def _scope(self, filters=None) -> dict[str, Any]:
-        result = dict(filters or {})
-        if set(result) - self.columns:
-            raise ValueError("Unknown filter field")
-        if self.spec.scope_column:
-            key = self.spec.scope_column
-            if key in result and result[key] != self.project_id:
-                raise DomainError("forbidden", "Resource is outside the repository scope")
-            result[key] = self.project_id
-        return result
-
-    @staticmethod
-    def _where(values):
-        parts, parameters = [], []
-        for key, value in values.items():
-            if value is None:
-                parts.append(f'"{key}" IS NULL')
-            else:
-                parts.append(f'"{key}" = ?')
-                parameters.append(value)
-        return " AND ".join(parts) or "1", parameters
-
-    def _key(self, key) -> dict[str, Any]:
-        keys = tuple(k for k in self.spec.keys if k != self.spec.scope_column)
+    def _key(self, key):
+        names = tuple(self._own_keys)
         if isinstance(key, Mapping):
-            result = dict(key)
-            if set(result) != set(keys):
-                raise ValueError(f"Key requires exactly {keys}")
-        elif len(keys) == 1:
-            result = {keys[0]: key}
-        elif isinstance(key, tuple) and len(key) == len(keys):
-            result = dict(zip(keys, key))
-        else:
-            raise ValueError(f"Composite key requires {keys}")
-        return self._scope(result)
+            if key.keys() != set(names):
+                raise ValueError(f"Key requires exactly {names}")
+            return self._scoped(key)
+        if len(names) == 1:
+            key = (key,)
+        elif not isinstance(key, tuple) or len(key) != len(names):
+            raise ValueError(f"Composite key requires {names}")
+        return self._scoped(zip(names, key))
 
     def get(self, key, *, required: bool = False):
-        where, params = self._where(self._key(key))
-        row = decode_row(self.uow.connection.execute(f'SELECT * FROM "{self.table}" WHERE {where}', params).fetchone())
+        condition, parameters = _where(self._key(key))
+        row = self.uow.connection.execute(f'SELECT * FROM "{self.table}" WHERE {condition}', parameters).fetchone()
         if row is None and required:
             raise DomainError("not_found", "Resource does not exist")
-        return row
+        return decode_row(row)
 
     def list(self, *, filters=None, limit: int = 50, order_by=(), descending: bool = False):
-        if type(limit) is not int or not 1 <= limit <= 200:
+        if type(limit) is not int or not 0 < limit <= 200:
             raise DomainError("validation_error", "List limit must be between 1 and 200")
-        order_by = tuple(order_by) or tuple(k for k in ("created_at", *self.spec.keys) if k in self.columns)
-        if any(key not in self.columns for key in order_by):
+        order = tuple(order_by) or [name for name in ("created_at", *self.spec.keys) if name in self.columns]
+        if not self.columns.issuperset(order):
             raise ValueError("Unknown ordering column")
-        where, params = self._where(self._scope(filters))
-        direction = " DESC" if descending else " ASC"
-        order = ", ".join(f'"{key}"{direction}' for key in order_by)
+        condition, parameters = _where(self._scoped(filters))
+        ordering = ", ".join(f'"{name}" {"DESC" if descending else "ASC"}' for name in order)
         rows = self.uow.connection.execute(
-            f'SELECT * FROM "{self.table}" WHERE {where} ORDER BY {order} LIMIT ?', [*params, limit])
+            f'SELECT * FROM "{self.table}" WHERE {condition} ORDER BY {ordering} LIMIT ?', (*parameters, limit))
         return [decode_row(row) for row in rows]
 
     def insert(self, values: Mapping[str, Any]):
         self.uow.require_write()
-        values = self._scope(values)
         now = utc_now()
-        for key in ("created_at", "updated_at"):
-            if key in self.columns:
-                values.setdefault(key, now)
+        defaults = {name: now for name in ("created_at", "updated_at") if name in self.columns}
         if self.spec.revision_column:
-            values.setdefault(self.spec.revision_column, 1)
-        encoded = self._values(values)
-        columns = ", ".join(f'"{key}"' for key in encoded)
-        marks = ", ".join("?" for _ in encoded)
-        self.uow.connection.execute(f'INSERT INTO "{self.table}" ({columns}) VALUES ({marks})', list(encoded.values()))
-        key = {k: values[k] for k in self.spec.keys if k != self.spec.scope_column}
-        return self.get(key, required=True)
+            defaults[self.spec.revision_column] = 1
+        row = self._encoded({**defaults, **self._scoped(values)})
+        columns = ", ".join(f'"{name}"' for name in row)
+        self.uow.connection.execute(f'INSERT INTO "{self.table}" ({columns}) VALUES ({", ".join("?" * len(row))})', [*row.values()])
+        return self.get({name: row[name] for name in self._own_keys}, required=True)
 
-    def update(self, key, changes: Mapping[str, Any], *, expected_revision: int | None = None, force_revision=False):
+    def _current(self, key, expected_revision):
+        current, filters, revision = self.get(key, required=True), self._key(key), self.spec.revision_column
+        if revision:
+            if type(expected_revision) is not int or expected_revision < 1:
+                raise DomainError("validation_error", "expected_revision is required")
+            if current[revision] != expected_revision:
+                raise _conflict(current[revision])
+            filters[revision] = expected_revision
+        return current, filters
+
+    def _require_mutable(self):
         self.uow.require_write()
         if not self.spec.mutable:
             raise DomainError("immutable_record", "This record is append-only")
-        blocked = (set(self.spec.keys) | {"created_at", "created_by", self.spec.scope_column, self.spec.revision_column}
-                   | self.uow.database.assembly.immutable_fields.get(self.table, frozenset()))
-        if set(changes) & blocked:
-            raise DomainError("validation_error", "Immutable identity, scope, or revision fields cannot be updated")
-        changes = self._values(changes)
-        current = self.get(key, required=True)
+
+    def _change(self, statement, parameters, filters):
+        condition, more = _where(filters)
+        if self.uow.connection.execute(f"{statement} WHERE {condition}", [*parameters, *more]).rowcount != 1:
+            raise _conflict()
+
+    def update(self, key, changes: Mapping[str, Any], *, expected_revision: int | None = None, force_revision=False):
+        """Leaves a row that would not change as it is, unless ``force_revision`` still advances its revision."""
+        self._require_mutable()
         revision = self.spec.revision_column
-        if revision and (type(expected_revision) is not int or expected_revision < 1):
-            raise DomainError("validation_error", "expected_revision is required")
-        if revision and current[revision] != expected_revision:
-            raise DomainError("revision_conflict", "Resource changed", current_revision=current[revision])
-        normalized = self._values({name: current[name] for name in changes})
-        if normalized == changes and not (force_revision and revision):
+        fixed = {*self.spec.keys, "created_at", "created_by", self.spec.scope_column, revision}
+        if changes.keys() & (fixed | self.uow.database.assembly.immutable_fields.get(self.table, frozenset())):
+            raise DomainError("validation_error", "Immutable identity, scope, or revision fields cannot be updated")
+        changes = self._encoded(changes)
+        current, filters = self._current(key, expected_revision)
+        if changes == self._encoded({name: current[name] for name in changes}) and not (force_revision and revision):
             return current
         if "updated_at" in self.columns:
             changes["updated_at"] = utc_now()
         if revision:
             changes[revision] = expected_revision + 1
-        filters = self._key(key)
-        if revision:
-            filters[revision] = expected_revision
-        where, params = self._where(filters)
-        sets = ", ".join(f'"{name}" = ?' for name in changes)
-        cursor = self.uow.connection.execute(f'UPDATE "{self.table}" SET {sets} WHERE {where}', [*changes.values(), *params])
-        if cursor.rowcount != 1:
-            raise DomainError("revision_conflict", "Resource changed")
+        assignments = ", ".join(f'"{name}" = ?' for name in changes)
+        self._change(f'UPDATE "{self.table}" SET {assignments}', changes.values(), filters)
         return self.get(key, required=True)
 
     def delete(self, key, *, expected_revision: int | None = None):
-        self.uow.require_write()
-        if not self.spec.mutable:
-            raise DomainError("immutable_record", "This record is append-only")
-        current = self.get(key, required=True)
-        filters = self._key(key)
-        revision = self.spec.revision_column
-        if revision:
-            if type(expected_revision) is not int or expected_revision < 1:
-                raise DomainError("validation_error", "expected_revision is required")
-            if current[revision] != expected_revision:
-                raise DomainError("revision_conflict", "Resource changed", current_revision=current[revision])
-            filters[revision] = expected_revision
-        where, params = self._where(filters)
-        if self.uow.connection.execute(f'DELETE FROM "{self.table}" WHERE {where}', params).rowcount != 1:
-            raise DomainError("revision_conflict", "Resource changed")
+        self._require_mutable()
+        current, filters = self._current(key, expected_revision)
+        self._change(f'DELETE FROM "{self.table}"', (), filters)
         return current

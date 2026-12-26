@@ -307,7 +307,7 @@ class ReuseTests(Fixture):
         store = self.layer._ctx.store
         self.resolve()
         before = store.data_version()
-        store._version_conn.close()  # the next read fails on the closed connection
+        store._watch.conn.close()  # the next read fails on the closed connection
         self.assertIsNone(store.data_version())
         after = store.data_version()
         self.assertNotEqual(before[0], after[0])
