@@ -1678,6 +1678,7 @@ function sgCreateView(options) {
       const icon = s.operation_name === 'expert_message_send' ? aicon('zap', 'currentColor', 17)
         : sgIsEmail(s) ? aicon('mail', 'currentColor', 17)
         : ['preference_set', 'skill_rule_set'].includes(s.operation_name) ? aicon('brain', 'currentColor', 17)
+        : s.operation_name?.startsWith('calendar_event_') ? T_VIEW_ICON.calendar
         : SG_MESSAGE_RENDERERS.get(s.operation_name)?.message || /message/.test(s.operation_name) ? RW_CHAT_ICON : T_VIEW_ICON.signoffs;
       part('rowtitle').innerHTML = `<span class="sg-reference-icon" aria-hidden="true">${icon}</span><span>${esc(heading)}</span>`;
     }

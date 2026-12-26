@@ -50,7 +50,7 @@ const attentionQueue = (() => {
     if (request === recoveryGeneration) paintSignoffs();
   }
 
-  const KINDS = {approval: ['Signoffs', 'Signoff'], request: ['Requests', 'Request'], preference: ['Preferences', 'Preference'],
+  const KINDS = {approval: ['Signoffs', 'Signoff'], calendar: ['Calendar events', 'Calendar event'], request: ['Requests', 'Request'], preference: ['Preferences', 'Preference'],
     browser: ['Browser actions', 'Browser action'], message: ['Messages', 'Message'], email: ['Emails', 'Email'], learning: ['Learning', 'Learning'],
     read: ['To read', 'To read'], question: ['Questions', 'Question'], session: ['Sessions', 'Session'], reminders: ['Reminders']};
   const groupKinds = Object.keys(KINDS).filter(kind => kind !== 'reminders');
@@ -180,7 +180,7 @@ const attentionQueue = (() => {
     paintSignoffs();
   }
 
-  const recipientKinds = ['message', 'email'], rowOperations = new Set(['sessions_start', 'schedules_session_set']);
+  const recipientKinds = ['message', 'email'], previewKinds = ['approval', 'preference', 'calendar'], rowOperations = new Set(['sessions_start', 'schedules_session_set']);
   const oneLine = v => typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
   const namesOf = v => [].concat(v || []).map(x => oneLine(x?.filename || x?.name || x)).filter(Boolean);
   const labelled = (name, values) => values.length ? `${name}: ${values.join(', ')}` : '';
@@ -206,7 +206,7 @@ const attentionQueue = (() => {
     const fields = new Map((preview.changes || []).filter(c => c?.kind === 'structured' && c.resource?.resource_type !== 'jobs')
       .flatMap(c => c.fields || []).map(f => [f.path, f.after]));
     // only here: a preview that can't be read gets no Approve button
-    if (kind === 'approval' || kind === 'preference')
+    if (previewKinds.includes(kind))
       return {...facts, hover: hoverText(preview.rationale), ok: typeof sgCompletePreview === 'function' && sgCompletePreview(s)};
     if (rowOperations.has(operation)) {
       const tasks = namesOf(fields.get('tasks') ?? fields.get('task')).map(task => task.replace(/^\S+ · /, ''));
@@ -250,7 +250,7 @@ const attentionQueue = (() => {
     return slug ? `/project/${encodeURIComponent(slug)}/signoffs` : null;
   }
   const rowReads = (kind, s) => s.category !== 'input_request'
-    && (kind === 'approval' || kind === 'preference' || recipientKinds.includes(kind) || rowOperations.has(s.operation_name));
+    && (previewKinds.includes(kind) || recipientKinds.includes(kind) || rowOperations.has(s.operation_name));
   // previews are read once per version, at most four at a time
   function fetchFacts({group, host}) {
     if (typeof sgReadSignoff !== 'function') return;
@@ -510,6 +510,8 @@ const attentionQueue = (() => {
     request:'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
     learning: 'M2 9l10-5 10 5-10 5L2 9ZM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5M22 9v6',
     preference: 'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.6 6.5a3 3 0 0 0 .4-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
+    // the same drawing as the Calendar launcher (T_VIEW_ICON.calendar)
+    calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM16 3v4M8 3v4M3 11h18M8 15h2M14 15h2',
     session: 'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
   };
   const isDeltaProposal = s => typeof s?.request_key === 'string' && s.request_key.startsWith('agentic-delta-proposal:');
@@ -525,6 +527,7 @@ const attentionQueue = (() => {
     const renderer = () => window.signoffMessageRenderer?.(s.operation_name), operation = s.operation_name || '';
     return toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s)
       : preferenceOperations.has(operation) ? 'preference'
+      : operation.startsWith('calendar_event_') ? 'calendar'
       : renderer()?.email || /^(account_email_|email_)(send|reply|forward)$/.test(operation) || ['email.send', 'email.batch'].includes(s.platform?.submission?.tool) ? 'email'
       : messageOperations.has(operation) || renderer()?.message ? 'message'
       : sessionOperations.has(operation) ? 'session' : 'approval';
