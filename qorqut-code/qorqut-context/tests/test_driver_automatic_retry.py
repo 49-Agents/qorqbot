@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import unittest
 
 from qorqut_context import Context, Pipeline
-from qorqut_context.integration.driver import ContextQueueDriver
+from qorqut_context.integration.driver import LATER_RETRY_DELAYS, ContextQueueDriver
 from qorqut_context.integration.filing import FilingOutcomes
 from qorqut_context.integration.queue import transitions
 from qorqut_context.integration.queue.operations import decide
@@ -88,10 +88,10 @@ class DriverRetryTests(unittest.TestCase):
         first = self.context.snapshot()
         self.assertIs(self.context.snapshot(), first)
         self.assertIs(self.context.snapshot(first.revision), first)
-    def make_driver(self, delays=(60, 300, 900)):
+    def make_driver(self, delays=(60, 300, 900), later=()):
         return ContextQueueDriver(self.db, self.context, self.pipeline, driver_id=self.driver_id, outcomes=FilingOutcomes(),
                                   programs=NS(get=lambda _: None), coordinator=lambda uow: self.coordinator,
-                                  retry_delays=delays, clock=self.clock)
+                                  retry_delays=delays, later_retry_delays=later, clock=self.clock)
 
     # -- helpers ----------------------------------------------------------------------------------------------------
 
@@ -122,10 +122,10 @@ class DriverRetryTests(unittest.TestCase):
         with self.db.read() as uow:
             return transitions.get(uow, driver_id=self.driver_id, input_id=input_id)
 
-    def notices(self, input_id):
+    def notices(self, input_id, event_type="context.input_blocked"):
         with self.db.read() as uow:
-            return uow.connection.execute("SELECT COUNT(*) FROM inbox_events WHERE event_type='context.input_blocked' "
-                                          "AND source_id=?", (input_id,)).fetchone()[0]
+            return uow.connection.execute("SELECT COUNT(*) FROM inbox_events WHERE event_type=? AND source_id=?",
+                                          (event_type, input_id)).fetchone()[0]
 
     def step(self, status=None):
         result = self.driver.process_next()
@@ -186,6 +186,78 @@ class DriverRetryTests(unittest.TestCase):
         self.assertNotIn("automatic_retry", stored["error"])
         self.assertEqual(["queue", "retry", "retry", "retry"], [attempt["cause"] for attempt in stored["attempts"]])
         self.assertEqual(1, self.notices(first))
+
+    # -- later retries, once the input has stepped aside -------------------------------------------------------------
+
+    def fail_first_retries(self, input_id):
+        for wait in (60, 300, 900):
+            self.assertNotIn("aside", self.step("input_blocked")["automatic_retry"])
+            self.assertEqual("waiting", self.step()["status"])
+            self.clock.advance(wait)
+        aside = self.step("input_blocked")["automatic_retry"]
+        self.assertEqual((4, True), (aside["retry"], aside["aside"]))
+
+    def test_an_outage_of_hours_clears_itself_without_a_notice_and_without_holding_other_sources(self):
+        self.driver = self.make_driver(later=LATER_RETRY_DELAYS)
+        first = self.submit("foundation/notes/a.md")
+        second = self.submit("foundation/notes/a.md", "edit", "Changed note text.\n")
+        self.runner.failing.add("foundation/notes/a.md")
+        self.fail_first_retries(first)
+        other = self.submit("foundation/notes/b.md")
+        self.step("published")
+        self.assertEqual("published", self.get(other)["state"])
+        self.assertEqual("blocked", self.step()["status"])       # the later input of that source waits
+        for _ in range(2):
+            self.clock.advance(3599)
+            self.assertEqual("blocked", self.step()["status"])
+            self.clock.advance(1)
+            self.step("input_blocked")
+        self.driver = self.make_driver(later=LATER_RETRY_DELAYS)  # the plan survives a restart
+        self.runner.failing.clear()
+        self.clock.advance(3600)
+        self.step("published")
+        self.step("published")
+        self.assertEqual(["published"] * 2, [self.get(i)["state"] for i in (first, second)])
+        self.assertEqual((0, 0), (self.notices(first), self.notices(first, "context.input_unblocked")))
+
+    def test_the_coordinator_is_told_once_when_the_hourly_retries_end_and_again_when_it_publishes(self):
+        self.driver = self.make_driver(later=(3600, 3600, 86400))
+        first = self.submit("foundation/notes/a.md")
+        self.runner.failing.add("foundation/notes/a.md")
+        self.fail_first_retries(first)
+        for hour in (1, 2):
+            self.assertEqual(0, self.notices(first), hour)
+            self.clock.advance(3600)
+            self.step("input_blocked")
+        self.assertEqual(1, self.notices(first))
+        self.clock.advance(3600)
+        self.assertEqual("blocked", self.step()["status"])        # from here once a day
+        for _ in range(2):
+            self.clock.advance(86400)
+            self.step("input_blocked")
+        self.assertEqual(1, self.notices(first))
+        self.control(first, "retry")                              # whoever asks for a retry hears that it failed
+        self.step("input_blocked")
+        self.assertEqual(2, self.notices(first))
+        self.runner.failing.clear()
+        self.clock.advance(86400)
+        self.step("published")
+        self.assertEqual((2, 1), (self.notices(first), self.notices(first, "context.input_unblocked")))
+
+    def test_a_due_later_retry_never_comes_between_a_holding_input_and_its_own_retry(self):
+        self.driver = self.make_driver(delays=(60,), later=(30,))
+        first = self.submit("foundation/notes/a.md")
+        self.runner.failing.update({"foundation/notes/a.md", "foundation/notes/b.md"})
+        self.step("input_blocked")
+        self.clock.advance(60)
+        self.assertTrue(self.step("input_blocked")["automatic_retry"]["aside"])
+        holding = self.submit("foundation/notes/b.md")
+        self.step("input_blocked")
+        self.clock.advance(40)
+        self.assertEqual(("waiting", holding), tuple(self.step()[key] for key in ("status", "input_id")))
+        self.clock.advance(20)
+        self.assertEqual(holding, self.step("input_blocked")["input_id"])
+        self.assertEqual(first, self.step("input_blocked")["input_id"])
 
     def test_a_later_input_for_the_same_source_waits_behind_the_blocked_one(self):
         self.driver = self.make_driver(delays=())

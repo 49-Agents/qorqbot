@@ -33,6 +33,15 @@ class RunnerError(ContextError):
     pass
 
 
+def model_error(client: str, reason: object) -> RunnerError:
+    """A model error with the client's own first line of explanation, for example a usage limit and when it resets, so the
+    reader does not have to guess. Anything shaped like a key (a long word with a digit) is taken out; the whole record stays
+    in the private diagnostics."""
+    lines = reason.strip().splitlines() if isinstance(reason, str) else []
+    said = re.sub(r"(?<!\S)(?=\S*\d)\S{16,}", "[removed]", lines[0])[:120] if lines else ""
+    return RunnerError(f"{client} reported a model error{': ' + said if said else ''}; see private diagnostics")
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     executable: str = "codex"
@@ -385,7 +394,8 @@ class AppServerRunner:
             elif method == "error":
                 log.write({"type": "model_error", "params": params})
                 if not params.get("willRetry", False):
-                    raise RunnerError("App-server reported a model error; see private diagnostics")
+                    error = params.get("error")
+                    raise model_error("App-server", error.get("message") if isinstance(error, dict) else None)
 
         def request(method, params):
             nonlocal serial
