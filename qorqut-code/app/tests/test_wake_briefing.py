@@ -11,7 +11,7 @@ from unittest import mock
 
 from qorqut.agents import resolver as resolver_module
 from qorqut.agents.roles import ORDUBASHY_ROLE
-from qorqut.managed_runtime.manager import CLOSED_VIEW, ManagedRuntime
+from qorqut.managed_runtime.manager import CLOSED_VIEW, ManagedError, ManagedRuntime
 from qorqut.native_chat import briefing, store
 from qorqut.native_chat.contracts import TYPE_TELEGRAM
 from qorqut.native_chat.opener import SessionOpener, WAKE_TEXT
@@ -162,6 +162,23 @@ class WakeBriefingTests(WakeCase):
         self.assertTrue(self.managed.first[0][1].startswith(WAKE_TEXT + '\n\n<qorqut-startup-briefing>'))
         self.assertIn('Pay creators', self.managed.first[0][1])
 
+    def bound(self):
+        return self.db.connection.execute('SELECT id FROM native_sessions WHERE ended_at IS NULL').fetchone()[0]
+
+    def test_a_wake_of_a_session_that_is_live_before_its_first_message_delivers_and_records_the_briefing(self):
+        self.resumed, self.session_id = False, FRESH_CONVERSATION
+        self.managed.on_open, self.managed.on_first = self.bring_up, None
+        text = self.wake()
+        self.assertTrue(text.startswith(WAKE_TEXT + '\n\n<qorqut-startup-briefing>'))
+        self.assertEqual(self.runtime.resolver.opened, [(AGENT, self.bound(), text)])
+
+    def test_an_open_whose_text_did_not_go_out_is_refused_and_records_nothing(self):
+        self.managed.on_open, self.managed.on_first = self.bring_up, None
+        self.managed.first_error = ManagedError('host_rejected', 'The session did not take the message')
+        with self.assertRaises(DomainError):
+            self.opener.open(self.profile(), WAKE_TEXT, 'open-refused-0001', new_conversation=True, notice=True)
+        self.assertEqual(self.runtime.resolver.opened, [])
+
     def test_a_60000_character_coordinator_briefing_is_delivered_whole_and_81000_is_replaced(self):
         self.assertEqual(briefing.CHARACTERS, 80_000)
         self.runtime.resolver.role_id = ORDUBASHY_ROLE
@@ -195,9 +212,11 @@ class WakeBriefingTests(WakeCase):
         fresh = self.opener.replace(self.profile(), CONVERSATION, lambda: '<qorqut-handoff>\nhandoff\n</qorqut-handoff>',
                                     'compaction:row-1')
         self.assertEqual(fresh, FRESH_CONVERSATION)
-        sent = self.managed.first[0][1]
+        sent, = [text for _, text, _ in self.managed.first]
         self.assertTrue(sent.startswith('<qorqut-handoff>\nhandoff\n</qorqut-handoff>\n\n<qorqut-startup-briefing>'))
         self.assertIn('Pay creators', sent)
+        # The session was live before anything was sent to it: what it was told is still recorded, once.
+        self.assertEqual(self.runtime.resolver.opened, [(AGENT, self.bound(), sent)])
 
     def test_telegram_wake_carries_no_briefing_on_resume_and_carries_briefing_on_new_conversation(self):
         request = self.request(TYPE_TELEGRAM, key='tg-resumed-0001', text='Owner message')

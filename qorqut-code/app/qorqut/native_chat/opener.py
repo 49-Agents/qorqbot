@@ -1,8 +1,9 @@
 """The one opener of a managed agent's session, for every input source.
 
 An agent is off (``desired_state`` stopped: only the owner or Ordubashy's start opens it), or on, and asleep while no host
-runs. A session binds only after its client took a first message: the owner's message is its own, every other source sends a
-notice and delivers its input by its own claim afterwards, so nothing is lost with a failed open or delivered twice.
+runs. An opened session is sent a first message, since it may not bind without one, and may bind before it: the owner's
+message is its own, every other source sends a notice and delivers its input by its own claim afterwards, so nothing is lost
+with a failed open or delivered twice.
 """
 
 from __future__ import annotations
@@ -356,12 +357,9 @@ class SessionOpener:
             yield running
 
     def _bound_and_sent(self, profile, text, key, new_conversation, **options) -> str:
-        agent_id, total = profile["agent_id"], self._limits()[0]
-        deadline = self._clock() + total
-        binding = self._bound(profile, text, key, new_conversation, deadline, total, **options)
-        # A session that was bound already did not get the text; the host keeps one copy of a message uuid.
-        self.managed.send_first(agent_id, text, self.managed.first_message_uuid(agent_id, key, text), deadline)
-        return binding
+        """``_bound``, giving ``text`` to a session that runs already, too."""
+        total = self._limits()[0]
+        return self._bound(profile, text, key, new_conversation, self._clock() + total, total, to_running=True, **options)
 
     @_counted("replacement")
     def replace(self, profile: dict, closing: str | None, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
@@ -421,11 +419,13 @@ class SessionOpener:
     # ----- the open itself
 
     def _bound(self, profile, text, key, new_conversation, deadline, total, *, handoff=False, owner_open=False,
-               briefed=False) -> str:
+               briefed=False, to_running=False) -> str:
         """The binding id of the live session, opened with ``text`` as its first message when there is none. ``briefed`` adds the
-        startup briefing to a new conversation."""
+        startup briefing to a new conversation; ``to_running`` gives ``text`` to a session that runs already, too."""
         agent_id, found = profile["agent_id"], self._live(profile)
         if found is not None:
+            if to_running:
+                self.managed.send_first(agent_id, text, self.managed.first_message_uuid(agent_id, key, text), deadline)
             return found
         starting = DomainError("session_starting", "The handoff is still opening this conversation", retryable=True)
         if not handoff:
@@ -449,6 +449,11 @@ class SessionOpener:
                 text = self._with_briefing(text, agent_id)
             delivered = text is None  # nothing to hand over
             message_uuid = None if delivered else self.managed.first_message_uuid(agent_id, key, text)
+            # A session started here can be live without any message, so it is sent its text before anyone looks for it or is
+            # woken for it. One that ran already is sent it only while it is not live, unless ``to_running``.
+            if not delivered and (to_running or opened.get("started")):
+                self.managed.send_first(agent_id, text, message_uuid, deadline)
+                delivered = True
             while True:
                 self._wake_backend()
                 try:

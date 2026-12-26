@@ -169,6 +169,12 @@ class OpenerUnitTests(WakeCase):
             '<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
             'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'])
 
+    def test_an_opened_session_that_is_live_before_its_first_message_is_still_sent_it_once(self):
+        """A helper's brief: nothing else would ever send it."""
+        self.owner_row()      # the session is live as soon as its host is up
+        self.opener.open(self.profile(), "the brief", "key-brief-000001")
+        self.assertEqual([text for _, text, _ in self.managed.first], ["the brief"])
+
     def test_a_wake_of_an_open_agent_opens_nothing(self):
         self.open()
         self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")
