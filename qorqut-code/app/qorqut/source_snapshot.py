@@ -1,14 +1,5 @@
-"""Pure format-1 export integrity contract, shared by export, prepare and import.
-
-This is a byte snapshot, not a signature or a working-tree cleanliness assertion.
-No provider or host runtime imports are permitted here.
-
-Every folder the walk enters is held open where the standard library can open one: that handle is the folder that was
-checked, so a folder swapped for a link while the walk is inside it cannot be read through. A system whose C runtime
-opens files only (Windows) has no folder handle, and its walk reads each folder by its path instead: the folder is
-read before and after it is listed, refused there when it is a link or a junction, and refused when its identity
-changed in between. A folder swapped away and back during its own listing is the one thing that walk cannot see.
-"""
+# Standard library only: release tools run this file by its path.
+# A walk "node" is a folder descriptor, or a Path where folders cannot be opened (Windows).
 from __future__ import annotations
 
 import errno
@@ -23,9 +14,8 @@ MAX_MANIFEST = 4 * 1024 * 1024
 MAX_FILE = 128 * 1024 * 1024
 MAX_FILES = 100_000
 MAX_TOTAL = 2 * 1024 * 1024 * 1024
-
-# Opening a folder is what keeps the walk on the folder it checked. A system whose os module has no flag for that
-# cannot open a folder at all, and its walk reads each folder by its path instead.
+_MANIFEST = "SOURCE-MANIFEST.json"
+_HEX_LENGTHS = {"commit": 40, "tree": 40, "snapshot_sha256": 64}
 _FOLDER_FLAG = getattr(os, "O_DIRECTORY", 0)
 
 
@@ -47,74 +37,55 @@ def unique_object(pairs):
 
 
 def relative(value):
-    if (not isinstance(value, str) or not value or "\\" in value or any(ord(c) < 32 for c in value)
-            or any(p in {"", ".", ".."} or p.lower() == ".git" for p in value.split("/"))):
+    if (not isinstance(value, str) or re.search(r"[\x00-\x1f\\]", value)
+            or any(part in ("", ".", "..") or part.lower() == ".git" for part in value.split("/"))):
         raise SnapshotError("Unsafe export path: " + repr(value))
     return value
 
 
 def _is_link(info):
-    """Whether a stat result describes a link rather than what it points at.
-
-    Windows has directory junctions beside symbolic links and its stat calls both reparse points; where the field or
-    the flag does not exist the result reads no more than ``S_ISLNK``."""
+    # Windows junctions are reparse points, not symbolic links.
     return bool(stat.S_ISLNK(info.st_mode)
                 or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
+def _os_error(code, path):
+    return OSError(code, os.strerror(code), str(path))  # the subclass follows the code
+
+
 def _inside(node, name):
-    """A name and the folder it is read in: the folder's handle where the walk holds one, else the folder's path."""
+    """(path, folder descriptor) under which the system calls find name in node."""
     return (name, node) if isinstance(node, int) else (Path(node) / name, None)
 
 
 def _folder_identity(path):
-    """The identity of the real folder at ``path``, read through a link or a junction when one is there."""
     info = os.lstat(path)
     if _is_link(info):
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        raise _os_error(errno.ELOOP, path)
     if not stat.S_ISDIR(info.st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))
+        raise _os_error(errno.ENOTDIR, path)
     return info
 
 
 def _names_in(node):
-    """The names in the folder the walk is in, checked before and after a folder that is read by its path."""
     if isinstance(node, int):
         return sorted(os.listdir(node))
     before = _folder_identity(node)
     names = sorted(os.listdir(node))
-    after = _folder_identity(node)
-    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+    if not os.path.samestat(before, _folder_identity(node)):
         raise SnapshotError("Export folder changed while it was read: " + str(node))
     return names
 
 
-def _entry_info(node, name):
-    """The identity and kind of one entry, without following a final link."""
-    path, folder = _inside(node, name)
-    return os.stat(path, dir_fd=folder, follow_symlinks=False)
-
-
-def _link_target(node, name):
-    """What the link called ``name`` in the walk's folder points at, exactly as the system writes it."""
-    path, folder = _inside(node, name)
-    return os.readlink(path, dir_fd=folder)
-
-
 def _open_checked(path, folder, flags):
-    """Open a file whose final name is never a link, with the checks of every system.
-
-    The systems that have the no-follow flag refuse a link inside the open itself. Every system also reads the name
-    first and then requires the opened file to be the very file it read, so a link at the name, and a file swapped in
-    between the two reads, are refused as well."""
+    """Open a file that is no link, also where the system has no flag that refuses one."""
     before = os.stat(path, dir_fd=folder, follow_symlinks=False)
     if _is_link(before):
-        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        raise _os_error(errno.ELOOP, path)
     descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), dir_fd=folder)
     try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        if not os.path.samestat(os.fstat(descriptor), before):
+            raise _os_error(errno.ELOOP, path)
     except BaseException:
         os.close(descriptor)
         raise
@@ -122,7 +93,6 @@ def _open_checked(path, folder, flags):
 
 
 def _open_child(node, name):
-    """Enter the folder called ``name``, so that the walk stays on the folder that was checked."""
     path, folder = _inside(node, name)
     if not _FOLDER_FLAG:
         _folder_identity(path)
@@ -131,129 +101,126 @@ def _open_child(node, name):
 
 
 def _close_child(node):
-    """Close the walk's handle on a folder, where the walk holds one."""
     if isinstance(node, int):
         os.close(node)
 
 
 def _directory(path):
+    """The node of an absolute folder reached through no link; the caller closes a descriptor."""
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise SnapshotError("Export paths must be explicit and absolute")
-    if not _FOLDER_FLAG:
-        node = Path(path.anchor)
-        for part in path.parts[1:]:
-            node = node / part
-            _folder_identity(node)
-        return node
-    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is "/").
-    fd = os.open(path.anchor, os.O_RDONLY | _FOLDER_FLAG | os.O_CLOEXEC)
-    try:
-        for part in path.parts[1:]:
-            child = _open_child(fd, part)
-            os.close(fd)
-            fd = child
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    node = Path(path.anchor)
+    if _FOLDER_FLAG:
+        node = os.open(node, os.O_RDONLY | _FOLDER_FLAG | os.O_CLOEXEC)
+    for part in path.parts[1:]:
+        try:
+            child = _open_child(node, part)
+        finally:
+            _close_child(node)
+        node = child
+    return node
 
 
 def validate_manifest(value):
     if (not isinstance(value, dict) or set(value) != {"format", "components"} or type(value["format"]) is not int
-            or value["format"] != 1 or not isinstance(value["components"], list) or not 1 <= len(value["components"]) <= 1000):
+            or value["format"] != 1 or not isinstance(value["components"], list)
+            or not 1 <= len(value["components"]) <= 1000):
         raise SnapshotError("Expected a format 1 SOURCE-MANIFEST.json")
     names, destinations = set(), set()
-    for c in value["components"]:
-        if not isinstance(c, dict) or "snapshot_sha256" not in c:
+    for item in value["components"]:
+        if not isinstance(item, dict) or "snapshot_sha256" not in item:
             raise SnapshotError("Export lacks snapshot integrity data; re-export with the current export-source.py")
-        if set(c) != {"name", "destination", "commit", "tree", "snapshot_sha256"}:
+        if set(item) != {"name", "destination", *_HEX_LENGTHS}:
             raise SnapshotError("Invalid source component fields")
-        if not isinstance(c["name"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", c["name"]) or c["name"] in names:
+        name = item["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or name in names:
             raise SnapshotError("Invalid or duplicate component name")
-        dest = relative(c["destination"])
-        if dest == "SOURCE-MANIFEST.json" or dest.startswith("SOURCE-MANIFEST.json/") or dest in destinations:
+        destination = relative(item["destination"])
+        if destination == _MANIFEST or destination.startswith("SOURCE-MANIFEST.json/") or destination in destinations:
             raise SnapshotError("Invalid or duplicate component destination")
-        for key, size in (("commit", 40), ("tree", 40), ("snapshot_sha256", 64)):
-            if not isinstance(c[key], str) or not re.fullmatch(r"[0-9a-f]{" + str(size) + r"}", c[key]):
-                raise SnapshotError("Invalid " + key + " in source component " + c["name"])
-        names.add(c["name"])
-        destinations.add(dest)
+        for key, length in _HEX_LENGTHS.items():
+            if not isinstance(item[key], str) or not re.fullmatch(f"[0-9a-f]{{{length}}}", item[key]):
+                raise SnapshotError("Invalid " + key + " in source component " + name)
+        names.add(name)
+        destinations.add(destination)
     return value
 
 
-def _snapshot_walk(root, *, exclude=()):
-    """Collect sorted path/kind/content/mode records without following symlinks.
+def _signature(found):
+    return found.st_dev, found.st_ino, found.st_size, found.st_mode, found.st_mtime_ns, found.st_ctime_ns
 
-    Exclusions are relative descendant component roots, validated as directories.
-    File descriptors pin the directories and reject replacements with symlinks. A system without folder descriptors
-    reads each folder by its path and checks that it is the same folder before and after it is listed.
-    """
-    excludes = {relative(p) for p in exclude}
+
+def _file_record(node, name, path):
+    """(size, record) of one regular file."""
+    # Without O_BINARY Windows translates line breaks, and the size check fails.
+    descriptor = _open_checked(*_inside(node, name), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                               | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
+            raise SnapshotError("Unsupported or oversized export file: " + path)
+        sha, size = hashlib.sha256(), 0
+        while chunk := os.read(descriptor, min(65536, MAX_FILE - size + 1)):
+            size += len(chunk)
+            if size > MAX_FILE:
+                raise SnapshotError("Oversized export file: " + path)
+            sha.update(chunk)
+        if _signature(before) != _signature(os.fstat(descriptor)) or size != before.st_size:
+            raise SnapshotError("Export changed while reading: " + path)
+    finally:
+        os.close(descriptor)
+    return size, {"path": path, "kind": "file", "sha256": sha.hexdigest(),
+                  "executable": bool(before.st_mode & 0o111)}
+
+
+def _snapshot_walk(root, *, exclude=()):
+    """(records, directory paths) below root, sorted by relative path; `exclude` are nested component folders."""
+    excluded = {relative(path) for path in exclude}
     records, directories, total, entries = [], [], 0, 0
-    root = Path(root)
-    def walk(node, prefix=""):
+
+    def visit(node, prefix):
         nonlocal total, entries
         for name in _names_in(node):
             entries += 1
             path = relative(prefix + name)
-            if entries > MAX_FILES or len(path.split("/")) > 64 or len(path) > 4096:
+            if entries > MAX_FILES or path.count("/") >= 64 or len(path) > 4096:
                 raise SnapshotError("Export exceeds snapshot path bounds")
-            info = _entry_info(node, name)
-            if path in excludes:
-                if not stat.S_ISDIR(info.st_mode):
+            entry, folder = _inside(node, name)
+            mode = os.stat(entry, dir_fd=folder, follow_symlinks=False).st_mode
+            if path in excluded:
+                if not stat.S_ISDIR(mode):
                     raise SnapshotError("Nested component is not a real directory: " + path)
-                continue
-            if stat.S_ISDIR(info.st_mode):
+            elif stat.S_ISDIR(mode):
                 directories.append(path)
                 child = _open_child(node, name)
                 try:
-                    walk(child, path + "/")
+                    visit(child, path + "/")
                 finally:
                     _close_child(child)
-            elif stat.S_ISLNK(info.st_mode):
-                target = _link_target(node, name)
-                resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
-                if not target or os.path.isabs(target) or resolved == ".." or resolved.startswith("../"):
+            elif stat.S_ISLNK(mode):
+                target = os.readlink(entry, dir_fd=folder)
+                resolved = os.path.normpath(os.path.join(os.path.dirname(path), target)) + "/"
+                if not target or os.path.isabs(target) or resolved.startswith("../"):
                     raise SnapshotError("Symlink escapes component: " + path)
-                if any(resolved == p or resolved.startswith(p + "/") for p in excludes):
+                if any(resolved.startswith(owned + "/") for owned in excluded):
                     raise SnapshotError("Symlink crosses nested ownership: " + path)
                 records.append({"path": path, "kind": "symlink", "target": target})
-            elif stat.S_ISREG(info.st_mode):
-                file_path, folder = _inside(node, name)
-                # The bytes must be the file's own: Windows' C runtime translates line breaks on a descriptor opened
-                # without its binary flag, so a file with other line endings would read short and be refused below.
-                file = _open_checked(file_path, folder,
-                                     os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-                                     | getattr(os, "O_BINARY", 0))
-                try:
-                    before = os.fstat(file)
-                    if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
-                        raise SnapshotError("Unsupported or oversized export file: " + path)
-                    sha, size = hashlib.sha256(), 0
-                    while chunk := os.read(file, min(65536, MAX_FILE - size + 1)):
-                        size += len(chunk)
-                        if size > MAX_FILE:
-                            raise SnapshotError("Oversized export file: " + path)
-                        sha.update(chunk)
-                    after = os.fstat(file)
-                    signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mode, s.st_mtime_ns, s.st_ctime_ns)
-                    if signature(before) != signature(after) or size != before.st_size:
-                        raise SnapshotError("Export changed while reading: " + path)
-                    total += size
-                    records.append({"path": path, "kind": "file", "sha256": sha.hexdigest(), "executable": bool(before.st_mode & 0o111)})
-                finally:
-                    os.close(file)
+            elif stat.S_ISREG(mode):
+                size, record = _file_record(node, name, path)
+                total += size
+                records.append(record)
+                if total > MAX_TOTAL:
+                    raise SnapshotError("Export exceeds snapshot bounds")
             else:
                 raise SnapshotError("Unsupported export file type: " + path)
-            if len(records) > MAX_FILES or total > MAX_TOTAL:
-                raise SnapshotError("Export exceeds snapshot bounds")
-    fd = _directory(root)
+
+    top = _directory(root)
     try:
-        walk(fd)
+        visit(top, "")
     finally:
-        _close_child(fd)
-    return sorted(records, key=lambda r: r["path"]), sorted(directories)
+        _close_child(top)
+    return sorted(records, key=lambda record: record["path"]), sorted(directories)
 
 
 def _snapshot_records(root, *, exclude=()):
@@ -265,13 +232,14 @@ def snapshot_sha256(root, *, exclude=()):
 
 
 def component_observations(root, component, components):
-    dest = component["destination"]
-    descendants = [c["destination"][len(dest) + 1:] for c in components if c["destination"].startswith(dest + "/")]
-    # A descendant may have intervening path components; all must be real directories.
-    for child in descendants:
-        fd = _directory(Path(root) / dest / child)
-        _close_child(fd)
-    return _snapshot_walk(Path(root) / dest, exclude=descendants)
+    destination = component["destination"]
+    nested = [other["destination"][len(destination) + 1:] for other in components
+              if other["destination"].startswith(destination + "/")]
+    base = Path(root) / destination
+    # Every folder on the way to a nested component must be real.
+    for child in nested:
+        _close_child(_directory(base / child))
+    return _snapshot_walk(base, exclude=nested)
 
 
 def component_records(root, component, components):
@@ -283,22 +251,20 @@ def component_digest(root, component, components):
 
 
 def validate_export(root):
-    """Read the bounded public manifest and verify every component before use."""
-    root = Path(root)
-    directory = _directory(root)
+    """(manifest, SHA-256 of its bytes), once every component matches its recorded digest."""
+    top = _directory(root)
     try:
-        path, folder = _inside(directory, "SOURCE-MANIFEST.json")
-        fd = _open_checked(path, folder, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        descriptor = _open_checked(*_inside(top, _MANIFEST), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise SnapshotError("SOURCE-MANIFEST.json must be a regular file")
-            raw = handle.read(MAX_MANIFEST + 1)
+            raw = stream.read(MAX_MANIFEST + 1)
     finally:
-        _close_child(directory)
+        _close_child(top)
     if len(raw) > MAX_MANIFEST:
         raise SnapshotError("Source manifest exceeds its bound")
     manifest = validate_manifest(json.loads(raw, object_pairs_hook=unique_object))
-    for c in manifest["components"]:
-        if component_digest(root, c, manifest["components"]) != c["snapshot_sha256"]:
-            raise SnapshotError("Export snapshot changed for " + c["name"] + "; re-export and prepare again")
+    for item in manifest["components"]:
+        if component_digest(root, item, manifest["components"]) != item["snapshot_sha256"]:
+            raise SnapshotError("Export snapshot changed for " + item["name"] + "; re-export and prepare again")
     return manifest, hashlib.sha256(raw).hexdigest()

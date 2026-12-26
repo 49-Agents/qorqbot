@@ -21,8 +21,6 @@ Scenarios, each with its own state folder:
 ``managed-host-check.json`` and ``.txt`` (and each host's ``host.log`` and ``events.jsonl``, which hold no secret) go to the
 output folder. Exit status 1 when a required check failed.
 """
-from __future__ import annotations
-
 import argparse
 import json
 import os
@@ -36,6 +34,7 @@ import sys
 import tempfile
 import time
 import traceback
+from types import SimpleNamespace
 import uuid
 
 BLOCK_HOOK = {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
@@ -62,7 +61,8 @@ class Report:
 
     def check(self, name, ok, detail="", required=True):
         self.data["checks"].append({"name": name, "ok": bool(ok), "required": required, "detail": detail})
-        self.say(("PASS " if ok else ("FAIL " if required else "NOTE ")) + name + (": " + str(detail)[:400] if detail else ""))
+        mark = "PASS " if ok else ("FAIL " if required else "NOTE ")
+        self.say(mark + name + (": " + str(detail)[:400] if detail else ""))
         if required and not ok:
             self.failed = True
         self.flush()
@@ -71,72 +71,89 @@ class Report:
         (self.output / "managed-host-check.json").write_text(json.dumps(self.data, indent=2, default=str) + "\n")
 
 
-def tail(path, size=3000):
+def _error(error):
+    return f"{type(error).__name__}: {error}"
+
+
+def _or_error(call):
+    try:
+        return call()
+    except Exception as error:
+        return _error(error)
+
+
+def _tail(path, size=3000):
     try:
         return Path(path).read_bytes()[-size:].decode("utf-8", "replace")
     except OSError as error:
         return f"<{type(error).__name__}>"
 
 
-def bounded(value, limit=600):
+def _bounded(value, limit=600):
+    """A JSON-safe copy, or its text cut to `limit` characters."""
     text = json.dumps(value, default=str)
     return json.loads(text) if len(text) <= limit else text[:limit] + "..."
 
 
-class Scenario:
-    """One state folder, one workspace, one spec: what ``start_host`` needs."""
+def _kill(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
 
-    def __init__(self, base: Path, name: str, executable: str, install, sign_in, home: Path, idle_seconds=0):
-        self.name, self.executable, self.idle_seconds = name, executable, idle_seconds
+
+class _Scenario:
+    """One state folder, one workspace, one spec."""
+
+    def __init__(self, context, name, executable, idle_seconds=0):
+        self.executable, self.idle_seconds = executable, idle_seconds
         self.agent_id = str(uuid.uuid4())
-        self.workspace = base / f"{name}-workspace"
+        self.workspace = context.base / f"{name}-workspace"
         (self.workspace / ".claude").mkdir(parents=True)
         (self.workspace / ".claude/settings.json").write_text(json.dumps(BLOCK_HOOK))
-        self.state = base / f"{name}-agents" / self.agent_id
+        self.state = context.base / f"{name}-agents" / self.agent_id
         self.state.parent.mkdir(parents=True)
         self.state.mkdir(mode=0o700)
-        removed = {variable: None for variable in sign_in.AUTH_OVERRIDE_VARIABLES}
-        self.env = {**removed, "HOME": str(home), "CLAUDE_CONFIG_DIR": None, "DISABLE_TELEMETRY": "1",
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **install.launch_environment("claude")}
+        removed = {variable: None for variable in context.sign_in.AUTH_OVERRIDE_VARIABLES}
+        self.env = {**removed, "HOME": str(context.home), "CLAUDE_CONFIG_DIR": None, "DISABLE_TELEMETRY": "1",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    **context.install.launch_environment("claude")}
 
     def spec(self):
-        return {"agent_id": self.agent_id, "folder": str(self.workspace), "executable": self.executable, "args": [], "env": self.env,
-                "resume_session_id": None, "idle_seconds": self.idle_seconds}
+        return {"agent_id": self.agent_id, "folder": str(self.workspace), "executable": self.executable, "args": [],
+                "env": self.env, "resume_session_id": None, "idle_seconds": self.idle_seconds}
+
+    def start(self, context):
+        launcher = context.launcher
+        return launcher.start_host(self.state, self.spec(), launcher=launcher.DetachedLauncher(), timeout=60)
 
 
-def processes_matching(markers):
-    """(pid, ppid, command) of running processes whose command line contains one of ``markers``, this process excluded."""
-    done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
-    found = []
-    for line in done.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and int(parts[0]) != os.getpid() and any(marker in parts[2] for marker in markers):
-            found.append((int(parts[0]), int(parts[1]), parts[2][:300]))
-    return found
-
-
-def run_real(report, modules, scenario, label):
-    launcher, layout, native_binding, client_module = modules["launcher"], modules["layout"], modules["native_binding"], modules["client"]
-    process_info = modules["process_info"]
+def _run_real(context, scenario, label):
+    report, layout, client_module = context.report, context.layout, context.client
+    native_binding, process_info = context.native_binding, context.process_info
     out = {"state_directory": str(scenario.state), "workspace": str(scenario.workspace)}
     started = time.monotonic()
     try:
-        verified = launcher.start_host(scenario.state, scenario.spec(), launcher=launcher.DetachedLauncher(), timeout=60)
-    except launcher.LaunchError as error:
-        out["start_failed"] = {"reason": error.reason, "detail": error.detail, "seconds": round(time.monotonic() - started, 1),
-                               "host_log": tail(scenario.state / "host.log"), "host_json": layout.read_host(scenario.state),
-                               "events_file": layout.read_events_file(scenario.state)[-12:]}
+        verified = scenario.start(context)
+    except context.launcher.LaunchError as error:
+        failed = out["start_failed"] = {
+            "reason": error.reason, "detail": error.detail, "seconds": round(time.monotonic() - started, 1),
+            "host_log": _tail(scenario.state / "host.log"), "host_json": layout.read_host(scenario.state),
+            "events_file": layout.read_events_file(scenario.state)[-12:]}
         report.check(f"{label}: the host reaches ready with the real claude", False,
-                     f"{error.reason}: {error.detail} after {out['start_failed']['seconds']}s; host.log: {out['start_failed']['host_log'][-300:]!r}")
+                     f"{error.reason}: {error.detail} after {failed['seconds']}s; "
+                     f"host.log: {failed['host_log'][-300:]!r}")
         return out, None
     out["ready_after_seconds"] = round(time.monotonic() - started, 1)
+    host_pid, claude_pid = verified.host_pid, verified.claude_pid
     record = layout.read_host(scenario.state)
-    out["host_record"] = {k: record.get(k) for k in ("state", "host_pid", "claude_pid", "socket_path", "socket_fallback", "session_id", "protocol")}
+    out["host_record"] = {k: record.get(k) for k in ("state", "host_pid", "claude_pid", "socket_path",
+                                                     "socket_fallback", "session_id", "protocol")}
     report.check(f"{label}: the host reaches ready with the real claude", True,
-                 f"{out['ready_after_seconds']}s, host pid {verified.host_pid}, claude pid {verified.claude_pid}")
-    report.say(f"{label}: host record {out['host_record']}; claude is {process_info.name(verified.claude_pid) if verified.claude_pid else None}")
+                 f"{out['ready_after_seconds']}s, host pid {host_pid}, claude pid {claude_pid}")
+    report.say(f"{label}: host record {out['host_record']}; claude is "
+               f"{process_info.name(claude_pid) if claude_pid else None}")
 
-    # -- peer credentials on the control socket
     peer = {}
     try:
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -149,23 +166,24 @@ def run_real(report, modules, scenario, label):
         for end in pair:
             end.close()
     except OSError as error:
-        peer["error"] = f"{type(error).__name__}: {error}"
+        peer["error"] = _error(error)
     out["peer_credentials"] = peer
+    uid = os.getuid()
     report.check(f"{label}: peer credentials of the control socket name the host process and this user",
-                 peer.get("client_side") == {"pid": verified.host_pid, "uid": os.getuid()}, json.dumps(peer))
-    report.check(f"{label}: peer credentials of a socketpair name this process", peer.get("socketpair") == {"pid": os.getpid(), "uid": os.getuid()},
+                 peer.get("client_side") == {"pid": host_pid, "uid": uid}, json.dumps(peer))
+    report.check(f"{label}: peer credentials of a socketpair name this process",
+                 peer.get("socketpair") == {"pid": os.getpid(), "uid": uid},
                  json.dumps(peer.get("socketpair")), required=False)
-    # the real client verifies the peer on every call; this one succeeding is the same check made by the product's own code
+    # The product's client verifies the peer itself on every call.
     try:
         hello = client_module.HostClient(scenario.state, expect_instance=verified.instance, verify_peer=True).hello()
         out["hello_with_peer_check"] = {k: hello.get(k) for k in ("status", "state", "host_pid", "claude_pid")}
-        report.check(f"{label}: HostClient with the peer check on gets a hello", hello.get("status") == "ok", json.dumps(out["hello_with_peer_check"]))
+        report.check(f"{label}: HostClient with the peer check on gets a hello", hello.get("status") == "ok",
+                     json.dumps(out["hello_with_peer_check"]))
     except client_module.HostUnavailable as error:
         report.check(f"{label}: HostClient with the peer check on gets a hello", False, f"{error.reason} {error}")
 
-    # -- process identity, command line, ancestry
-    identity = {}
-    host_pid, claude_pid = verified.host_pid, verified.claude_pid
+    identity = out["identity"] = {}
     for key, call in (
             ("host_identity", lambda: layout.process_identity(host_pid)),
             ("host_alive", lambda: layout.process_alive(host_pid, verified.host_identity)),
@@ -181,34 +199,31 @@ def run_real(report, modules, scenario, label):
             ("claude_start_token", lambda: process_info.start_token(claude_pid)),
             ("host_ticks_from_fields", lambda: process_info.fields(host_pid)[19]),
             ("host_ticks_from_identity", lambda: layout.process_ticks(verified.host_identity))):
-        try:
-            identity[key] = bounded(call())
-        except Exception as error:
-            identity[key] = f"{type(error).__name__}: {error}"
-    out["identity"] = identity
+        identity[key] = _or_error(lambda: _bounded(call()))
     report.check(f"{label}: host identity, command line and the claude ancestry are readable and agree",
-                 identity["host_alive"] is True and identity["host_command_matches"] is True and identity["claude_alive"] is True
-                 and identity["claude_parent"] == host_pid and identity["claude_descends_from_host"] is True
-                 and identity["host_ticks_from_fields"] == identity["host_ticks_from_identity"], json.dumps(identity)[:500])
-    report.check(f"{label}: the real claude process is named 'claude' (the name the filters compare)", identity["claude_name"] == "claude", str(identity["claude_name"]))
+                 identity["host_alive"] is True and identity["host_command_matches"] is True
+                 and identity["claude_alive"] is True and identity["claude_parent"] == host_pid
+                 and identity["claude_descends_from_host"] is True
+                 and identity["host_ticks_from_fields"] == identity["host_ticks_from_identity"],
+                 json.dumps(identity)[:500])
+    report.check(f"{label}: the real claude process is named 'claude' (the name the filters compare)",
+                 identity["claude_name"] == "claude", str(identity["claude_name"]))
 
-    # -- the hook-side filter
     record_file = scenario.workspace / native_binding.MANAGED_HOST_RECORD
-    hook = {"record_exists": record_file.is_file(), "record_mode": oct(record_file.stat().st_mode & 0o777) if record_file.is_file() else None}
-    for key, call in (("managed_host_for_claude", lambda: native_binding.managed_host(scenario.workspace, claude_pid, scenario.agent_id)),
-                      ("managed_host_for_this_process", lambda: native_binding.managed_host(scenario.workspace, os.getpid(), scenario.agent_id)),
-                      ("managed_host_for_the_host_itself", lambda: native_binding.managed_host(scenario.workspace, host_pid, scenario.agent_id))):
-        try:
-            hook[key] = call()
-        except Exception as error:
-            hook[key] = f"{type(error).__name__}: {error}"
-    out["hook_side"] = hook
+    exists = record_file.is_file()
+    hook = out["hook_side"] = {"record_exists": exists,
+                               "record_mode": oct(record_file.stat().st_mode & 0o777) if exists else None}
+    for key, pid in (("managed_host_for_claude", claude_pid), ("managed_host_for_this_process", os.getpid()),
+                     ("managed_host_for_the_host_itself", host_pid)):
+        hook[key] = _or_error(lambda: native_binding.managed_host(scenario.workspace, pid, scenario.agent_id))
+    accepted = hook["managed_host_for_claude"]
     report.check(f"{label}: managed_host() accepts the real claude as the host's client",
-                 isinstance(hook["managed_host_for_claude"], dict) and hook["managed_host_for_claude"].get("host_pid") == host_pid, json.dumps(hook, default=str)[:400])
-    report.check(f"{label}: managed_host() refuses a process that is not a claude", hook["managed_host_for_this_process"] is None and hook["managed_host_for_the_host_itself"] is None,
-                 json.dumps({k: hook[k] for k in ("managed_host_for_this_process", "managed_host_for_the_host_itself")}, default=str))
+                 isinstance(accepted, dict) and accepted.get("host_pid") == host_pid,
+                 json.dumps(hook, default=str)[:400])
+    others = ("managed_host_for_this_process", "managed_host_for_the_host_itself")
+    report.check(f"{label}: managed_host() refuses a process that is not a claude",
+                 all(hook[k] is None for k in others), json.dumps({k: hook[k] for k in others}, default=str))
 
-    # -- send: the prompt hook blocks every prompt; a signed-out claude may answer with its own error first
     client = verified.client(timeout=15)
     message = str(uuid.uuid4())
     sent_at = time.monotonic()
@@ -227,7 +242,8 @@ def run_real(report, modules, scenario, label):
             events.append({"type": "client_error", "reason": error.reason})
             break
         for event in batch.get("events", []):
-            events.append({k: bounded(v, 300) for k, v in event.items() if k not in ("input", "suggestions", "result_text")})
+            events.append({k: _bounded(v, 300) for k, v in event.items()
+                           if k not in ("input", "suggestions", "result_text")})
             seen = max(seen, event["seq"])
             if event.get("type") in TERMINAL_EVENTS and outcome is None:
                 outcome = event
@@ -237,125 +253,197 @@ def run_real(report, modules, scenario, label):
     out["events"], out["outcome_seconds"] = events, round(time.monotonic() - sent_at, 1)
     try:
         out["lookup"] = client.lookup(message)
-        out["status_after_send"] = bounded(client.status(), 1500)
+        out["status_after_send"] = _bounded(client.status(), 1500)
     except client_module.HostUnavailable as error:
         out["lookup"] = {"unavailable": error.reason}
-    kind = "none" if outcome is None else outcome.get("type")
-    detail = "" if outcome is None else json.dumps({k: v for k, v in outcome.items() if k in (
-        "reason", "status", "text", "code", "message", "exit_code", "subtype", "num_turns", "duration_ms", "blocked_message_uuids")}, default=str)[:300]
-    out["outcome"] = {"type": kind, "detail": detail, "types_seen": [e.get("type") for e in events]}
-    report.say(f"{label}: outcome after {out['outcome_seconds']}s: {kind} {detail}; events {out['outcome']['types_seen']}")
-    report.check(f"{label}: sending a message ends in prompt_blocked or a recorded error (no model call)", outcome is not None and kind in ("prompt_blocked", "error", "turn_finished", "exited"),
-                 f"{kind} {detail}")
-    # A claude that blocks the prompt without saying so in prompt_submit_outcome (the pinned 2.1.269 does not; 2.1.327 does) ends the
-    # turn with zero turns and no cost: that is the same hook block, recorded without a prompt_blocked event.
-    blocked_silently = kind == "turn_finished" and outcome.get("num_turns") == 0
-    out["hook_block"] = "prompt_blocked event" if kind == "prompt_blocked" else ("turn_finished with 0 turns and no prompt_blocked event" if blocked_silently else "not seen")
-    report.check(f"{label}: the hook blocked the prompt and the host reported prompt_blocked", kind == "prompt_blocked", f"{out['hook_block']}: {kind} {detail}", required=False)
+    kind, detail = "none", ""
+    if outcome is not None:
+        kind = outcome.get("type")
+        shown = ("reason", "status", "text", "code", "message", "exit_code", "subtype", "num_turns", "duration_ms",
+                 "blocked_message_uuids")
+        detail = json.dumps({k: v for k, v in outcome.items() if k in shown}, default=str)[:300]
+    types = [e.get("type") for e in events]
+    out["outcome"] = {"type": kind, "detail": detail, "types_seen": types}
+    report.say(f"{label}: outcome after {out['outcome_seconds']}s: {kind} {detail}; events {types}")
+    report.check(f"{label}: sending a message ends in prompt_blocked or a recorded error (no model call)",
+                 outcome is not None and kind in TERMINAL_EVENTS, f"{kind} {detail}")
+    # Claude 2.1.269 blocks without a prompt_blocked event and ends a turn of zero turns instead.
+    if kind == "prompt_blocked":
+        out["hook_block"] = "prompt_blocked event"
+    elif kind == "turn_finished" and outcome.get("num_turns") == 0:
+        out["hook_block"] = "turn_finished with 0 turns and no prompt_blocked event"
+    else:
+        out["hook_block"] = "not seen"
+    report.check(f"{label}: the hook blocked the prompt and the host reported prompt_blocked",
+                 kind == "prompt_blocked", f"{out['hook_block']}: {kind} {detail}", required=False)
     return out, verified
 
 
-def close_and_check(report, modules, scenario, verified, label):
-    layout, launcher, client_module = modules["layout"], modules["launcher"], modules["client"]
+def _exit_record(layout, scenario):
+    record = layout.read_host(scenario.state) or {}
+    return record, {"state": record.get("state"), "exit": record.get("exit")}
+
+
+def _alive(layout, verified):
+    """(claude alive, host alive)"""
+    return (bool(verified.claude_pid and layout.process_alive(verified.claude_pid, verified.claude_identity)),
+            layout.process_alive(verified.host_pid, verified.host_identity))
+
+
+def _close_and_check(context, scenario, verified, label):
+    layout = context.layout
     out = {}
     started = time.monotonic()
     try:
         out["close_reply"] = verified.client(timeout=15).close("graceful")
-    except client_module.HostUnavailable as error:
+    except context.client.HostUnavailable as error:
         out["close_reply"] = {"unavailable": error.reason}
-    gone = launcher.wait_until_gone(scenario.state, 40)
+    gone = context.launcher.wait_until_gone(scenario.state, 40)
     out["gone"], out["seconds"] = gone, round(time.monotonic() - started, 1)
-    record = layout.read_host(scenario.state) or {}
-    out["final_record"] = {"state": record.get("state"), "exit": record.get("exit")}
-    # the lock is released a moment before the process is gone: give both up to 10 seconds
-    for _ in range(100):
-        out["claude_alive_after_close"] = bool(verified.claude_pid and layout.process_alive(verified.claude_pid, verified.claude_identity))
-        out["host_alive_after_close"] = layout.process_alive(verified.host_pid, verified.host_identity)
+    record, out["final_record"] = _exit_record(layout, scenario)
+    for _ in range(100):  # the lock is released a moment before the process is gone
+        out["claude_alive_after_close"], out["host_alive_after_close"] = _alive(layout, verified)
         if not out["claude_alive_after_close"] and not out["host_alive_after_close"]:
             break
         time.sleep(0.1)
     out["socket_left"] = os.path.exists(record.get("socket_path") or "")
     out["token_left"] = (scenario.state / layout.TOKEN_FILE).exists()
-    report.check(f"{label}: close ends the host, its claude and removes the credentials",
-                 gone and not out["claude_alive_after_close"] and not out["host_alive_after_close"] and not out["token_left"],
-                 json.dumps(out, default=str)[:500])
+    clean = (gone and not out["claude_alive_after_close"] and not out["host_alive_after_close"]
+             and not out["token_left"])
+    context.report.check(f"{label}: close ends the host, its claude and removes the credentials", clean,
+                         json.dumps(out, default=str)[:500])
     return out
 
 
-def run_idle(report, modules, base, install, sign_in, home, executable, label):
-    layout, launcher = modules["layout"], modules["launcher"]
-    scenario = Scenario(base, "idle", executable, install, sign_in, home, idle_seconds=3)
-    out = {}
+def _run_idle(context, executable, label):
+    report = context.report
+    scenario = _Scenario(context, "idle", executable, idle_seconds=3)
     try:
-        verified = launcher.start_host(scenario.state, scenario.spec(), launcher=launcher.DetachedLauncher(), timeout=60)
-    except launcher.LaunchError as error:
+        verified = scenario.start(context)
+    except context.launcher.LaunchError as error:
         report.check(f"{label}: the host starts", False, f"{error.reason}: {error.detail}")
         return {"start_failed": error.reason}
     started = time.monotonic()
-    gone = launcher.wait_until_gone(scenario.state, 60)
-    record = layout.read_host(scenario.state) or {}
-    out.update(gone=gone, seconds_until_gone=round(time.monotonic() - started, 1), final_record={"state": record.get("state"), "exit": record.get("exit")},
-               claude_alive=bool(verified.claude_pid and layout.process_alive(verified.claude_pid, verified.claude_identity)),
-               host_alive=layout.process_alive(verified.host_pid, verified.host_identity))
+    gone = context.launcher.wait_until_gone(scenario.state, 60)
+    record, final = _exit_record(context.layout, scenario)
+    out = {"gone": gone, "seconds_until_gone": round(time.monotonic() - started, 1), "final_record": final}
+    out["claude_alive"], out["host_alive"] = _alive(context.layout, verified)
     reason = (record.get("exit") or {}).get("reason")
     report.check(f"{label}: an idle host closes itself (reason 'idle') and leaves no claude behind",
-                 gone and reason == "idle" and not out["claude_alive"] and not out["host_alive"], json.dumps(out, default=str)[:400])
+                 gone and reason == "idle" and not out["claude_alive"] and not out["host_alive"],
+                 json.dumps(out, default=str)[:400])
     return out
 
 
-def run_hard_kill(report, modules, base, install, sign_in, home, executable, label, required):
-    layout, launcher = modules["layout"], modules["launcher"]
-    scenario = Scenario(base, "kill-" + label.split()[0], executable, install, sign_in, home)
-    out = {}
+def _run_hard_kill(context, executable, label, required):
+    report, layout, launcher = context.report, context.layout, context.launcher
+    scenario = _Scenario(context, "kill-" + label.split()[0], executable)
     try:
-        first = launcher.start_host(scenario.state, scenario.spec(), launcher=launcher.DetachedLauncher(), timeout=60)
+        first = scenario.start(context)
     except launcher.LaunchError as error:
         report.check(f"{label}: the first host starts", False, f"{error.reason}: {error.detail}", required=required)
         return {"start_failed": error.reason}
     old_claude, old_identity = first.claude_pid, first.claude_identity
+
+    def orphan_runs():
+        return bool(old_claude and layout.process_alive(old_claude, old_identity))
+
     os.kill(first.host_pid, signal.SIGKILL)
     free = launcher.wait_until_gone(scenario.state, 15)
     time.sleep(1.0)
-    survived = bool(old_claude and layout.process_alive(old_claude, old_identity))
-    out.update(host_killed=True, lock_free=free, orphan_claude_pid=old_claude, orphan_survived_the_host=survived)
-    report.say(f"{label}: after SIGKILL of the host the lock is {'free' if free else 'still held'} and its claude {'is still running' if survived else 'is gone'}")
+    survived = orphan_runs()
+    out = {"host_killed": True, "lock_free": free, "orphan_claude_pid": old_claude,
+           "orphan_survived_the_host": survived}
+    report.say(f"{label}: after SIGKILL of the host the lock is {'free' if free else 'still held'} and its claude "
+               f"{'is still running' if survived else 'is gone'}")
     started = time.monotonic()
+    second = None
     try:
-        second = launcher.start_host(scenario.state, scenario.spec(), launcher=launcher.DetachedLauncher(), timeout=60)
+        second = scenario.start(context)
     except launcher.LaunchError as error:
         out["second_start_failed"] = f"{error.reason}: {error.detail}"
-        report.check(f"{label}: the next start after a hard kill succeeds", False, out["second_start_failed"], required=required)
-        second = None
+        report.check(f"{label}: the next start after a hard kill succeeds", False, out["second_start_failed"],
+                     required=required)
     out["second_start_seconds"] = round(time.monotonic() - started, 1)
-    orphan_alive = bool(old_claude and layout.process_alive(old_claude, old_identity))
-    out["orphan_alive_after_next_start"] = orphan_alive
+    orphan_alive = out["orphan_alive_after_next_start"] = orphan_runs()
     if second is not None:
         out["new_claude_pid"] = second.claude_pid
-        close_and_check(report, modules, scenario, second, label + " (second host)")
-    report.check(f"{label}: after a hard kill the next start leaves no orphaned claude", second is not None and not orphan_alive,
-                 json.dumps({k: out.get(k) for k in ("orphan_survived_the_host", "orphan_alive_after_next_start", "second_start_seconds", "second_start_failed")}), required=required)
+        _close_and_check(context, scenario, second, label + " (second host)")
+    seen = ("orphan_survived_the_host", "orphan_alive_after_next_start", "second_start_seconds",
+            "second_start_failed")
+    report.check(f"{label}: after a hard kill the next start leaves no orphaned claude",
+                 second is not None and not orphan_alive, json.dumps({k: out.get(k) for k in seen}), required=required)
     if orphan_alive:
-        try:
-            os.kill(old_claude, signal.SIGKILL)
-        except OSError:
-            pass
+        _kill(old_claude)
     return out
+
+
+def _processes_matching(markers):
+    """(pid, ppid, command) of other processes whose command line contains a marker."""
+    done = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
+    found = []
+    for line in done.stdout.splitlines():
+        parts = line.split(None, 2)
+        if (len(parts) == 3 and parts[0].isdigit() and int(parts[0]) != os.getpid()
+                and any(marker in parts[2] for marker in markers)):
+            found.append((int(parts[0]), int(parts[1]), parts[2][:300]))
+    return found
+
+
+def _scenarios(context, root):
+    report, install = context.report, context.install
+    if not install.installed("claude", root):
+        report.say("claude is not installed in the folder: downloading it")
+        install.start_download("claude")
+        deadline = time.monotonic() + 900
+        while install.status("claude", describe=False)["phase"] == "downloading" and time.monotonic() < deadline:
+            time.sleep(1)
+    real = str(install.stable_path("claude", root)) if install.installed("claude", root) else None
+    report.check("the managed claude is installed", real is not None, str(real))
+    stand_in = context.base / "stand-in-claude"
+    stand_in.write_text(STAND_IN)
+    stand_in.chmod(0o755)
+    stand_in = str(stand_in)
+    try:
+        if real:
+            scenario = _Scenario(context, "real", real)
+            run, verified = _run_real(context, scenario, "real claude")
+            report.section("real_claude", run)
+            if verified is not None:
+                report.section("real_claude_close", _close_and_check(context, scenario, verified, "real claude"))
+            for name, copy in (("host.log", "real-host.log"), ("events.jsonl", "real-events.jsonl")):
+                if (scenario.state / name).exists():
+                    shutil.copy(scenario.state / name, report.output / copy)
+            if verified is not None:
+                report.section("idle_close", _run_idle(context, real, "idle close (real claude)"))
+            else:
+                report.section("idle_close", _run_idle(context, stand_in,
+                                                       "idle close (stand-in; the real claude did not start)"))
+            report.section("hard_kill_real", _run_hard_kill(context, real, "real claude hard kill", required=False))
+        else:
+            report.section("idle_close", _run_idle(context, stand_in, "idle close (stand-in)"))
+        report.section("hard_kill_stand_in", _run_hard_kill(context, stand_in, "stand-in hard kill", required=True))
+    except Exception:
+        report.check("the scenarios run to the end", False, traceback.format_exc()[-800:])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--root", required=True, type=Path, help="the Qorqbot folder the managed claude is (or will be) installed in")
+    parser.add_argument("--root", required=True, type=Path,
+                        help="the Qorqbot folder the managed claude is (or will be) installed in")
     args = parser.parse_args()
     report = Report(args.output.resolve())
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     os.environ["QORQUT_FOLDER_ROOT"] = str(root)
     os.environ.pop("QORQUT_CLAUDE_EXECUTABLE", None)
-    base = Path(os.path.realpath(tempfile.mkdtemp(prefix="qh-", dir="/tmp")))   # /tmp is a link on macOS; the hook-side check refuses linked paths
+    # Resolved: /tmp is a link on macOS and the hook-side check refuses linked paths.
+    base = Path(os.path.realpath(tempfile.mkdtemp(prefix="qh-", dir="/tmp")))
     home = base / "home"
     home.mkdir()
-    machine = {"platform": sys.platform, "machine": platform.machine(), "mac_version": platform.mac_ver()[0], "python": sys.version.split()[0], "work": str(base)}
+    machine = {"platform": sys.platform, "machine": platform.machine(), "mac_version": platform.mac_ver()[0],
+               "python": sys.version.split()[0], "work": str(base)}
     report.say("machine: " + json.dumps(machine))
     report.section("machine", machine)
     try:
@@ -365,44 +453,15 @@ def main():
     except Exception:
         report.check("the application's modules import", False, traceback.format_exc()[-600:])
         return 1
-    modules = {"launcher": launcher, "layout": layout, "native_binding": native_binding, "client": client_module, "process_info": process_info}
-    if not install.installed("claude", root):
-        report.say("claude is not installed in the folder: downloading it")
-        install.start_download("claude")
-        deadline = time.monotonic() + 900
-        while install.status("claude", describe=False)["phase"] == "downloading" and time.monotonic() < deadline:
-            time.sleep(1)
-    real = str(install.stable_path("claude", root)) if install.installed("claude", root) else None
-    report.check("the managed claude is installed", real is not None, str(real))
-    stand_in = base / "stand-in-claude"
-    stand_in.write_text(STAND_IN)
-    stand_in.chmod(0o755)
-    try:
-        if real:
-            scenario = Scenario(base, "real", real, install, sign_in, home)
-            run, verified = run_real(report, modules, scenario, "real claude")
-            report.section("real_claude", run)
-            if verified is not None:
-                report.section("real_claude_close", close_and_check(report, modules, scenario, verified, "real claude"))
-            shutil.copy(scenario.state / "host.log", report.output / "real-host.log") if (scenario.state / "host.log").exists() else None
-            shutil.copy(scenario.state / "events.jsonl", report.output / "real-events.jsonl") if (scenario.state / "events.jsonl").exists() else None
-            report.section("idle_close", run_idle(report, modules, base, install, sign_in, home, real if verified is not None else str(stand_in), "idle close" + (" (real claude)" if verified is not None else " (stand-in; the real claude did not start)")))
-            report.section("hard_kill_real", run_hard_kill(report, modules, base, install, sign_in, home, real, "real claude hard kill", required=False))
-        else:
-            report.section("idle_close", run_idle(report, modules, base, install, sign_in, home, str(stand_in), "idle close (stand-in)"))
-        report.section("hard_kill_stand_in", run_hard_kill(report, modules, base, install, sign_in, home, str(stand_in), "stand-in hard kill", required=True))
-    except Exception:
-        report.check("the scenarios run to the end", False, traceback.format_exc()[-800:])
-    # nothing may be left running: the host, any claude of the managed folder, anything under the throwaway folder
+    _scenarios(SimpleNamespace(report=report, base=base, home=home, install=install, sign_in=sign_in,
+                               process_info=process_info, native_binding=native_binding, client=client_module,
+                               launcher=launcher, layout=layout), root)
     time.sleep(1.5)
-    left = processes_matching([str(base), "qorqut.managed_runtime.host", str(root / "tools")])
+    left = _processes_matching([str(base), "qorqut.managed_runtime.host", str(root / "tools")])
     report.section("processes_left", left)
     report.check("nothing is left running afterwards", not left, json.dumps(left)[:600])
     for pid, _, _ in left:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        _kill(pid)
     shutil.rmtree(base, ignore_errors=True)
     report.say("result: " + ("FAILED" if report.failed else "passed"))
     report.flush()

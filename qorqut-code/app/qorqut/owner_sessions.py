@@ -1,14 +1,3 @@
-"""Owner-session profile, credentials, and the explicit MCP operation catalog.
-
-Owner-directed code sessions are interactive CLI conversations acting with the
-installation owner's own identity inside one configured project
-(docs/plans/OWNER-DIRECTED-CODE-SESSIONS.md). This module owns the durable
-pieces: the optional ``owner_sessions`` project-configuration section, the
-per-machine owner credentials bound to that project through trusted
-``credentials.metadata_json``, and the fixed initial operation catalog.
-Newly registered operations never enter the catalog automatically.
-"""
-
 from copy import deepcopy
 import hashlib
 import json
@@ -21,96 +10,79 @@ METADATA_VERSION = 1
 CONFIG_KEY = "owner_sessions"
 
 READ_OPERATIONS = frozenset({
-    "operations_describe", "owner_session_bootstrap",
-    "context_list", "context_search", "context_get",
-    "context_home", "context_object", "context_expand", "context_find", "personal_get",
-    "context_people_list", "context_people_get", "context_maps_get",
-    "context_items_list", "context_items_get", "context_navigation_get", "context_graph_get",
-    "context_reviews_list", "context_reviews_history", "relationship_roles_list",
-    "relationships_list", "relationships_get", "tables_list", "tables_get", "tables_rows_list",
-    "tables_history", "crm_entries_list", "tables_thread_get", "crm_activity_list", "data_uploads_list", "data_uploads_get",
-    "content_list", "content_get", "notes_list", "notes_get",
-    "assets_list", "assets_get", "actions_list", "actions_get", "actions_config_get", "tags_list",
-    "project_progress_get",
-    "environment_list", "environment_get", "project_config_get",
-    "tasks_list", "tasks_get", "tasks_notes_list", "tasks_thread_get",
-    "tasks_config_get", "assignees_list",
-    "signoffs_list", "signoffs_get", "signoffs_notes_list",
-    "owner_conversation_get", "agents_messages_list", "agents_message_recipients",
+    "operations_describe", "owner_session_bootstrap", "context_list", "context_search", "context_get", "context_home",
+    "context_object", "context_expand", "context_find", "personal_get", "context_people_list", "context_people_get",
+    "context_maps_get", "context_items_list", "context_items_get", "context_navigation_get", "context_graph_get",
+    "context_reviews_list", "context_reviews_history", "relationship_roles_list", "relationships_list",
+    "relationships_get", "tables_list", "tables_get", "tables_rows_list", "tables_history", "crm_entries_list",
+    "tables_thread_get", "crm_activity_list", "data_uploads_list", "data_uploads_get", "content_list", "content_get",
+    "notes_list", "notes_get", "assets_list", "assets_get", "actions_list", "actions_get", "actions_config_get",
+    "tags_list", "project_progress_get", "environment_list", "environment_get", "project_config_get", "tasks_list",
+    "tasks_get", "tasks_notes_list", "tasks_thread_get", "tasks_config_get", "assignees_list", "signoffs_list",
+    "signoffs_get", "signoffs_notes_list", "owner_conversation_get", "agents_messages_list",
+    "agents_message_recipients",
 })
 
-# Owner-requested saves: a specific owner instruction authorizes the write, so
-# these use the ordinary human-owner policy without Signoff.
-# Shared-discussion notes stay excluded: the Task note fields already refuse the
-# installation owner with channel_required, and so do tables_comment and crm_activity_record.
+# saves the owner asked for, under the ordinary human-owner policy without Signoff; no shared-discussion notes
 WRITE_OPERATIONS = frozenset({
-    "owner_conversation_send",
-    "tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_config_update",
-    "context_edit", "context_instruct", "context_upload",
-    "context_items_archive", "materials_update", "context_review",
-    "context_review_reopen",
-    "relationships_create", "relationships_update", "relationships_remove",
-    "tables_create", "tables_update", "tables_rows_write", "tables_history_retry",
-    "crm_entries_add", "crm_entries_update", "crm_entries_remove",
-    "data_uploads_upload", "assets_upload", "assets_update", "assets_delete",
-    "notes_create", "notes_register", "notes_update", "notes_delete", "notes_upload",
-    "actions_record", "project_config_update", "project_config_patch", "environment_set",
+    "owner_conversation_send", "tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_config_update",
+    "context_edit", "context_instruct", "context_upload", "context_items_archive", "materials_update",
+    "context_review", "context_review_reopen", "relationships_create", "relationships_update",
+    "relationships_remove", "tables_create", "tables_update", "tables_rows_write", "tables_history_retry",
+    "crm_entries_add", "crm_entries_update", "crm_entries_remove", "data_uploads_upload", "assets_upload",
+    "assets_update", "assets_delete", "notes_create", "notes_register", "notes_update", "notes_delete",
+    "notes_upload", "actions_record", "project_config_update", "project_config_patch", "environment_set",
     "agents_message_send",
 })
 
-# These are owner-only in the normal registry. They are deliberately listed
-# here so the owner route can expose only this small, audited exception set.
+# owner-only in the normal registry: the audited exceptions the owner route may expose
 OWNER_ROUTE_OPERATIONS = frozenset({"context_instruct"})
-CATALOG = READ_OPERATIONS | WRITE_OPERATIONS | OWNER_ROUTE_OPERATIONS | frozenset({"operations_batch", "operations_describe"})
+CATALOG = (READ_OPERATIONS | WRITE_OPERATIONS | OWNER_ROUTE_OPERATIONS
+           | frozenset({"operations_batch", "operations_describe"}))
 
 
 def validate_section(section):
-    if (not isinstance(section, dict) or set(section) - {"enabled", "revision"}
-            or not isinstance(section.get("enabled"), bool)
-            or ("revision" in section and (type(section["revision"]) is not int or section["revision"] < 1))):
+    if not (isinstance(section, dict) and set(section) <= {"enabled", "revision"}
+            and isinstance(section.get("enabled"), bool)
+            and ("revision" not in section or type(section["revision"]) is int and section["revision"] >= 1)):
         raise DomainError("validation_error",
                           "owner_sessions accepts enabled (boolean) and revision (positive integer) only")
 
 
 def prepare_owner_sessions(config, previous, *, principal_kind):
-    """Project-configuration validator: the section is owner-managed."""
-    if CONFIG_KEY not in config:
-        if CONFIG_KEY in previous:
-            config[CONFIG_KEY] = deepcopy(previous[CONFIG_KEY])
-        return
-    if principal_kind != "human" and config[CONFIG_KEY] != previous.get(CONFIG_KEY):
-        raise DomainError("forbidden", "Owner-session enablement is owner-managed")
-    validate_section(config[CONFIG_KEY])
+    if CONFIG_KEY in config:
+        if principal_kind != "human" and config[CONFIG_KEY] != previous.get(CONFIG_KEY):
+            raise DomainError("forbidden", "Owner-session enablement is owner-managed")
+        validate_section(config[CONFIG_KEY])
+    elif CONFIG_KEY in previous:
+        config[CONFIG_KEY] = deepcopy(previous[CONFIG_KEY])
 
 
 PROTECTED_CONFIGURATION_KEYS = frozenset({
-    CONFIG_KEY, "delegation", "identity", "id", "slug", "workspace",
-    "owner_principal_id", "registered_paths", "permissions", "grants", "role",
-    "plugins", "tool_policy", "agent_policy", "registered_agents",
+    CONFIG_KEY, "delegation", "identity", "id", "slug", "workspace", "owner_principal_id", "registered_paths",
+    "permissions", "grants", "role", "plugins", "tool_policy", "agent_policy", "registered_agents",
 })
 
 
 def protect_owner_session_configuration(config, previous, *, owner_session=False, explicit_deletions=()):
-    """Preserve authority and identity controls during owner-session settings writes.
-
-    A full replacement must retain protected sections, while a patch/replacement
-    that attempts to alter or delete one is rejected. Engineering settings
-    intentionally remain editable by this route.
-    """
+    """In an owner session, protected settings are restored when omitted and refused when altered."""
     if not owner_session:
         return
     previous = previous if isinstance(previous, dict) else {}
-    explicit_deletions = set(explicit_deletions)
+    deletions = set(explicit_deletions)
     for key in PROTECTED_CONFIGURATION_KEYS:
-        if key in explicit_deletions:
-            raise DomainError("forbidden", f"Owner sessions cannot delete protected project setting: {key}")
-        if key not in previous:
+        refusal = None
+        if key in deletions:
+            refusal = f"Owner sessions cannot delete protected project setting: {key}"
+        elif key not in previous:
             if key in config:
-                raise DomainError("forbidden", f"Owner sessions cannot introduce protected project setting: {key}")
-            continue
-        if key in config and config[key] != previous[key]:
-            raise DomainError("forbidden", f"Owner sessions cannot change protected project setting: {key}")
-        config[key] = deepcopy(previous[key])
+                refusal = f"Owner sessions cannot introduce protected project setting: {key}"
+        elif key in config and config[key] != previous[key]:
+            refusal = f"Owner sessions cannot change protected project setting: {key}"
+        else:
+            config[key] = deepcopy(previous[key])
+        if refusal:
+            raise DomainError("forbidden", refusal)
 
 
 def enabled(config_json):
@@ -119,34 +91,25 @@ def enabled(config_json):
 
 
 def credential_binding(metadata_json):
-    """Return the trusted project binding, or None for non-owner-session rows."""
-    metadata = metadata_json if isinstance(metadata_json, dict) else None
-    if metadata is None:
+    metadata = metadata_json
+    if not isinstance(metadata, dict):
         try:
             metadata = json.loads(metadata_json or "{}")
         except (ValueError, TypeError):
             return None
-    if (not isinstance(metadata, dict) or metadata.get("purpose") != PURPOSE
-            or metadata.get("version") != METADATA_VERSION
-            or not isinstance(metadata.get("project_id"), str)):
-        return None
-    return metadata
+    if (isinstance(metadata, dict) and metadata.get("purpose") == PURPOSE
+            and metadata.get("version") == METADATA_VERSION and isinstance(metadata.get("project_id"), str)):
+        return metadata
+    return None
 
 
 def issue_credential(database, *, project_id, label, endpoint=None, roots=None):
-    """Issue one revocable per-machine owner-session credential for a project.
-
-    Re-issuing for the same machine label revokes that label's previous
-    credential; other machines' credentials stay valid. ``endpoint`` and
-    ``roots`` record that machine's prepared service URL and local code-root
-    mapping as installation metadata; they are diagnostics, never authority.
-    """
+    """Returns a new token and revokes this label's earlier ones; endpoint and roots are diagnostics only."""
     from qorqut_operations.application.engine import Application
 
     if not isinstance(label, str) or not label.strip() or len(label) > 200 or "\n" in label:
         raise DomainError("validation_error", "A short machine label is required")
-    label = label.strip()
-    token = secrets.token_urlsafe(48)
+    label, token = label.strip(), secrets.token_urlsafe(48)
     with database.transaction() as uow:
         Application.ensure_writes_open(uow)
         installation = uow.repository("installation").get("service")
@@ -159,21 +122,18 @@ def issue_credential(database, *, project_id, label, endpoint=None, roots=None):
             raise DomainError("project_archived", "Owner sessions cannot be issued for an archived project")
         if not enabled(project["config_json"]):
             raise DomainError("forbidden", "Owner sessions are not enabled for this project")
-        for row in uow.connection.execute(
-                "SELECT id, metadata_json, revision FROM credentials WHERE principal_id=? AND revoked_at IS NULL",
-                (owner_id,)).fetchall():
+        live = uow.connection.execute(
+            "SELECT id, metadata_json, revision FROM credentials WHERE principal_id=? AND revoked_at IS NULL",
+            (owner_id,)).fetchall()
+        for row in live:
             binding = credential_binding(row["metadata_json"])
             if binding and binding["project_id"] == project_id and binding.get("label") == label:
-                uow.repository("credentials").update(row["id"], {"revoked_at": utc_now()},
-                                                     expected_revision=row["revision"])
-        metadata = {"purpose": PURPOSE, "version": METADATA_VERSION,
-                    "project_id": project_id, "label": label}
+                uow.repository("credentials").update(row["id"], {"revoked_at": utc_now()}, expected_revision=row["revision"])
+        metadata = {"purpose": PURPOSE, "version": METADATA_VERSION, "project_id": project_id, "label": label}
         if endpoint is not None:
             metadata["endpoint"] = str(endpoint)
         if roots:
-            metadata["roots"] = [str(root) for root in roots]
-        uow.repository("credentials").insert({
-            "id": new_id(), "principal_id": owner_id,
-            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
-            "metadata_json": metadata})
+            metadata["roots"] = list(map(str, roots))
+        uow.repository("credentials").insert({"id": new_id(), "principal_id": owner_id,
+                            "token_hash": hashlib.sha256(token.encode()).hexdigest(), "metadata_json": metadata})
     return token

@@ -136,7 +136,7 @@
     "qorqut-code/tools/distribution/macos_app/agent_cli_check.py": {
       "link": 4,
       "permission_bits": 1,
-      "platform_check": 6,
+      "platform_check": 4,
       "process_control": 2
     },
     "qorqut-code/tools/distribution/macos_app/build_dmg.py": {
@@ -148,10 +148,10 @@
     },
     "qorqut-code/tools/distribution/macos_app/managed_host_check.py": {
       "local_socket": 2,
-      "owner_check": 2,
+      "owner_check": 1,
       "permission_bits": 2,
       "platform_check": 1,
-      "process_control": 3,
+      "process_control": 2,
       "shell_script": 1
     },
     "qorqut-code/tools/distribution/macos_tools.py": {

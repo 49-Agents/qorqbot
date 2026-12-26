@@ -1,12 +1,7 @@
-"""Back up and restore instance files around an offline update.
+"""Back up, carry and restore instance data around an offline update, under the system Python.
 
-This module runs under the system Python and uses only its standard library and the system layer. It cannot use the
-layer installed in ``runtime/venv``, which is being replaced, so it reads the layer's source tree that ships beside it
-(``runtime/src``) or, in a checkout, at the repository root. Everything it needs from the layer is imported when this
-module loads, before ``runtime/`` is moved.
+The system layer is read from source beside this file and imported now, before runtime/ is moved.
 """
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -19,10 +14,9 @@ import time
 
 
 def _layer():
-    """The layer's lock and private-file operations, imported from the source tree that ships beside this file."""
     here = Path(__file__).absolute().parent
-    for source in (here / 'src/qorqut-system/src',  # runtime/update_carry.py beside runtime/src
-                   here.parent.parent.parent / 'qorqut-system/src'):  # tools/distribution in a checkout
+    for source in (here / 'src/qorqut-system/src',  # runtime/update_carry.py
+                   here.parent.parent.parent / 'qorqut-system/src'):  # a checkout
         if (source / 'qorqut_system/private_files.py').is_file():
             sys.path.insert(0, str(source))
             try:
@@ -38,99 +32,113 @@ locks, private_files, PrivateFileError = _layer()
 
 BACKUP = '.update-staging/carry-backup'
 _MANIFEST = 'BACKUP.json'
-_fault_hook = lambda _phase: None
 _RELOCK_SECONDS = 10
+_INVALID = 'The data backup record is invalid'
+_UNANSWERED = 'The update did not answer correctly.'
+_APPLY_STEPS = ('database', 'instructions', 'agents', 'verify')
+
+
+def _fault_hook(phase):
+    pass
 
 
 class RestoreFailed(RuntimeError):
     """The saved instance could not be put back safely."""
 
 
+def _require(condition, message=_INVALID):
+    if not condition:
+        raise ValueError(message)
+
+
 def _relative(value):
-    if not isinstance(value, str) or not value or '\x00' in value:
-        raise ValueError('Invalid backup path')
+    message = 'Invalid backup path'
+    _require(isinstance(value, str) and value and '\x00' not in value, message)
     path = PurePosixPath(value)
-    if not path.parts or path.is_absolute() or str(path) != value or any(part in ('', '.', '..') for part in path.parts):
-        raise ValueError('Invalid backup path')
+    _require(path.parts and not path.is_absolute() and str(path) == value
+             and not any(part in ('', '.', '..') for part in path.parts), message)
     return path
 
 
 def _paths(values):
-    if not isinstance(values, list) or not values:
-        raise ValueError('Invalid backup paths')
+    _require(isinstance(values, list) and values, 'Invalid backup paths')
     parsed = [_relative(value) for value in values]
-    if len(set(parsed)) != len(parsed):
-        raise ValueError('Duplicate backup path')
-    if any(a in b.parents for a in parsed for b in parsed if a != b):
-        raise ValueError('Overlapping backup paths')
-    if any(path.parts[0] == _MANIFEST for path in parsed):
-        raise ValueError('Invalid backup path')
+    _require(len(set(parsed)) == len(parsed), 'Duplicate backup path')
+    _require(not any(a in b.parents for a in parsed for b in parsed if a != b), 'Overlapping backup paths')
+    _require(not any(path.parts[0] == _MANIFEST for path in parsed), 'Invalid backup path')
     excluded = (PurePosixPath('operations/.runtime/instance-lifetime.lock'),
                 PurePosixPath('operations/.runtime/locks'))
-    if any(path == lock or path in lock.parents or lock in path.parents for path in parsed for lock in excluded):
-        raise ValueError('Update backups cannot include instance locks')
+    _require(not any(path == lock or path in lock.parents or lock in path.parents
+                     for path in parsed for lock in excluded), 'Update backups cannot include instance locks')
     return parsed
 
 
+def _lstat(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _plain_directory(path):
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError('An update folder is not a plain folder')
+    _require(stat.S_ISDIR(path.lstat().st_mode), 'An update folder is not a plain folder')
 
 
 def _safe_parent(base, relative):
-    """Reject a link in existing parents without following it."""
+    """Reject a link among the existing parents without following it."""
     _plain_directory(base)
-    path = base
     for part in relative.parts[:-1]:
-        path = path / part
+        base = base / part
         try:
-            _plain_directory(path)
+            _plain_directory(base)
         except FileNotFoundError:
             break
 
 
-def _digest(path):
-    digest = hashlib.sha256()
-    with _open_read(path) as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _descriptor(opener, *args, **options):
+    try:
+        return opener(*args, **options)
+    except PrivateFileError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _open_read(path):
-    try:
-        descriptor = private_files.open_read(path.parent, path.name)
-    except PrivateFileError as exc:
-        raise OSError(str(exc)) from exc
+    descriptor = _descriptor(private_files.open_read, path.parent, path.name)
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise ValueError('A data file is not a plain file')
     return os.fdopen(descriptor, 'rb')
 
 
+def _digest(path):
+    with _open_read(path) as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _names(folder):
+    with os.scandir(folder) as scan:
+        return {item.name for item in scan}
+
+
 def _snapshot(instance, paths):
     entries = []
 
     def collect(relative):
-        path = instance.joinpath(*relative.parts)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            entries.append({'path': str(relative), 'type': 'absent'})
+        path = instance / relative
+        entry = {'path': str(relative), 'type': 'absent'}
+        entries.append(entry)
+        info = _lstat(path)
+        if info is None:
             return
         mode = stat.S_IMODE(info.st_mode)
         if stat.S_ISLNK(info.st_mode):
-            entries.append({'path': str(relative), 'type': 'link', 'target': private_files.read_link(path)})
+            entry.update(type='link', target=private_files.read_link(path))
         elif stat.S_ISDIR(info.st_mode):
-            entries.append({'path': str(relative), 'type': 'directory', 'mode': mode})
-            with os.scandir(path) as scan:
-                names = sorted(entry.name for entry in scan)
-            for name in names:
+            entry.update(type='directory', mode=mode)
+            for name in sorted(_names(path)):
                 collect(relative / name)
         elif stat.S_ISREG(info.st_mode):
-            entries.append({'path': str(relative), 'type': 'file', 'mode': mode,
-                            'size': info.st_size, 'sha256': _digest(path)})
+            entry.update(type='file', mode=mode, size=info.st_size, sha256=_digest(path))
         else:
             raise ValueError('A data file is not a plain file or folder')
 
@@ -140,52 +148,51 @@ def _snapshot(instance, paths):
     return entries
 
 
-def _manifest_entries(manifest, paths):
-    if (not isinstance(manifest, dict) or set(manifest) != {'format', 'paths', 'entries', 'complete'}
-            or type(manifest['format']) is not int or manifest['format'] != 1
-            or manifest['complete'] is not True or manifest['paths'] != [str(path) for path in paths]
-            or not isinstance(manifest['entries'], list)):
-        raise ValueError('The data backup record is invalid')
+def _unique(pairs):
+    value = {}
+    for key, item in pairs:
+        _require(key not in value, 'Duplicate backup record key')
+        value[key] = item
+    return value
+
+
+def _read_manifest(path, paths):
+    """{relative path: entry} of a fully validated BACKUP.json."""
+    with path.open(encoding='utf-8') as stream:
+        manifest = json.load(stream, object_pairs_hook=_unique)
+    _require(isinstance(manifest, dict) and set(manifest) == {'format', 'paths', 'entries', 'complete'}
+             and type(manifest['format']) is int and manifest['format'] == 1
+             and manifest['complete'] is True and manifest['paths'] == [str(item) for item in paths]
+             and isinstance(manifest['entries'], list))
+    keys = {'absent': (), 'directory': ('mode',), 'link': ('target',), 'file': ('mode', 'size', 'sha256')}
     entries = {}
     for entry in manifest['entries']:
-        if not isinstance(entry, dict) or 'path' not in entry or 'type' not in entry:
-            raise ValueError('The data backup record is invalid')
+        _require(isinstance(entry, dict) and 'path' in entry and 'type' in entry)
         relative = _relative(entry['path'])
-        if relative in entries or not any(relative == path or path in relative.parents for path in paths):
-            raise ValueError('The data backup record is invalid')
+        _require(relative not in entries and any(relative == item or item in relative.parents for item in paths))
         kind = entry['type']
-        keys = {'absent': {'path', 'type'}, 'directory': {'path', 'type', 'mode'},
-                'link': {'path', 'type', 'target'}, 'file': {'path', 'type', 'mode', 'size', 'sha256'}}
-        if not isinstance(kind, str) or kind not in keys or set(entry) != keys[kind]:
-            raise ValueError('The data backup record is invalid')
-        if kind in ('directory', 'file') and (type(entry['mode']) is not int or not 0 <= entry['mode'] <= 0o7777):
-            raise ValueError('The data backup record is invalid')
-        if kind == 'link' and (not isinstance(entry['target'], str) or '\x00' in entry['target']):
-            raise ValueError('The data backup record is invalid')
-        if kind == 'file' and (type(entry['size']) is not int or entry['size'] < 0
-                               or not isinstance(entry['sha256'], str) or len(entry['sha256']) != 64
-                               or any(c not in '0123456789abcdef' for c in entry['sha256'])):
-            raise ValueError('The data backup record is invalid')
+        _require(isinstance(kind, str) and kind in keys and set(entry) == {'path', 'type', *keys[kind]})
+        if 'mode' in keys[kind]:
+            _require(type(entry['mode']) is int and 0 <= entry['mode'] <= 0o7777)
+        if kind == 'link':
+            _require(isinstance(entry['target'], str) and '\x00' not in entry['target'])
+        if kind == 'file':
+            _require(type(entry['size']) is int and entry['size'] >= 0 and isinstance(entry['sha256'], str)
+                     and len(entry['sha256']) == 64 and not set(entry['sha256']) - set('0123456789abcdef'))
         entries[relative] = entry
-    for path in paths:
-        if path not in entries:
-            raise ValueError('The data backup record is incomplete')
+    _require(all(item in entries for item in paths), 'The data backup record is incomplete')
     for relative, entry in entries.items():
         if relative not in paths:
-            parent = relative.parent
-            if parent not in entries or entries[parent]['type'] != 'directory':
-                raise ValueError('The data backup record is invalid')
-        if entry['type'] == 'absent' and relative not in paths:
-            raise ValueError('The data backup record is invalid')
+            parent = entries.get(relative.parent)
+            _require(parent and parent['type'] == 'directory' and entry['type'] != 'absent')
     return entries
 
 
-def _check_entry(path, entry):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return entry['type'] == 'absent'
+def _matches(path, entry):
+    info = _lstat(path)
     kind = entry['type']
+    if info is None:
+        return kind == 'absent'
     if kind == 'directory':
         return stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == entry['mode']
     if kind == 'link':
@@ -196,21 +203,6 @@ def _check_entry(path, entry):
     return False
 
 
-def _check_tree(base, entries, *, backup=False):
-    children = _children(entries)
-    for relative, entry in entries.items():
-        _safe_parent(base, relative)
-        if not _check_entry(base.joinpath(*relative.parts), entry):
-            raise ValueError('The data backup does not match its record' if backup else 'The data was not restored')
-        if entry['type'] == 'directory':
-            directory = base.joinpath(*relative.parts)
-            with os.scandir(directory) as scan:
-                found = {item.name for item in scan}
-            expected = set(children.get(relative, {}))
-            if found != expected:
-                raise ValueError('The data backup does not match its record' if backup else 'The data was not restored')
-
-
 def _children(entries):
     children = {}
     for relative in entries:
@@ -218,51 +210,46 @@ def _children(entries):
     return children
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError('Duplicate backup record key')
-        value[key] = item
-    return value
+def _check_tree(base, entries, message):
+    children = _children(entries)
+    for relative, entry in entries.items():
+        _safe_parent(base, relative)
+        path = base / relative
+        _require(_matches(path, entry), message)
+        if entry['type'] == 'directory':
+            _require(_names(path) == set(children.get(relative, {})), message)
 
 
 def _backup(root, values):
+    """Save the instance paths into BACKUP and return them; a missing path is cut at its first missing part."""
     root = Path(root)
     instance = root / 'instance'
-    requested = _paths(values)
     paths = []
-    for relative in requested:
+    for relative in _paths(values):
         _safe_parent(instance, relative)
         current = PurePosixPath()
         for part in relative.parts:
             current /= part
-            try:
-                instance.joinpath(*current.parts).lstat()
-            except FileNotFoundError:
+            if _lstat(instance / current) is None:
                 break
-        if any(current == path or path in current.parents for path in paths):
-            continue
-        paths = [path for path in paths if current not in path.parents]
-        paths.append(current)
+        if not any(current == path or path in current.parents for path in paths):
+            paths = [path for path in paths if current not in path.parents] + [current]
     paths = _paths([str(path) for path in paths])
     entries = _snapshot(instance, paths)
-    size = sum(entry.get('size', 0) if entry['type'] != 'link' else len(os.fsencode(entry['target']))
+    size = sum(len(os.fsencode(entry['target'])) if entry['type'] == 'link' else entry.get('size', 0)
                for entry in entries)
     needed = size * 2 + 512 * 1024 * 1024
     stage = root / '.update-staging'
     _plain_directory(root)
     _plain_directory(stage)
-    free = shutil.disk_usage(stage).free
-    if free < needed:
+    if shutil.disk_usage(stage).free < needed:
         gigabytes = max(1, (needed + 999_999_999) // 1_000_000_000)
         raise ValueError('There is not enough free disk space to back up your data. '
                          f'The update needs about {gigabytes} GB free.')
     backup = stage / 'carry-backup'
     backup.mkdir(mode=0o700)
     for entry in entries:
-        relative = _relative(entry['path'])
-        source, target = instance.joinpath(*relative.parts), backup.joinpath(*relative.parts)
+        source, target = instance / entry['path'], backup / entry['path']
         kind = entry['type']
         if kind == 'absent':
             continue
@@ -277,29 +264,25 @@ def _backup(root, values):
                 target_file.flush()
                 os.fsync(target_file.fileno())
             private_files.set_private(target, mode=entry['mode'])
-    for entry in reversed(entries):
+    for entry in reversed(entries):  # children first: a saved mode may forbid writing
         if entry['type'] == 'directory':
-            private_files.set_private(backup.joinpath(*_relative(entry['path']).parts), mode=entry['mode'])
-    manifest = {'format': 1, 'paths': [str(path) for path in paths], 'entries': entries, 'complete': True}
+            private_files.set_private(backup / entry['path'], mode=entry['mode'])
     temporary = backup / '.BACKUP.json.tmp'
     with temporary.open('x', encoding='utf-8') as stream:
         private_files.set_private(temporary, mode=0o600)
-        json.dump(manifest, stream, separators=(',', ':'))
+        json.dump({'format': 1, 'paths': [str(path) for path in paths], 'entries': entries, 'complete': True},
+                  stream, separators=(',', ':'))
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, backup / _MANIFEST)
-    with (backup / _MANIFEST).open(encoding='utf-8') as stream:
-        saved = json.load(stream, object_pairs_hook=_unique)
-    checked = _manifest_entries(saved, paths)
-    _check_tree(backup, checked, backup=True)
+    _check_tree(backup, _read_manifest(backup / _MANIFEST, paths), 'The data backup does not match its record')
     return paths
 
 
 def _remove(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
+    info = _lstat(path)
+    if info is None:
         return
     if stat.S_ISDIR(info.st_mode):
         shutil.rmtree(path)
@@ -307,59 +290,46 @@ def _remove(path):
         path.unlink()
 
 
-def _restore_entry(instance, backup, relative, entries, child_index):
+def _restore_entry(instance, backup, relative, entries, children):
     entry = entries[relative]
-    destination = instance.joinpath(*relative.parts)
-    source = backup.joinpath(*relative.parts)
+    destination = instance / relative
     kind = entry['type']
+    info = _lstat(destination)
     if kind == 'absent':
         _remove(destination)
     elif kind == 'directory':
-        try:
-            info = destination.lstat()
-        except FileNotFoundError:
-            info = None
-        if info is not None and not stat.S_ISDIR(info.st_mode):
+        if info and not stat.S_ISDIR(info.st_mode):
             _remove(destination)
             info = None
         if info is None:
             destination.mkdir(mode=0o700)
         private_files.set_private(destination, mode=entry['mode'] | stat.S_IRWXU)
-        children = child_index.get(relative, {})
-        with os.scandir(destination) as scan:
-            actual = {item.name for item in scan}
-        for name in sorted(actual - children.keys()):
+        below = children.get(relative, {})
+        for name in sorted(_names(destination) - below.keys()):
             _remove(destination / name)
             _fault_hook('restore')
-        for name in sorted(children):
-            _restore_entry(instance, backup, children[name], entries, child_index)
+        for name in sorted(below):
+            _restore_entry(instance, backup, below[name], entries, children)
         private_files.set_private(destination, mode=entry['mode'])
     elif kind == 'link':
-        if not _check_entry(destination, entry):
+        if not _matches(destination, entry):
             _remove(destination)
             private_files.make_link(entry['target'], destination)
     else:
-        try:
-            info = destination.lstat()
-        except FileNotFoundError:
-            info = None
-        if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        # A hard-linked file is replaced, not written through.
+        if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             _remove(destination)
-            info = None
-        if info is not None:
+        elif info:
             private_files.set_private(destination, mode=entry['mode'] | stat.S_IWUSR)
+        descriptor = _descriptor(private_files.open_entry, destination.parent, destination.name,
+                                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode=0o600)
         try:
-            descriptor = private_files.open_entry(destination.parent, destination.name,
-                                                  os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode=0o600)
-        except PrivateFileError as exc:
-            raise OSError(str(exc)) from exc
-        try:
-            with _open_read(source) as source_file, os.fdopen(descriptor, 'wb') as target_file:
+            with _open_read(backup / relative) as source, os.fdopen(descriptor, 'wb') as target:
                 descriptor = None
-                shutil.copyfileobj(source_file, target_file, 1024 * 1024)
-                target_file.flush()
-                private_files.set_private(target_file.fileno(), mode=entry['mode'])
-                os.fsync(target_file.fileno())
+                shutil.copyfileobj(source, target, 1024 * 1024)
+                target.flush()
+                private_files.set_private(target.fileno(), mode=entry['mode'])
+                os.fsync(target.fileno())
         finally:
             if descriptor is not None:
                 os.close(descriptor)
@@ -367,33 +337,24 @@ def _restore_entry(instance, backup, relative, entries, child_index):
 
 
 def restore(root, record):
-    """Restore saved paths while the caller holds the instance lifetime lock."""
+    """The caller holds the instance lifetime lock."""
     root = Path(root)
-    if not isinstance(record, dict) or not isinstance(record.get('carry'), dict):
-        raise ValueError('The data backup record is invalid')
+    _require(isinstance(record, dict) and isinstance(record.get('carry'), dict))
     carry = record['carry']
-    if set(carry) != {'backup', 'paths'} or carry['backup'] != BACKUP:
-        raise ValueError('The data backup record is invalid')
+    _require(set(carry) == {'backup', 'paths'} and carry['backup'] == BACKUP)
     paths = _paths(carry['paths'])
-    _plain_directory(root)
-    instance = root / 'instance'
-    backup = root / '.update-staging' / 'carry-backup'
-    _plain_directory(instance)
-    _plain_directory(root / '.update-staging')
-    _plain_directory(backup)
-    manifest_path = backup / _MANIFEST
-    if not stat.S_ISREG(manifest_path.lstat().st_mode):
-        raise ValueError('The data backup record is invalid')
-    with manifest_path.open(encoding='utf-8') as stream:
-        manifest = json.load(stream, object_pairs_hook=_unique)
-    entries = _manifest_entries(manifest, paths)
-    _check_tree(backup, entries, backup=True)
+    instance, backup = root / 'instance', root / BACKUP
+    for folder in (root, instance, root / '.update-staging', backup):
+        _plain_directory(folder)
+    _require(stat.S_ISREG((backup / _MANIFEST).lstat().st_mode))
+    entries = _read_manifest(backup / _MANIFEST, paths)
+    _check_tree(backup, entries, 'The data backup does not match its record')
     for relative in paths:
         _safe_parent(instance, relative)
-    child_index = _children(entries)
+    children = _children(entries)
     for relative in paths:
-        _restore_entry(instance, backup, relative, entries, child_index)
-    _check_tree(instance, entries)
+        _restore_entry(instance, backup, relative, entries, children)
+    _check_tree(instance, entries, 'The data was not restored')
 
 
 def _command(root, command):
@@ -402,13 +363,15 @@ def _command(root, command):
             command, '--prepared-root', str(runtime), '--instance-root', str(root / 'instance')]
 
 
-def _response(line):
+def _parse(line):
     try:
-        value = json.loads(line, object_pairs_hook=_unique)
+        return json.loads(line, object_pairs_hook=_unique)
     except (ValueError, TypeError) as exc:
-        raise ValueError('The update did not answer correctly.') from exc
-    if not isinstance(value, dict) or type(value.get('ok')) is not bool:
-        raise ValueError('The update did not answer correctly.')
+        raise ValueError(_UNANSWERED) from exc
+
+
+def _response(value):
+    _require(isinstance(value, dict) and type(value.get('ok')) is bool, _UNANSWERED)
     return value
 
 
@@ -429,7 +392,7 @@ def _open_log(root, name):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError('unsafe log file')
             private_files.set_private(descriptor, mode=0o600)
-            os.ftruncate(descriptor, 0)
+            os.ftruncate(descriptor, 0)  # only after the checks
             return os.fdopen(descriptor, 'w', encoding='utf-8')
         except BaseException:
             os.close(descriptor)
@@ -443,41 +406,33 @@ def _plan(root, env):
         process = subprocess.run(_command(root, 'plan'), cwd=root, env=env, stdout=subprocess.PIPE,
                                  stderr=errors, text=True)
     lines = process.stdout.splitlines()
-    response = _response(lines[-1] if lines else '')
+    response = _response(_parse(lines[-1] if lines else ''))
     if process.returncode or not response['ok']:
         raise ValueError(_message(response))
     result = response.get('result')
-    if not isinstance(result, dict) or type(result.get('needed')) is not bool:
-        raise ValueError('The update did not answer correctly.')
+    _require(isinstance(result, dict) and type(result.get('needed')) is bool, _UNANSWERED)
     return result
 
 
 def _apply(root, env, progress):
-    current = None
-    last = None
-    steps = ('database', 'instructions', 'agents', 'verify')
-    previous = -1
+    """Follow the step lines, in order, up to the one final answer."""
+    current = last = None
+    seen = 0
     with _open_log(root, 'carry-apply.log') as errors:
         process = subprocess.Popen(_command(root, 'apply'), cwd=root, env=env, stdout=subprocess.PIPE,
                                    stderr=errors, text=True, encoding='utf-8', errors='replace')
         try:
             for line in process.stdout:
-                try:
-                    value = json.loads(line, object_pairs_hook=_unique)
-                except (ValueError, TypeError) as exc:
-                    raise ValueError('The update did not answer correctly.') from exc
-                if isinstance(value, dict) and set(value) == {'step'} and value['step'] in steps and last is None:
-                    index = steps.index(value['step'])
-                    if index != previous + 1:
-                        raise ValueError('The update did not answer correctly.')
+                value = _parse(line)
+                if isinstance(value, dict) and set(value) == {'step'} and value['step'] in _APPLY_STEPS and last is None:
+                    _require(_APPLY_STEPS.index(value['step']) == seen, _UNANSWERED)
                     if current is not None:
                         progress(current, 'done')
-                    current, previous = value['step'], index
+                    current, seen = value['step'], seen + 1
                     progress(current, 'running')
                 else:
-                    if last is not None:
-                        raise ValueError('The update did not answer correctly.')
-                    last = _response(line)
+                    _require(last is None, _UNANSWERED)
+                    last = _response(value)
             status = process.wait()
         except BaseException:
             if process.poll() is None:
@@ -498,6 +453,7 @@ def _apply(root, env, progress):
 
 def _relock(instance_lock):
     deadline = time.monotonic() + _RELOCK_SECONDS
+    busy = "Another program is using Qorqbot's data."
     while True:
         try:
             locks.acquire(instance_lock, exclusive=True, wait=False)
@@ -505,46 +461,43 @@ def _relock(instance_lock):
         except BlockingIOError:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RestoreFailed("Another program is using Qorqbot's data.") from None
+                raise RestoreFailed(busy) from None
             time.sleep(min(0.1, remaining))
         except OSError as exc:
-            raise RestoreFailed("Another program is using Qorqbot's data.") from exc
+            raise RestoreFailed(busy) from exc
 
 
-def backup(root, env, record, save, progress):
-    """Plan the update and save its instance paths before migration."""
-    root = Path(root).absolute()
-    wanted = _plan(root, env)
+def _save_data(root, wanted, record, progress):
+    """Back up what the plan names into record['carry']; the 'backup' step is left running."""
     progress('backup', 'running')
     try:
         paths = _backup(root, wanted.get('backup'))
     except Exception:
         progress('backup', 'failed')
         raise
-    record['phase'] = 'backed-up'
     record['carry'] = {'backup': BACKUP, 'paths': [str(path) for path in paths]}
+
+
+def backup(root, env, record, save, progress):
+    """Plan the update and save its instance paths before migration."""
+    root = Path(root).absolute()
+    _save_data(root, _plan(root, env), record, progress)
+    record['phase'] = 'backed-up'
     save(record)
     progress('backup', 'done')
 
 
 def run(root, env, record, save, progress, instance_lock):
-    """Run the new runtime's offline update, keeping the saved instance for recovery."""
+    """Run the new runtime's offline update; False when none was needed."""
     root = Path(root).absolute()
     wanted = _plan(root, env)
     backed_up = record.get('phase') == 'backed-up'
     if not wanted['needed']:
-        for step in (('database', 'instructions', 'agents') if backed_up
-                     else ('backup', 'database', 'instructions', 'agents')):
+        for step in ('backup', 'database', 'instructions', 'agents')[backed_up:]:
             progress(step, 'skipped')
         return False
     if not backed_up:
-        progress('backup', 'running')
-        try:
-            paths = _backup(root, wanted.get('backup'))
-        except Exception:
-            progress('backup', 'failed')
-            raise
-        record['carry'] = {'backup': BACKUP, 'paths': [str(path) for path in paths]}
+        _save_data(root, wanted, record, progress)
     record['phase'] = 'carrying'
     save(record)
     if not backed_up:
@@ -559,7 +512,7 @@ def run(root, env, record, save, progress, instance_lock):
         _relock(instance_lock)
     if failure is None:
         return True
-    if backed_up:
+    if backed_up:  # the caller of an earlier backup() restores it
         raise ValueError(str(failure)) from failure
     try:
         restore(root, record)
@@ -570,7 +523,6 @@ def run(root, env, record, save, progress, instance_lock):
     try:
         save(record)
     except Exception as exc:
-        record['phase'] = 'carrying'
-        record['carry'] = carry
+        record.update(phase='carrying', carry=carry)
         raise RestoreFailed('The saved data could not be restored.') from exc
     raise ValueError(str(failure)) from failure

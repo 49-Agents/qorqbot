@@ -1,4 +1,3 @@
-"""Installation-local walkthrough progress, separate from operational records."""
 import hashlib
 import json
 from pathlib import Path
@@ -6,20 +5,15 @@ from pathlib import Path
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks, private_files
 
-# Saved step ids, in walkthrough order. Removing an id makes saved progress unreadable, so ids are not removed. "terminal" and
-# "start" belong to steps the walkthrough no longer has; they stay so progress saved earlier still loads (the dashboard resumes
-# such progress at the next existing step), and nothing new is added for them.
+# never remove an id: progress saved with it would become unreadable
 STEPS = ("assistant", "terminal", "start", "focus", "attention", "activity", "calendar", "journal",
-         "projects", "signoffs", "learning", "context", "settings", "privacy", "connect-overview", "browser-setup", "chat",
-         "connectors", "connect-more")
+         "projects", "signoffs", "learning", "context", "settings", "privacy", "connect-overview", "browser-setup",
+         "chat", "connectors", "connect-more")
 STATUSES = {"new", "in_progress", "skipped", "completed"}
-# The pointer at the first Signoff: "armed" when a first walkthrough ends (skipped or completed), "shown" once the dashboard has
-# shown it. Installations whose walkthrough ended before this existed are never armed, so they never see it.
-HINTS = {"armed", "shown"}
+HINTS = {"armed", "shown"}  # of signoff_hint: armed when a first walkthrough ends, shown once the dashboard showed it
 
 
 def _read(path):
-    """The saved record, or None when nothing is saved; a record that cannot be read is an error."""
     if not path.exists():
         return None
     try:
@@ -33,36 +27,31 @@ def _read(path):
 
 
 def progress(runtime_directory, owner_id, change=None):
-    """Read the walkthrough record, or apply ``change``: ``{"status", "step"}`` (walkthrough progress) or
-    ``{"signoff_hint": "shown"}``. Each keeps the other's part."""
-    default = {"version": 1, "status": "new", "step": STEPS[0]}
+    """Read, or apply {"status", "step"} or {"signoff_hint": "shown"}; each keeps the other's part."""
+    fresh = {"version": 1, "status": "new", "step": STEPS[0]}
     directory = Path(runtime_directory) / "dashboard-preferences"
     path = directory / (hashlib.sha256(owner_id.encode()).hexdigest() + "-onboarding.json")
     if change is None:
-        return _read(path) or default
+        return _read(path) or fresh
     walkthrough = (isinstance(change, dict) and set(change) == {"status", "step"}
-                   and isinstance(change["status"], str) and change["status"] in STATUSES
-                   and isinstance(change["step"], str) and change["step"] in STEPS)
-    hint = isinstance(change, dict) and change == {"signoff_hint": "shown"}
-    if not walkthrough and not hint:
+                   and all(isinstance(value, str) for value in change.values())
+                   and change["status"] in STATUSES and change["step"] in STEPS)
+    if not walkthrough and not (isinstance(change, dict) and change == {"signoff_hint": "shown"}):
         raise DomainError("validation_error", "Supply a valid walkthrough status and step")
     directory.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         locks.acquire(lock)
         try:
-            before = _read(path) or default
+            before = _read(path) or fresh
         except DomainError:
-            before = default
+            before = fresh
         saved = {"version": 1, "status": before["status"], "step": before["step"]}
         if before.get("signoff_hint"):
             saved["signoff_hint"] = before["signoff_hint"]
-        if walkthrough:
-            saved.update(status=change["status"], step=change["step"])
-            if (before["status"] in {"new", "in_progress"} and change["status"] in {"skipped", "completed"}
-                    and "signoff_hint" not in saved):
-                saved["signoff_hint"] = "armed"
-        else:
-            saved["signoff_hint"] = "shown"
+        saved.update(change)
+        if (walkthrough and before["status"] in ("new", "in_progress")
+                and change["status"] in ("skipped", "completed")):
+            saved.setdefault("signoff_hint", "armed")
         private_files.replace_entry(directory, path.name, json.dumps(saved).encode(), prefix=".onboarding-",
                                     chmod=False)
         private_files.sync_folder(directory)
