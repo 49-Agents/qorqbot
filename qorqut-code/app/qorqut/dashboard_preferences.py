@@ -1,4 +1,3 @@
-"""Owner UI preferences, outside versioned releases and operational records."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -9,30 +8,36 @@ from qorqut_operations.contracts import DomainError
 from qorqut_system import locks, private_files
 
 
+def _folder(runtime_directory):
+    return Path(runtime_directory) / 'dashboard-preferences'
+
+
 def _owner_file(runtime_directory, owner_id, suffix):
-    return Path(runtime_directory) / 'dashboard-preferences' / (hashlib.sha256(owner_id.encode()).hexdigest() + suffix)
+    return _folder(runtime_directory) / (hashlib.sha256(owner_id.encode()).hexdigest() + suffix)
 
 
 @contextmanager
 def _locked(path):
-    """Hold the cross-process lock of one preferences file; its folder is made first."""
+    """Cross-process lock of one preferences file; creates the folder."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix('.lock').open('a') as lock, locks.held(lock):
         yield
 
 
 def _save(path, value, prefix):
-    private_files.replace_entry(path.parent, path.name, json.dumps(value).encode(), mode=0o600, prefix=prefix, chmod=False)
+    private_files.replace_entry(path.parent, path.name, json.dumps(value).encode(), mode=0o600, prefix=prefix,
+                                chmod=False)
     private_files.fsync_directory(path.parent)
 
 
-def testing_mode(runtime_directory, owner_id, change=None):
-    """Read or set the owner's explicit Testing mode preference.
+def _load(path, message):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise DomainError('operation_failed', message) from None
 
-    The boolean lives in its own file, so enabling or disabling Testing mode
-    never rewrites the saved agent pins. A missing file is the normal default:
-    Testing mode is off until the owner explicitly turns it on.
-    """
+
+def testing_mode(runtime_directory, owner_id, change=None):
     path = _owner_file(runtime_directory, owner_id, '.testing-mode.json')
 
     def valid(value):
@@ -41,29 +46,24 @@ def testing_mode(runtime_directory, owner_id, change=None):
     if change is not None:
         if not valid(change):
             raise DomainError('validation_error', 'Supply exactly an enabled boolean')
-        saved = {'enabled': change['enabled']}
+        saved = dict(change)
         with _locked(path):
             _save(path, saved, '.testing-mode-')
         return saved
     if not path.exists():
         return {'enabled': False}
-    try:
-        saved = json.loads(path.read_text())
-    except (OSError, ValueError, UnicodeError):
-        raise DomainError('operation_failed', 'The saved Testing mode preference could not be read') from None
+    saved = _load(path, 'The saved Testing mode preference could not be read')
     if not valid(saved):
         raise DomainError('operation_failed', 'The saved Testing mode preference is not valid')
     return saved
 
 
-def pins(runtime_directory, owner_id, change=None):
-    """Read, initialize once, or set one pin under a cross-process lock.
+def _is_agent_id(value):
+    return isinstance(value, str) and 1 <= len(value) <= 200
 
-    Per-item writes avoid clobbering changes made in another browser. Retried
-    writes set a desired value rather than toggling it. An empty saved list is
-    authoritative, so stale browser caches never resurrect removed pins.
-    """
-    # Owner identity comes from the authenticated installation, never the URL.
+
+def pins(runtime_directory, owner_id, change=None):
+    """change: {'initialize': ids}, ignored once saved, or {'agent_id', 'pinned'}. A saved empty list stays empty."""
     path = _owner_file(runtime_directory, owner_id, '.json')
     with _locked(path):
         saved = json.loads(path.read_text()) if path.exists() else None
@@ -71,16 +71,17 @@ def pins(runtime_directory, owner_id, change=None):
         if change is not None:
             if set(change) == {'initialize'}:
                 incoming = change['initialize']
-                if not isinstance(incoming, list) or len(incoming) > 200 or any(not isinstance(x, str) or not 1 <= len(x) <= 200 for x in incoming):
+                if not isinstance(incoming, list) or len(incoming) > 200 or not all(map(_is_agent_id, incoming)):
                     raise DomainError('validation_error', 'Invalid saved agent pins')
-                if saved is None: ids = list(dict.fromkeys(incoming))
+                if saved is None:
+                    ids = list(dict.fromkeys(incoming))
             elif set(change) == {'agent_id', 'pinned'}:
-                identity = change['agent_id']
-                if not isinstance(identity, str) or not 1 <= len(identity) <= 200 or type(change['pinned']) is not bool:
+                agent, pinned = change['agent_id'], change['pinned']
+                if not _is_agent_id(agent) or type(pinned) is not bool:
                     raise DomainError('validation_error', 'Supply an agent ID and pinned boolean')
-                ids = [x for x in ids if x != identity]
-                if change['pinned']: ids.append(identity)
-                if len(ids) > 200: raise DomainError('validation_error', 'Too many agent pins')
+                ids = [other for other in ids if other != agent] + ([agent] if pinned else [])
+                if len(ids) > 200:
+                    raise DomainError('validation_error', 'Too many agent pins')
             else:
                 raise DomainError('validation_error', 'Invalid pin preference update')
             saved = {'pinned_agents': ids}
@@ -88,25 +89,18 @@ def pins(runtime_directory, owner_id, change=None):
         return {'initialized': saved is not None, 'pinned_agents': ids}
 
 
-# What the owner's dashboards show, as set from outside a browser: theme, text size and the four desktop alerts.
+# The first value of a field also gives its type.
 DISPLAY_FIELDS = {
     'theme': ('dark', 'light', 'system'),
     'text_size': ('small', 'default', 'large'),
-    'notify_replies': (True, False),
-    'notify_signoffs': (True, False),
-    'notify_reminders': (True, False),
-    'notify_routines': (True, False),
+    **dict.fromkeys(('notify_replies', 'notify_signoffs', 'notify_reminders', 'notify_routines'), (True, False)),
 }
 
 
 def display(runtime_directory, owner_id, change=None):
-    """Read or set the display choices made for the owner outside a browser (the coordinator's ``settings_set``).
+    """Display choices set outside a browser; each browser applies a field once per new revision.
 
-    Theme, text size and desktop alerts live in each browser. A choice saved here is a request to every one of the owner's
-    browsers: each applies a field once, when it first sees that field's revision, and keeps it as its own choice from then on.
-    So a later change made in a browser stays until a newer revision of the same field arrives. ``change`` is a mapping of
-    fields to values; each changed field gets the next revision. Returns ``{"fields": {name: {"value", "revision"}},
-    "revision"}``, where ``revision`` is the highest one given so far (0 when nothing was ever set).
+    Returns {"fields": {name: {"value", "revision"}}, "revision": highest so far, 0 if never set}.
     """
     path = _owner_file(runtime_directory, owner_id, '.display.json')
 
@@ -116,23 +110,22 @@ def display(runtime_directory, owner_id, change=None):
     def read():
         if not path.exists():
             return {}
-        try:
-            saved = json.loads(path.read_text())
-        except (OSError, ValueError, UnicodeError):
-            raise DomainError('operation_failed', 'The saved display choices could not be read') from None
+        saved = _load(path, 'The saved display choices could not be read')
         fields = saved.get('fields') if isinstance(saved, dict) else None
         if not isinstance(fields, dict):
             raise DomainError('operation_failed', 'The saved display choices are not valid')
         return {name: {'value': item['value'], 'revision': item['revision']} for name, item in fields.items()
-                if isinstance(item, dict) and valid(name, item.get('value')) and type(item.get('revision')) is int and item['revision'] > 0}
+                if isinstance(item, dict) and valid(name, item.get('value'))
+                and type(item.get('revision')) is int and item['revision'] > 0}
 
     def answer(fields):
         return {'fields': fields, 'revision': max((item['revision'] for item in fields.values()), default=0)}
 
     if change is None:
         return answer(read())
-    if not isinstance(change, dict) or not change or any(not valid(name, value) for name, value in change.items()):
-        raise DomainError('validation_error', 'Supply display fields with allowed values: ' + ', '.join(sorted(DISPLAY_FIELDS)))
+    if not isinstance(change, dict) or not change or not all(valid(*item) for item in change.items()):
+        raise DomainError('validation_error',
+                          'Supply display fields with allowed values: ' + ', '.join(sorted(DISPLAY_FIELDS)))
     with _locked(path):
         fields = read()
         for revision, name in enumerate(sorted(change), answer(fields)['revision'] + 1):
@@ -142,41 +135,26 @@ def display(runtime_directory, owner_id, change=None):
 
 
 def operational_timezone(runtime_directory, change=None):
-    """Read or set the owner's timezone for the whole installation (Settings > Timezone), and apply it to this process.
-
-    One file for the installation (it has exactly one owner), not one per owner id, so startup can apply it before any
-    session exists. ``change`` is ``{'timezone': name}`` (an installed IANA zone) and takes effect at once, without a
-    restart. Returns ``{'timezone', 'source'}`` where ``source`` is ``owner``, ``environment`` (QORQUT_TIMEZONE) or
-    ``default`` (UTC); the dashboard fills an unset zone from the browser once, so it needs the source.
-    """
     from qorqut.atomic_write import atomic_write
     from qorqut_operations import local_time
-    path = Path(runtime_directory) / 'dashboard-preferences' / 'operational-timezone.json'
-
-    def view():
-        return {'timezone': local_time.current_timezone(), 'source': local_time.timezone_source()}
-
-    if change is None:
-        return view()
-    if not isinstance(change, dict) or set(change) != {'timezone'}:
-        raise DomainError('validation_error', 'Supply exactly a timezone name')
-    name = local_time.valid_zone(change['timezone'])
-    with _locked(path):
-        atomic_write(path, json.dumps({'timezone': name}).encode(), mode=0o600)
-        local_time.set_owner_timezone(name)
-    return view()
+    path = _folder(runtime_directory) / 'operational-timezone.json'
+    if change is not None:
+        if not isinstance(change, dict) or set(change) != {'timezone'}:
+            raise DomainError('validation_error', 'Supply exactly a timezone name')
+        name = local_time.valid_zone(change['timezone'])
+        with _locked(path):
+            atomic_write(path, json.dumps({'timezone': name}).encode(), mode=0o600)
+            local_time.set_owner_timezone(name)
+    return {'timezone': local_time.current_timezone(), 'source': local_time.timezone_source()}
 
 
 def apply_operational_timezone(runtime_directory):
-    """At startup: apply the saved owner timezone, if any. An unreadable or no longer installed value is logged and ignored
-    (the environment or UTC applies) rather than stopping the service."""
     from qorqut_operations import local_time
-    path = Path(runtime_directory) / 'dashboard-preferences' / 'operational-timezone.json'
+    path = _folder(runtime_directory) / 'operational-timezone.json'
     try:
         saved = json.loads(path.read_text())
         local_time.set_owner_timezone(saved['timezone'])
-    except FileNotFoundError:
-        local_time.set_owner_timezone(None)
-    except (OSError, ValueError, UnicodeError, KeyError, TypeError, DomainError):
-        logging.getLogger(__name__).warning('The saved owner timezone is not usable; using the environment or UTC')
+    except (OSError, ValueError, KeyError, TypeError, DomainError) as error:
+        if not isinstance(error, FileNotFoundError):
+            logging.getLogger(__name__).warning('The saved owner timezone is not usable; using the environment or UTC')
         local_time.set_owner_timezone(None)

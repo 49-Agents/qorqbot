@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager, nullcontext
 import errno
+import gc
 from hashlib import sha256
 import json
 import os
@@ -467,6 +468,7 @@ class BackupRestore(unittest.TestCase):
     def incomplete(self, store, expected=None):
         """The restore fails as incomplete, keeps every entry, stays closed and leaves no scratch or open file."""
         descriptors = Path("/proc/self/fd")
+        gc.collect()  # Files the setup left open close here, not somewhere inside the restore.
         opened = len(list(descriptors.iterdir())) if descriptors.is_dir() else None
         with self.assertRaises(DomainError) as raised:
             store.restore(GENERATION, self.target)

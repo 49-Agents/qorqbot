@@ -192,9 +192,9 @@ class UpdateRollbackTests(CarryFixture):
         saved.write_text('the launcher of before')
         (self.root / '.run').mkdir()
         (self.root / '.run/update.json').write_text(json.dumps({
-            **record, 'old_payload_sha256': updater.file_sha(previous / 'PAYLOAD.json'), 'old_launcher_sha256': updater.file_sha(saved)}))
+            **record, 'old_payload_sha256': updater._file_sha(previous / 'PAYLOAD.json'), 'old_launcher_sha256': updater._file_sha(saved)}))
         try:
-            updater.recover(self.root, launcher, self.carry)
+            updater._recover(self.root, launcher, self.carry)
             self.assertEqual(json.loads((self.runtime / 'PAYLOAD.json').read_text())['version'], '9.9.8')
         finally:
             for failed in self.root.glob('.updates/*/update-staging/failed-runtime'):

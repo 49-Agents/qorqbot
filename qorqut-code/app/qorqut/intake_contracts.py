@@ -1,36 +1,3 @@
-"""Typed, versioned contracts for the inbox intake.
-
-One module, no runtime wiring: nothing here registers a tool or touches storage. It fixes the shapes of
-``inbox_resolve``, ``inbox_list``, the shared receipt, the Watcher opening and report, and the interface by which
-per-clause rules judge an item.
-
-Sources:
-
-- ``qorqut-operations/qorqut_operations/application/plans.py`` holds the JSON-schema vocabulary reused below: the public
-  ID pattern (``records/public_ids.py``), ``IDENTITY`` (1..200), ``TEXT`` (1..2000), ``DATE`` and the closed-object
-  style (``additionalProperties`` false, which pydantic spells ``extra='forbid'``).
-- ``qorqut-operations/qorqut_operations/signoffs/submissions.py:117-145`` holds the disposition, reference and reply
-  vocabularies; ``tasks/outcomes.py`` the outcome fields ``tasks_outcome_add`` requires; ``inbox/service.py`` and
-  ``watcher/operations.py`` today's row and opening shapes.
-
-The module lives in the app because pydantic 2.13 is an app dependency only (``app/pyproject.toml:17``);
-``qorqut-operations/contracts.py`` is deliberately stdlib-only. ``SCHEMA_VERSION`` is the version existing payloads
-already carry (``submission_schema_version`` in ``inbox/service.py``).
-
-Placement and versions:
-
-- All four source kinds are first-class. A chat, thread or note ask is referenced only by
-  the ``id`` that ``conversation_history_search`` and ``conversation_history_get`` return, as-is; no private text is
-  copied into the intake queue, and recording an ask from any channel grants no authority to act.
-- ``expected_version`` is refused with ``source``: owner messages are immutable, so a request that carries a source has
-  no version to fence. With ``event_id`` it stays optional in the schema, because whether the event shows a
-  ``source_version`` is a property of the stored row: ``inbox_events.source_revision`` is nullable
-  (``inbox/history.py:37``) and events inserted as direct messages or by dispatch carry none. The server requires it
-  whenever the row shows a version and refuses a stale write with ``StaleVersion``. The half a schema can
-  carry is exported: ``inbox_resolve_request`` forbids ``expected_version`` beside ``source``.
-- ``schema_version`` sits on both requests, both receipt variants and the Watcher report. The two
-  detail payloads carry none: the request that asks for the read carries the version, and each list row carries its own.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -40,37 +7,31 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-SCHEMA_VERSION: Final[int] = 2
-# Version 2 only adds to version 1. A request may still carry 1.
-ACCEPTED_VERSIONS: Final[tuple[int, ...]] = (1, 2)
+# Model docstrings and field descriptions are output: they are the descriptions in the JSON schemas.
 
-# The public short ID is six characters of the 33-character alphabet (``records/public_ids.py:33-34``); a write also
-# accepts the internal integer, written as digits without a sign or a leading zero.
+SCHEMA_VERSION: Final[int] = 2
+ACCEPTED_VERSIONS: Final[tuple[int, ...]] = (1, 2)
 PUBLIC_ID_PATTERN: Final[str] = r"^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$"
-EVENT_ID_PATTERN: Final[str] = rf"{PUBLIC_ID_PATTERN}|^[1-9][0-9]*$"
-# The model names a persisted clause as ``cN``; the server composes the full stable key.
+EVENT_ID_PATTERN: Final[str] = rf"{PUBLIC_ID_PATTERN}|^[1-9][0-9]*$"  # or the internal integer
 CLAUSE_PATTERN: Final[str] = r"^c[1-9][0-9]*$"
 
 SOURCE_KINDS: Final[tuple[str, ...]] = ("signoff_submission", "owner_note", "owner_thread", "owner_chat")
 ITEM_KINDS: Final[tuple[str, ...]] = ("result", "answer", "track", "dependency", "blocker", "information")
 EVENT_STATES: Final[tuple[str, ...]] = ("open", "partial", "handled", "needs_attention", "blocked")
 ROW_STATUSES: Final[tuple[str, ...]] = (*EVENT_STATES, "unavailable")
-# The row ``kind`` adds ``notification`` for an event with no owner input (agent message, dispatch, Watcher report); it is
-# a row value only. The resolve request's ``source`` union stays at the four owner kinds.
-ROW_KINDS: Final[tuple[str, ...]] = (*SOURCE_KINDS, "notification")
+ROW_KINDS: Final[tuple[str, ...]] = (*SOURCE_KINDS, "notification")  # notification: a row without owner input
 RUN_STATES: Final[tuple[str, ...]] = ("queued", "running", "done", "abandoned")
 STALE_CAUSES: Final[tuple[str, ...]] = ("stale_submission_claim", "revision_conflict", "stale_signoff")
 EVIDENCE_KINDS: Final[tuple[str, ...]] = ("action", "reply", "receipt", "outcome")
 REF_TYPES: Final[tuple[str, ...]] = ("signoff", "task", "outcome", "calendar_event", "receipt")
 REPORT_KINDS: Final[tuple[str, ...]] = ("unrecorded_ask", "stalled_work", "someone_waiting")
-# Why the Watcher's promise read lists a promise: every listed one went wrong.
 PROMISE_REASONS: Final[tuple[str, ...]] = ("no_disposition", "closed_without_proof", "target_gone",
                                            "unsettled_on_closed_task")
 
 PublicId = Annotated[str, Field(pattern=PUBLIC_ID_PATTERN, description="The six-character public short ID.")]
-EventId = Annotated[str, Field(pattern=EVENT_ID_PATTERN, description="A public short ID or the internal integer as digits.")]
+EventId = Annotated[str, Field(pattern=EVENT_ID_PATTERN,
+                               description="A public short ID or the internal integer as digits.")]
 ClauseName = Annotated[str, Field(pattern=CLAUSE_PATTERN, description="An event-scoped clause name, c1..cN.")]
-# Each closed vocabulary is written once, above, and unpacked here, so a corrected value is one edit in one place.
 ItemKind = Literal[*ITEM_KINDS]
 RowKind = Literal[*ROW_KINDS]
 EventState = Literal[*EVENT_STATES]
@@ -82,28 +43,39 @@ RefType = Literal[*REF_TYPES]
 ReportKind = Literal[*REPORT_KINDS]
 PromiseReason = Literal[*PROMISE_REASONS]
 RequestVersion = Literal[*ACCEPTED_VERSIONS]
-Identity = Annotated[str, Field(min_length=1, max_length=200)]
-Text = Annotated[str, Field(min_length=1, max_length=2000)]
-When = Annotated[str, Field(max_length=64, description="A time the host's date reader accepts, as tasks_next_check_at does.")]
+
+
+def _string(minimum, maximum, **options):
+    return Annotated[str, Field(min_length=minimum, max_length=maximum, **options)]
+
+
+Identity = _string(1, 200)
+Text = _string(1, 2000)
+When = Annotated[str, Field(max_length=64,
+                            description="A time the host's date reader accepts, as tasks_next_check_at does.")]
 Key = Annotated[str, Field(
-    # source_id may contain colons: the IDs conversation_history_search/get return are a prefix and a row ID joined by
-    # one, as in chat:42, thread:42, task-note:42 and signoff-note:42. Only whitespace is refused. The key stays
-    # parseable from the right: the ordinal is digits and the item kind is a closed vocabulary, so an all-digit last
-    # segment is the optional n.
-    pattern=rf"^(signoff_submission|owner_note|owner_thread|owner_chat):[^\s]+:[1-9][0-9]*:"
-            rf"(result|answer|track|dependency|blocker|information)(:[1-9][0-9]*)?$",
+    # read from the right, because a source id may hold colons
+    pattern=r"^(signoff_submission|owner_note|owner_thread|owner_chat):[^\s]+:[1-9][0-9]*:"
+            r"(result|answer|track|dependency|blocker|information)(:[1-9][0-9]*)?$",
     description="The full stable key <source_kind>:<source_id>:<clause_ordinal>:<item_kind>[:<n>]; "
                 "source_id may contain colons and is read from the right.")]
-OutcomeKey = Annotated[str, Field(min_length=1, max_length=200)]
+OutcomeKey = _string(1, 200)
+
+
+def _many(**options):
+    return Field(default_factory=list, **options)
+
+
+def _exactly_one(model, first, second, message):
+    if (getattr(model, first) is None) == (getattr(model, second) is None):
+        raise ValueError(message)
+    return model
 
 
 class Contract(BaseModel):
     """Closed object, as ``plans.schema`` builds them: an unknown field is refused, never carried along."""
 
     model_config = ConfigDict(extra="forbid")
-
-
-# ----- the typed source ------------------------------------------------------------------------------------------------
 
 
 class SignoffSubmissionSource(Contract):
@@ -138,9 +110,6 @@ Source = Annotated[Union[SignoffSubmissionSource, OwnerNoteSource, OwnerThreadSo
                    Field(discriminator="kind")]
 
 
-# ----- shared references --------------------------------------------------------------------------------------------
-
-
 class Evidence(Contract):
     """What proves a result: an action, reply, receipt or verified Task outcome, by the ID a read shows."""
 
@@ -155,47 +124,26 @@ class Ref(Contract):
     id: Identity
 
 
-# ----- the clause rule interface (interface only, no rules) ---------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class ClauseVerdict:
-    """One clause rule's answer for one item: accepted, or missing with the reasons a client can act on.
-
-    ``why`` says in words which condition failed and what would be accepted. ``reported`` marks accepted evidence that is
-    the agent's own report of the work, not an effect the server can verify."""
-
     status: Literal["accepted", "missing"]
     reasons: tuple[str, ...] = ()
-    why: str = ""
-    reported: bool = False
+    why: str = ""  # which condition failed and what would be accepted
+    reported: bool = False  # accepted on the agent's own report, which the server cannot verify
 
 
 class ClauseRule(Protocol):
-    """How ``inbox_resolve`` asks the per-clause rules about one item.
-
-    ``context`` is the detail read (``InboxDetail``), so a rule sees exactly what the caller's authorized read showed,
-    never more. The contract fixes the signature only; the rules live in ``domains/clause_rules.py``.
-    """
-
     def judge(self, item: Any, context: Any) -> ClauseVerdict:
-        """Return the verdict for ``item`` under ``context``."""
+        """`context` is the InboxDetail the caller was authorized to read."""
 
 
-# ----- items ----------------------------------------------------------------------------------------------------------
-
-# The clause wording an item starts its clause with: 1..200 in ``inbox_resolve`` (stored whole), while the old
-# ``signoffs_submission_resolve`` keeps its 1..8000 bound. Both are one constant each, so a later correction is one line.
 CLAUSE_TEXT_MAX: Final[int] = 200
 LEGACY_CLAUSE_TEXT_MAX: Final[int] = 8000
-
 TASK_TYPES: Final[tuple[str, ...]] = ("task", "story", "customer", "email")
 TASK_STATES: Final[tuple[str, ...]] = ("open", "working", "blocked", "waiting", "done", "cancelled", "needs_input")
-
-ClauseText = Annotated[str, Field(min_length=1, max_length=CLAUSE_TEXT_MAX,
-                                  description="A clause label in the agent's words (1..200, stored whole).")]
-LegacyClauseText = Annotated[str, Field(min_length=1, max_length=LEGACY_CLAUSE_TEXT_MAX,
-                                        description="A clause stored by signoffs_submission_resolve (1..8000).")]
+ClauseText = _string(1, CLAUSE_TEXT_MAX, description="A clause label in the agent's words (1..200, stored whole).")
+LegacyClauseText = _string(1, LEGACY_CLAUSE_TEXT_MAX,
+                           description="A clause stored by signoffs_submission_resolve (1..8000).")
 TaskType = Literal[*TASK_TYPES]
 TaskState = Literal[*TASK_STATES]
 
@@ -207,7 +155,7 @@ class NewTask(Contract):
     task_type: TaskType | None = None
     overview: Annotated[str, Field(max_length=20000)] | None = None
     status: TaskState | None = None
-    assignee_ids: list[UUID] | None = Field(default=None, max_length=100)
+    assignee_ids: list[UUID] | None = Field(None, max_length=100)
     due: date | None = None
 
 
@@ -219,17 +167,15 @@ class Rule(Contract):
 
     @model_validator(mode="after")
     def _filed_or_once(self):
-        if (self.id is None) == (self.one_time is None):
-            raise ValueError("give exactly one of id or one_time")
-        return self
+        return _exactly_one(self, "id", "one_time", "give exactly one of id or one_time")
 
 
 class ClauseItem(Contract):
     """What every item carries: the clause it belongs to (absent = a new clause) and, for a new clause, its label."""
 
-    clause: ClauseName | None = None
+    clause: ClauseName | None = None  # absent: a new clause
     text: ClauseText | None = Field(
-        default=None, description="The clause wording when this item starts a new clause (1..200).")
+        None, description="The clause wording when this item starts a new clause (1..200).")
     rule: Rule | None = None
 
     @model_validator(mode="after")
@@ -263,15 +209,13 @@ class TaskChoice(Contract):
 
     @model_validator(mode="after")
     def _exactly_one_task(self):
-        if (self.task_id is None) == (self.task is None):
-            raise ValueError("give exactly one of task_id or task")
-        return self
+        return _exactly_one(self, "task_id", "task", "give exactly one of task_id or task")
 
 
 class SharesReply(Contract):
     """What an item that waits for this turn's chat reply may add."""
 
-    same_reply: list[Identity | int] | None = Field(default=None, max_length=20, description=(
+    same_reply: list[Identity | int] | None = Field(None, max_length=20, description=(
         "The other messages the same chat reply covers, by event_id or source id; without this a reply awaited for several "
         "messages counts for none of them."))
 
@@ -296,16 +240,14 @@ class AnswerItem(ClauseItem, SharesReply):
 
     kind: Literal["answer"]
     reply_id: Identity | None = None
-    pending_reply: Literal[True] | None = Field(default=None, description=(
+    pending_reply: Literal[True] | None = Field(None, description=(
         "v2.2: a same-turn answer in direct chat, before the reply row exists. Exactly one of reply_id or "
         "pending_reply. The server accepts it only for an owner_chat source; any other source puts the item in "
         "missing with the field reply_id. The host fills the reply ID when the turn's reply is recorded."))
 
     @model_validator(mode="after")
     def _reply_or_pending(self):
-        if (self.reply_id is None) == (self.pending_reply is None):
-            raise ValueError("give exactly one of reply_id or pending_reply")
-        return self
+        return _exactly_one(self, "reply_id", "pending_reply", "give exactly one of reply_id or pending_reply")
 
 
 class TrackItem(ClauseItem, OutcomeFields, TaskChoice):
@@ -344,7 +286,7 @@ class DependencyItem(ClauseItem):
                 raise ValueError("the short form (no Task) carries no outcome fields")
             if self.ref.type != "signoff":
                 raise ValueError("a dependency with no Task may only wait on a Signoff")
-        elif any(value is None for value in outcome):
+        elif None in outcome:
             raise ValueError("a Task-backed dependency needs description, evidence_requirement, next_actor_id and "
                              "next_check_at")
         return self
@@ -365,9 +307,6 @@ class InformationItem(ClauseItem):
 
 Item = Annotated[Union[ResultItem, AnswerItem, TrackItem, DependencyItem, BlockerItem, InformationItem],
                  Field(discriminator="kind")]
-
-
-# ----- the write request ---------------------------------------------------------------------------------------------
 
 
 class InboxResolveRequest(Contract):
@@ -393,7 +332,7 @@ class InboxResolveRequest(Contract):
     source: Source | None = None
     expected_version: Annotated[int, Field(ge=1)] | None = None
     items: list[Item] | None = None
-    complete: bool = Field(default=False, description=(
+    complete: bool = Field(False, description=(
         "v2: the caller declares the clause set complete. The event is handled, atomically, only once complete was "
         "declared (in this or an earlier call; the declaration persists) and every recorded clause has a valid item. "
         "Allowed with event_id and with source; items may be empty beside it."))
@@ -401,14 +340,10 @@ class InboxResolveRequest(Contract):
 
     @model_validator(mode="after")
     def _one_source(self):
-        if (self.event_id is None) == (self.source is None):
-            raise ValueError("give exactly one of event_id or source")
+        _exactly_one(self, "event_id", "source", "give exactly one of event_id or source")
         if self.source is not None and self.expected_version is not None:
             raise ValueError("expected_version is forbidden with source: owner messages are immutable")
         return self
-
-
-# ----- the receipt ---------------------------------------------------------------------------------------------------
 
 
 class _Names(Contract):
@@ -419,13 +354,11 @@ class _Names(Contract):
     """
 
     clause: ClauseName | None = None
-    outcome: PublicId | None = None
+    outcome: PublicId | None = None  # receipts of `tasks_update` name outcomes, which have no clause
 
     @model_validator(mode="after")
     def _clause_or_outcome(self):
-        if (self.clause is None) == (self.outcome is None):
-            raise ValueError("give exactly one of clause or outcome")
-        return self
+        return _exactly_one(self, "clause", "outcome", "give exactly one of clause or outcome")
 
 
 class SavedItem(_Names):
@@ -490,18 +423,18 @@ class CompactReceipt(Contract):
     """
 
     schema_version: Literal[2] = SCHEMA_VERSION
-    saved: list[SavedItem] = Field(default_factory=list)
-    remaining: list[ClauseName] = Field(default_factory=list)
-    missing: list[MissingItem] = Field(default_factory=list)
-    conflicts: list[ConflictItem] = Field(default_factory=list)
-    pending: list[PendingItem] | None = Field(default=None, description=(
+    saved: list[SavedItem] = _many()
+    remaining: list[ClauseName] = _many()
+    missing: list[MissingItem] = _many()
+    conflicts: list[ConflictItem] = _many()
+    pending: list[PendingItem] | None = Field(None, description=(
         "v2.2: clauses that stay in remaining but need nothing more from the agent; the host completes them."))
     event_state: EventState
-    untold: str | None = Field(default=None, description="The results and blockers the owner has not been told of.")
-    also_pending: str | None = Field(default=None, description="Other messages that wait for the same chat reply.")
-    lasting_rule: str | None = Field(default=None, description="Words of the owner that read as a lasting rule.")
+    untold: str | None = Field(None, description="The results and blockers the owner has not been told of.")
+    also_pending: str | None = Field(None, description="Other messages that wait for the same chat reply.")
+    lasting_rule: str | None = Field(None, description="Words of the owner that read as a lasting rule.")
     run_state: RunState | None = None
-    next_action: NextAction | None = Field(default=None, description=(
+    next_action: NextAction | None = Field(None, description=(
         "v2.4: present only on the receipt of an inbox_resolve on an owner message while no clause is recorded: the "
         "closing call (one information item plus complete: true)."))
 
@@ -509,7 +442,7 @@ class CompactReceipt(Contract):
 class FullReceipt(CompactReceipt):
     """The ``response_detail=full`` variant: every saved entry also carries its full stable key."""
 
-    saved: list[FullSavedItem] = Field(default_factory=list)
+    saved: list[FullSavedItem] = _many()
 
 
 class StaleVersion(Contract):
@@ -519,9 +452,6 @@ class StaleVersion(Contract):
     current_version: Annotated[int, Field(ge=1)]
     receipt: CompactReceipt
     cause: StaleCause
-
-
-# ----- the read ------------------------------------------------------------------------------------------------------
 
 
 class InboxListRequest(Contract):
@@ -553,7 +483,7 @@ class InboxListRow(Contract):
     owner_note: bool = False
     submission_id: Identity | None = None
     event_type: str
-    summary: Annotated[str, Field(max_length=200)] | None = Field(default=None, description=(
+    summary: Annotated[str, Field(max_length=200)] | None = Field(None, description=(
         "v2: a short summary of the event, at most 200 characters (may be empty)."))
 
 
@@ -586,9 +516,9 @@ class InboxStatus(Contract):
     needs_attention: Annotated[int, Field(ge=0)] | None = None
     blank_acknowledged: Annotated[int, Field(ge=0)] | None = None
     untold: Annotated[int, Field(ge=0)] | None = None
-    untold_oldest: list[UntoldItem] | None = Field(default=None, max_length=5)
+    untold_oldest: list[UntoldItem] | None = Field(None, max_length=5)
     idle_work: Annotated[int, Field(ge=0)] | None = None
-    idle_work_oldest: list[IdleItem] | None = Field(default=None, max_length=5)
+    idle_work_oldest: list[IdleItem] | None = Field(None, max_length=5)
 
 
 class InboxListResponse(Contract):
@@ -597,7 +527,7 @@ class InboxListResponse(Contract):
     The server may return the older row fields beside these. This model is the target.
     """
 
-    items: list[InboxListRow] = Field(default_factory=list)
+    items: list[InboxListRow] = _many()
     next_cursor: Annotated[int, Field(ge=0)] | None = None
     status: InboxStatus
 
@@ -608,7 +538,7 @@ class Ask(Contract):
     clause: ClauseName
     kind: ItemKind
     text: ClauseText
-    text_cut: bool = Field(default=False, description="True only when a legacy clause longer than 200 was cut.")
+    text_cut: bool = Field(False, description="True only when a legacy clause longer than 200 was cut.")
 
 
 class FullAsk(Contract):
@@ -620,7 +550,6 @@ class FullAsk(Contract):
 
 
 def ask_from_clause(clause: str, kind: str, stored_text: str) -> Ask:
-    """The compact ``asks`` entry for a stored clause: cut to 200, ``text_cut`` true only when it had to be cut."""
     return Ask(clause=clause, kind=kind, text=stored_text[:CLAUSE_TEXT_MAX],
                text_cut=len(stored_text) > CLAUSE_TEXT_MAX)
 
@@ -639,9 +568,9 @@ class TaskView(Contract):
     id: PublicId
     title: Annotated[str, Field(min_length=1, max_length=1000)]
     status: TaskState
-    closed_at: When | None = Field(default=None, description="Absent while open or when the closing time is unknown.")
-    archived: Literal[True] | None = Field(default=None, description="Present, and true, only when the Task is archived.")
-    workers: list[Worker] = Field(default_factory=list)
+    closed_at: When | None = Field(None, description="Absent while open or when the closing time is unknown.")
+    archived: Literal[True] | None = Field(None, description="Present, and true, only when the Task is archived.")
+    workers: list[Worker] = _many()
 
 
 class InboxDetail(Contract):
@@ -653,10 +582,10 @@ class InboxDetail(Contract):
 
     input: dict[str, Any] = Field(description="The exact authorized input, never truncated.")
     source_version: Annotated[int, Field(ge=1)] | None = None
-    asks: list[Ask] = Field(default_factory=list)
-    links: list[Ref] = Field(default_factory=list)
-    receipt_ids: list[Identity] = Field(default_factory=list)
-    missing_evidence: list[MissingItem] = Field(default_factory=list)
+    asks: list[Ask] = _many()
+    links: list[Ref] = _many()
+    receipt_ids: list[Identity] = _many()
+    missing_evidence: list[MissingItem] = _many()
     next_action: NextAction | None = None
     tasks: Annotated[list[TaskView], Field(max_length=5)] | None = None
     tasks_total: Annotated[int, Field(ge=1)] | None = None
@@ -665,10 +594,7 @@ class InboxDetail(Contract):
 class FullInboxDetail(InboxDetail):
     """The full detail variant: every ask carries its whole stored clause text."""
 
-    asks: list[FullAsk] = Field(default_factory=list)
-
-
-# ----- the Watcher ---------------------------------------------------------------------------------------------------
+    asks: list[FullAsk] = _many()
 
 
 class Window(Contract):
@@ -707,19 +633,19 @@ class WatcherItem(Contract):
     evidence: Annotated[str, Field(min_length=1, max_length=600,
                                    description="The owner's exact words with time, or a record ID and title.")]
     record: Identity | None = Field(
-        default=None, description="v2.6: the ID of the record the item stands on; the tool requires it.")
+        None, description="v2.6: the ID of the record the item stands on; the tool requires it.")
     check_receipt: Identity | None = Field(
-        default=None, description="v2.6: what watcher_ask_check returned for the owner's or agent's message that record names.")
+        None, description="v2.6: what watcher_ask_check returned for the owner's or agent's message that record names.")
 
 
 class WatcherReport(Contract):
     """The one report: the model supplies items and a summary, the host binds the run."""
 
     schema_version: RequestVersion = SCHEMA_VERSION
-    items: Annotated[list[WatcherItem], Field(max_length=12)] = Field(default_factory=list)
+    items: Annotated[list[WatcherItem], Field(max_length=12)] = _many()
     summary: Annotated[str, Field(min_length=1, max_length=4000)]
     window_receipt: Identity | None = Field(
-        default=None, description="v2.6: what the last page of watcher_window_read returned; the tool requires it.")
+        None, description="v2.6: what the last page of watcher_window_read returned; the tool requires it.")
 
 
 class Promise(Contract):
@@ -739,7 +665,7 @@ class Promise(Contract):
     item_kind: ItemKind | None = None
     task_id: PublicId | None = None
     outcome_id: PublicId | None = None
-    signoff_id: PublicId | None = Field(default=None, description="Present when the missing target is a Signoff.")
+    signoff_id: PublicId | None = Field(None, description="Present when the missing target is a Signoff.")
 
     @model_validator(mode="after")
     def _clause_rows_name_their_source(self):
@@ -754,12 +680,9 @@ class WatcherPromises(Contract):
     """v2: ``watcher_promises_list``, a Watcher-only read with no arguments; the host binds the run and its window."""
 
     window: Window
-    items: Annotated[list[Promise], Field(max_length=50)] = Field(default_factory=list)
+    items: Annotated[list[Promise], Field(max_length=50)] = _many()
     total: Annotated[int, Field(ge=0)]
     more: bool = False
-
-
-# ----- Task progress evidence (v2) -----------------------------------------------------------------------------------
 
 
 class TaskEvidence(Contract):
@@ -770,36 +693,19 @@ class TaskEvidence(Contract):
 
     outcome_id: PublicId
     evidence: Evidence
-    next_actor_id: Identity | None = Field(default=None, description="v2.1: absent keeps the outcome's next actor.")
-    next_check_at: When | None = Field(default=None, description="v2.1: absent keeps the outcome's next check.")
-
-
-# ----- JSON Schema export --------------------------------------------------------------------------------------------
+    next_actor_id: Identity | None = Field(None, description="v2.1: absent keeps the outcome's next actor.")
+    next_check_at: When | None = Field(None, description="v2.1: absent keeps the outcome's next check.")
 
 
 def json_schemas() -> dict[str, dict[str, Any]]:
-    """The JSON Schema of every exported contract, keyed by its stable name.
-
-    The snapshot test commits the result for each ``SCHEMA_VERSION`` (contracts-v1.json, contracts-v2.json); a changed schema is a new version, never a silent
-    edit. ``inbox_resolve_request`` carries one structural rule a pydantic model cannot express as a field bound:
-    ``expected_version`` is forbidden beside ``source`` (Draft 2020-12 ``if``/``then``). The other half of that rule, that a
-    version is required once the stored event shows one, is server-side and named in the docstring.
-    """
+    """The committed snapshot of these is compared: a changed schema needs a new SCHEMA_VERSION."""
     schemas = {name: model.model_json_schema() for name, model in (
-        ("inbox_resolve_request", InboxResolveRequest),
-        ("inbox_list_request", InboxListRequest),
-        ("inbox_list_row", InboxListRow),
-        ("inbox_list_response", InboxListResponse),
-        ("inbox_detail", InboxDetail),
-        ("full_inbox_detail", FullInboxDetail),
-        ("compact_receipt", CompactReceipt),
-        ("full_receipt", FullReceipt),
-        ("stale_version", StaleVersion),
-        ("watcher_opening", WatcherOpening),
-        ("watcher_report", WatcherReport),
-        ("watcher_promises", WatcherPromises),
-        ("task_evidence", TaskEvidence),
-    )}
+        ("inbox_resolve_request", InboxResolveRequest), ("inbox_list_request", InboxListRequest),
+        ("inbox_list_row", InboxListRow), ("inbox_list_response", InboxListResponse), ("inbox_detail", InboxDetail),
+        ("full_inbox_detail", FullInboxDetail), ("compact_receipt", CompactReceipt), ("full_receipt", FullReceipt),
+        ("stale_version", StaleVersion), ("watcher_opening", WatcherOpening), ("watcher_report", WatcherReport),
+        ("watcher_promises", WatcherPromises), ("task_evidence", TaskEvidence))}
+    # a rule pydantic cannot express as a field bound
     schemas["inbox_resolve_request"] = {
         **schemas["inbox_resolve_request"],
         "if": {"required": ["source"]},
