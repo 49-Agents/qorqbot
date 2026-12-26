@@ -15,6 +15,7 @@ from qorqut_agentic.cli import OPERATIONS
 from qorqut_operations.application.plans import UUID as ID_SCHEMA
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.records.public_ids import is_public
 
 from qorqut.agents.global_scope import active_role_holder, reaches_project
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
@@ -32,12 +33,13 @@ MANAGEMENT_OPERATIONS = frozenset(OPERATIONS) - ORDINARY_OPERATIONS
 CAPABILITY = "manage_agentic_layer"
 
 
-def validate_context(context):
-    """Validate routing only; authority always comes from the current profile."""
+def validate_context(context, *, short_ids=False):
+    """Validate routing only; authority always comes from the current profile. With ``short_ids`` (the helper, before the
+    service has turned it into the full one) the Project may be named by the short id agents are shown."""
     if not isinstance(context, dict) or set(context) - {"project_id", "work_type"}:
         raise DomainError("invalid_request", "Context accepts only project_id and work_type")
     project = context.get("project_id")
-    if "project_id" in context:
+    if "project_id" in context and not (short_ids and is_public(project)):
         try:
             if not isinstance(project, str) or str(UUID(project)) != project:
                 raise ValueError

@@ -19,6 +19,7 @@ from qorqut_agentic.errors import AgenticError, InvalidRequestError, Unavailable
 from qorqut_agentic.runtime import LocalProcessRuntime
 from qorqut_agentic.util import check_operation_id
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.records.public_ids import is_internal, is_public
 
 from qorqut.bootstrap.client import load_registration
 from qorqut.bootstrap.mcp_reconnect import ReconnectBridge
@@ -74,7 +75,7 @@ def request_parts(request):
             raise InvalidRequestError("attribution accepts only reason and source_refs")
     context = request.get("context", {})
     try:
-        validate_context(context)
+        validate_context(context, short_ids=True)
     except DomainError as exc:
         raise InvalidRequestError(exc.message) from None
     return operation, dict(arguments), dict(context)
@@ -158,7 +159,11 @@ class NativeClient:
         if not isinstance(selection, dict) or not isinstance(selection.get("package_ids"), list):
             raise AgenticError("Native access must supply explicit eligible packages", code="access_unavailable")
         Selection.from_value(selection)
-        if any(selection.get(field) != context.get(field) for field in ("project_id", "work_type")):
+        project = context.get("project_id")
+        # A Project named by its short id is answered with its full one; anything else comes back as it was asked.
+        routed = (is_internal(selection.get("project_id")) if is_public(project)
+                  else selection.get("project_id") == project)
+        if not routed or selection.get("work_type") != context.get("work_type"):
             raise AgenticError("Native routing does not match authorized context", code="access_unavailable")
         if operation in MANAGEMENT_OPERATIONS and not value["can_manage"]:
             raise UnavailableError("Toolkit management is not authorized")
@@ -173,6 +178,9 @@ class NativeClient:
     def execute(self, request):
         self.local_effect_started = False
         operation, arguments, context = request_parts(request)
+        if is_public(context.get("project_id")):
+            # Runs save the full id, so everything below compares and routes by it.
+            context = {**context, "project_id": self.access(operation, context)["selection"]["project_id"]}
         existing_workflow = operation.startswith("workflows.") and operation != "workflows.start"
         # Existing runs carry their own routing; histories/receipts remain owned
         # after that original project's grant changes. No caller context can

@@ -14,7 +14,10 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from qorqut_agentic.layer import AgenticLayer
+
 from qorqut.agentic import access as native_access
+from qorqut.agentic.client import NativeClient
 from qorqut.agents.diagnostics import AgentDiagnostics
 from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut.composition.assembly import host_assembly
@@ -23,7 +26,7 @@ from qorqut.domains.projects import ProjectRecords, access
 from qorqut.domains.projects.compose import OPERATIONS
 from qorqut.domains.projects.lookup import ProjectLookup
 from qorqut.service.changes import ChangeFeed
-from qorqut.transport import mcp
+from qorqut.transport import mcp, mcp_presentation
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
@@ -31,6 +34,8 @@ from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDe
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.records import public_ids
 from qorqut_operations.storage.database import Database
+
+from test_agentic_native_client import FLOW, MANIFEST
 
 try:
     from starlette.applications import Starlette
@@ -344,11 +349,59 @@ class MCPTests(Harness):
     def test_agentic_access_with_a_project_inside_native_access(self):
         result = self.access(project_id=self.alpha, work_type='research')
         self.assertEqual(result['status'], 'ok', result)
-        self.assertEqual(result['data']['selection'], {'project_id': self.shown(self.alpha), 'work_type': 'research'})
+        self.assertEqual(result['data']['selection'], {'project_id': self.alpha, 'work_type': 'research'})
         self.assertEqual(self.selections, [{'project_id': self.alpha, 'work_type': 'research'}])
         # It reads where the caller is: the Project is routing context, not the selected scope.
         self.assertEqual(self.options, [None])
         self.assertEqual(self.policy.scopes, [('agentic_access', None)])
+
+    def helper(self):
+        """The native helper of this agent on a real toolkit: its registration names full ids, and what it is sent is
+        what the transport sends."""
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        layer = AgenticLayer.initialize(base / 'tree', base / 'state')
+        layer.authoring.import_package(
+            {'actor_id': 'tests', 'actor_kind': 'host', 'reason': 'native helper tests'}, 'native-test',
+            {'files': [{'path': 'agentic.yaml', 'content': MANIFEST}, {'path': 'workflows/flow.yaml', 'content': FLOW}]})
+        self.registry.get('agentic_access').read.__self__.view = NS(layer=layer, selection=lambda profile, **context: {
+            'package_ids': ['native-test'], 'project_id': context.get('project_id'), 'work_type': context.get('work_type')})
+        registration = base / 'workspace/.qorqut/registration.json'
+        registration.parent.mkdir(parents=True)
+        registration.write_text(json.dumps({
+            'schema_version': 1, 'registration_id': self.registration, 'agent_id': self.agent,
+            'workspace': str(base / 'workspace'), 'service_url': 'http://127.0.0.1:1/mcp',
+            'credential_file': '.qorqut/credential'}), encoding='utf-8')
+
+        def handle(message):
+            if message['method'] != 'tools/call':
+                return {'jsonrpc': '2.0', 'id': message.get('id'), 'result': {}}
+            with patch.object(native_access, 'current_agent_credential', lambda *a, **k: None):
+                result = self.send(message['params']['name'], message['params']['arguments'])
+            text = mcp_presentation.serialize(mcp_presentation.finalize(result))
+            return {'jsonrpc': '2.0', 'id': message['id'], 'result': {
+                'content': [{'type': 'text', 'text': text}], 'isError': result['status'] == 'error'}}
+        return NativeClient(registration, bridge=NS(handle=handle, close=lambda: None))
+
+    def test_the_native_helper_starts_and_lists_a_workflow_with_the_answer_it_is_sent(self):
+        client = self.helper()
+        start = {'operation': 'workflows.start', 'arguments': {'ref': 'native-test/flow', 'operation_id': 'start-1'}}
+        run = client.execute(start)['run']
+        # A run belongs to the agent by its full id, whatever ids agents are shown.
+        self.assertEqual(run['actor'], {'actor_id': self.agent, 'actor_kind': 'agent'})
+        self.assertEqual([entry['run_id'] for entry in client.execute({'operation': 'workflows.list', 'arguments': {}})['runs']],
+                         [run['run_id']])
+
+    def test_the_native_helper_takes_a_project_by_the_id_agents_are_shown(self):
+        client = self.helper()
+        self.send('project_record_get', {'project_id': self.alpha})
+        short = self.shown(self.alpha)
+        self.assertTrue(public_ids.is_public(short), short)
+        arguments = {'ref': 'native-test/flow', 'operation_id': 'start-1'}
+        run = client.execute({'operation': 'workflows.start', 'arguments': arguments, 'context': {'project_id': short}})['run']
+        self.assertEqual(run['selection']['project_id'], self.alpha)
+        for named in (short, self.alpha):
+            listed = client.execute({'operation': 'workflows.list', 'arguments': {}, 'context': {'project_id': named}})
+            self.assertEqual([entry['run_id'] for entry in listed['runs']], [run['run_id']], named)
 
     def test_agentic_access_refuses_an_archived_or_unknown_project_itself(self):
         with self.db.transaction() as uow:
