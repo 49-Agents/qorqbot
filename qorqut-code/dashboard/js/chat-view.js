@@ -6,6 +6,8 @@
 // Presentation only: this module makes no request, stores no draft, never sorts, never decides who may write and never acknowledges
 // anything. Controllers hand it normalized data and receive plain callbacks.
 // Times: a clock above the first message of an hour, a day line where the date changes, and the exact time beside Copy.
+// A paste longer than this is attached as a text file where the composer takes files.
+const LONG_PASTE_CHARS = 4000;
 const CHAT_VIEW_TIME = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit'});
 const CHAT_VIEW_FULL_TIME = new Intl.DateTimeFormat(undefined, {dateStyle:'full', timeStyle:'long'});
 const CHAT_VIEW_EXACT_TIME = new Intl.DateTimeFormat(undefined, {dateStyle:'medium', timeStyle:'medium'});
@@ -1553,10 +1555,13 @@ function mountChatView(host, options = {}) {
       const data = event.clipboardData;
       const files = data?.files?.length ? [...data.files] : [...(data?.items || [])]
         .filter(item => item.kind === 'file').map(item => item.getAsFile()).filter(Boolean);
+      let text = data?.getData('text/plain') || '';
+      // A long paste travels as a text file, so the message limit cannot cut it short.
+      const long = text.length > LONG_PASTE_CHARS && !attach.disabled;
+      if (long) { files.push(new File([text], 'pasted-text.txt', {type: 'text/plain'})); text = ''; }
       if (!files.length) return; // Ordinary text pastes keep the browser's editing behaviour.
       event.preventDefault();
       if (attach.disabled) return;
-      const text = data.getData('text/plain');
       if (text) {
         input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
         resizeComposer(); emit('onDraft', input.value);
