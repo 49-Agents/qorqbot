@@ -6,8 +6,6 @@ same corpus through each checkout's presentation/finalization/serialization.
 No companion repos, production records, providers, or character-token fallback.
 Requires the service, test and benchmark dependency extras.
 """
-from __future__ import annotations
-
 import argparse
 from functools import lru_cache
 import hashlib
@@ -40,7 +38,6 @@ def tokenizer():
 
 
 def tokens(text):
-    # Tool results contain literal authored text, not model control tokens.
     return len(tokenizer().encode(text, disallowed_special=()))
 
 
@@ -53,75 +50,74 @@ def collect(repo):
     from starlette.testclient import TestClient
     from mcp_efficiency_support import isolated_service, seed_reads
 
-    with TemporaryDirectory(prefix="mcp-read-measure-") as directory:
-        with isolated_service(Path(directory)) as service:
-            records = seed_reads(service)
-            with TestClient(service.web) as client:
-                headers = {name: service.initialize(client, principal) for name, principal in (
-                    ("coordinator", service.ordu), ("manager", service.agent), ("recipient", service.agent))}
-                cases = {}
+    with TemporaryDirectory(prefix="mcp-read-measure-") as directory, isolated_service(Path(directory)) as service:
+        records = seed_reads(service)
+        with TestClient(service.web) as client:
+            headers = {name: service.initialize(client, principal) for name, principal in (
+                ("coordinator", service.ordu), ("manager", service.agent), ("recipient", service.agent))}
+            cases = {}
 
-                def read(key, operation, arguments, *, actor="coordinator", detail="summary", error=False):
-                    value = service.tool(client, headers[actor], operation,
-                        {**arguments, "response_detail": "full"})["decoded"]
-                    assert value["status"] == ("error" if error else "ok"), value
-                    cases[key] = {"operation": operation, "value": value, "arguments": arguments,
-                                  "after_detail": detail}
-                    return value.get("data", {})
+            def read(key, operation, arguments, *, actor="coordinator", detail="summary", error=False):
+                value = service.tool(client, headers[actor], operation,
+                                     {**arguments, "response_detail": "full"})["decoded"]
+                assert value["status"] == ("error" if error else "ok"), value
+                cases[key] = {"operation": operation, "value": value, "arguments": arguments, "after_detail": detail}
+                return value.get("data", {})
 
-                focus = []
-                offset = 0
+            def paged(prefix, operation, arguments, at, field, **options):
+                keys = []
                 while True:
-                    key = f"focus_page_{len(focus) + 1}"
-                    page = read(key, "focus_get", {"scope": "global", "limit": 2, "offset": offset})
-                    focus.append(key)
-                    offset = page["next_offset"]
-                    if offset is None:
-                        break
-                activity, cursor = [], None
-                while True:
-                    key = f"activity_page_{len(activity) + 1}"
-                    arguments = {"limit": 1, **({"cursor": cursor} if cursor else {})}
-                    page = read(key, "agents_activity_list", arguments, actor="manager")
-                    activity.append(key)
-                    cursor = page["next_cursor"]
-                    if cursor is None:
-                        break
-                target = {"scope": "global", "item_id": records["cards"][-1]["id"]}
-                read("focus_item", "focus_get", target, detail="compact")
-                read("evidence_thread", "focus_get", {**target, "conversation": True}, detail="compact")
-                assert "thread" in cases["evidence_thread"]["value"]["data"]["item"]
-                read("task_work", "tasks_get", {"task_id": records["tasks"][1]["id"]}, actor="manager", detail="compact")
-                read("inbox", "inbox_list", {"consumer_id": records["consumer"]}, actor="recipient", detail="compact")
-                read("config", "agent_config_get", {}, actor="manager")
-                cases["context"] = {**cases["config"], "after_detail": "context", "before_detail": "context"}
-                read("missing_task", "tasks_get", {"task_id": "missing-benchmark-task"},
-                     actor="manager", detail="compact", error=True)
-                service.fixture.update(service.agent, {"assignment_brief": "Validate pilot evidence, then coordinate the approved rollout."})
-                read("refresh_config", "agent_config_get", {}, actor="manager")
-                assert cases["refresh_config"]["value"]["data"]["effective_config"]["profile_revision"] > cases["config"]["value"]["data"]["effective_config"]["profile_revision"]
-                cases["refresh_context"] = {**cases["refresh_config"], "after_detail": "context", "before_detail": "context"}
+                    keys.append(f"{prefix}_{len(keys) + 1}")
+                    at = read(keys[-1], operation, arguments(at), **options)[field]
+                    if at is None:
+                        return keys
 
-                descriptors = {}
-                for name in ("focus_get", "agents_activity_list", "agent_config_get"):
-                    descriptor = service.runtime.registry.get(name)
-                    from qorqut_operations.contracts import plain
-                    descriptors[name] = {"name": name, "input_schema": plain(descriptor.input_schema),
-                        "transport_only": descriptor.transport_only, "effect_kind": descriptor.effect_kind,
-                        "alias_bindings": plain(descriptor.alias_bindings), "description": descriptor.description}
-    # Both projections see exactly these bytes, including generated identities,
-    # timestamps and paths. Hash them so a report identifies its precise corpus.
+            focus = paged("focus_page", "focus_get", lambda offset: {"scope": "global", "limit": 2, "offset": offset},
+                          0, "next_offset")
+            activity = paged("activity_page", "agents_activity_list",
+                             lambda cursor: {"limit": 1, **({"cursor": cursor} if cursor else {})},
+                             None, "next_cursor", actor="manager")
+            target = {"scope": "global", "item_id": records["cards"][-1]["id"]}
+            read("focus_item", "focus_get", target, detail="compact")
+            read("evidence_thread", "focus_get", {**target, "conversation": True}, detail="compact")
+            assert "thread" in cases["evidence_thread"]["value"]["data"]["item"]
+            read("task_work", "tasks_get", {"task_id": records["tasks"][1]["id"]}, actor="manager", detail="compact")
+            read("inbox", "inbox_list", {"consumer_id": records["consumer"]}, actor="recipient", detail="compact")
+            read("config", "agent_config_get", {}, actor="manager")
+            cases["context"] = {**cases["config"], "after_detail": "context", "before_detail": "context"}
+            read("missing_task", "tasks_get", {"task_id": "missing-benchmark-task"},
+                 actor="manager", detail="compact", error=True)
+            service.fixture.update(service.agent,
+                                   {"assignment_brief": "Validate pilot evidence, then coordinate the approved rollout."})
+            read("refresh_config", "agent_config_get", {}, actor="manager")
+            revision = [cases[key]["value"]["data"]["effective_config"]["profile_revision"]
+                        for key in ("refresh_config", "config")]
+            assert revision[0] > revision[1]
+            cases["refresh_context"] = {**cases["refresh_config"], "after_detail": "context", "before_detail": "context"}
+
+            descriptors = {}
+            for name in ("focus_get", "agents_activity_list", "agent_config_get"):
+                descriptor = service.runtime.registry.get(name)
+                from qorqut_operations.contracts import plain
+                descriptors[name] = {"name": name, "input_schema": plain(descriptor.input_schema),
+                                     "transport_only": descriptor.transport_only, "effect_kind": descriptor.effect_kind,
+                                     "alias_bindings": plain(descriptor.alias_bindings),
+                                     "description": descriptor.description}
+
+    def same(*keys):
+        return {"before": list(keys), "after": list(keys)}
+
+    # The corpus (identities, timestamps, paths included) is replayed byte for byte through both checkouts.
     scenarios = {
         "ordinary_triage": {"before": focus + activity + ["config"],
                             "after": focus + ["focus_item"] + activity + ["config"]},
-        "task_work": {"before": ["task_work"], "after": ["task_work"]},
-        "inbox_processing": {"before": ["inbox"], "after": ["inbox"]},
-        "project_entry": {"before": ["config", "context"], "after": ["config", "context"]},
+        "task_work": same("task_work"),
+        "inbox_processing": same("inbox"),
+        "project_entry": same("config", "context"),
         "evidence_heavy_review": {"before": focus + ["evidence_thread", "task_work"],
                                   "after": focus + ["focus_item", "evidence_thread", "task_work"]},
-        "configuration_change_recovery": {"before": ["refresh_config", "refresh_context"],
-                             "after": ["refresh_config", "refresh_context"]},
-        "error_then_retry": {"before": ["missing_task", "task_work"], "after": ["missing_task", "task_work"]},
+        "configuration_change_recovery": same("refresh_config", "refresh_context"),
+        "error_then_retry": same("missing_task", "task_work"),
     }
     return {"cases": cases, "descriptors": descriptors, "scenarios": scenarios}
 
@@ -142,14 +138,14 @@ def measure(repo, profile, corpus):
         wire = {"content": [{"type": "text", "text": text}], "isError": value["status"] == "error"}
         arguments = {**case["arguments"], **({"response_detail": detail} if detail != "compact" else {})}
         rows[key] = {"operation": case["operation"], "detail": detail,
-            "characters": len(text), "tokens": tokens(text), "mcp_result_tokens": tokens(packed(wire)),
-            "request_tokens": tokens(packed({"name": case["operation"], "arguments": arguments}))}
+                     "characters": len(text), "tokens": tokens(text), "mcp_result_tokens": tokens(packed(wire)),
+                     "request_tokens": tokens(packed({"name": case["operation"], "arguments": arguments}))}
     descriptors = {key: SimpleNamespace(**value) for key, value in corpus["descriptors"].items()}
     registry = SimpleNamespace(get=lambda name: descriptors[name])
     definitions = [{"name": name, "description": descriptor.description + presentation.description(name),
                     "inputSchema": tool_schema(registry, name)} for name, descriptor in descriptors.items()]
     return {"measurements": rows, "three_tool_definition_tokens": tokens(packed(definitions)),
-        "source": source_identity(repo)}
+            "source": source_identity(repo)}
 
 
 def source_identity(repo):
@@ -160,43 +156,51 @@ def source_identity(repo):
             "sha256": {path: hashlib.sha256((Path(repo) / path).read_bytes()).hexdigest() for path in files}}
 
 
+def _reduction(before, after):
+    return 100 * (1 - after / before)
+
+
 def compare(before, after, corpus):
+    sides = {"before": before, "after": after}
     scenarios = {}
     for name, calls in corpus["scenarios"].items():
         row = {"before_calls": calls["before"], "after_calls": calls["after"]}
-        for side, result in (("before", before), ("after", after)):
-            row[side + "_tokens"] = sum(result["measurements"][key]["tokens"] for key in calls[side])
-            row[side + "_request_tokens"] = sum(result["measurements"][key]["request_tokens"] for key in calls[side])
-        row["reduction_percent"] = round(100 * (1 - row["after_tokens"] / row["before_tokens"]), 2)
+        for side, result in sides.items():
+            for suffix, field in (("_tokens", "tokens"), ("_request_tokens", "request_tokens")):
+                row[side + suffix] = sum(result["measurements"][key][field] for key in calls[side])
+        row["reduction_percent"] = round(_reduction(row["before_tokens"], row["after_tokens"]), 2)
         scenarios[name] = row
-    weighted = {side: sum(weight * scenarios[name][side + "_tokens"] for name, weight in WEIGHTS.items())
-                for side in ("before", "after")}
-    reduction = 100 * (1 - weighted["after"] / weighted["before"])
-    with_requests = {side: weighted[side] + sum(weight * scenarios[name][side + "_request_tokens"]
-                    for name, weight in WEIGHTS.items()) for side in ("before", "after")}
+
+    def weighted(suffix):
+        return {side: sum(weight * scenarios[name][side + suffix] for name, weight in WEIGHTS.items()) for side in sides}
+
+    def summary(totals):
+        return {"before_tokens": round(totals["before"], 2), "after_tokens": round(totals["after"], 2),
+                "reduction_percent": round(_reduction(totals["before"], totals["after"]), 2)}
+
+    results, requests = weighted("_tokens"), weighted("_request_tokens")
+    reduction = _reduction(results["before"], results["after"])
     return {"before": before, "after": after, "scenarios": scenarios, "frozen_workflow_weights": WEIGHTS,
-        "weighted_workflow": {"before_tokens": round(weighted["before"], 2),
-            "after_tokens": round(weighted["after"], 2), "reduction_percent": round(reduction, 2)},
-        "weighted_including_requests": {"before_tokens": round(with_requests["before"], 2),
-            "after_tokens": round(with_requests["after"], 2),
-            "reduction_percent": round(100 * (1 - with_requests["after"] / with_requests["before"]), 2)},
-        "three_tool_definition_delta_tokens": after["three_tool_definition_tokens"] - before["three_tool_definition_tokens"],
-        "target_percent": 70, "offline_target_met": reduction >= 70, "production_target_validated": False,
-        "corpus_sha256": hashlib.sha256(packed(corpus).encode()).hexdigest(),
-        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "tokenizer": {"package": "tiktoken", "version": TOKENIZER_VERSION, "encoding": ENCODING},
-        "limitations": ["Simulated complete READ sequences, not agent decisions or completed project outcomes.",
-            "Small synthetic project with real domain outputs; weights are assumptions, not traffic measurements.",
-            "Extra detail reads, all pages, mandatory context and the explicit retry are counted; unknown live retries are not modeled.",
-            "Configuration-change and error recovery are separate stress cases, excluded from the frozen five-scenario weighting.",
-            "Configuration change is a real profile update, not a simulation of hook delivery acknowledgments or the refresh flag.",
-            "Result text tokens are the primary metric; MCP wrapper and request tokens are reported separately.",
-            "Only the three changed tool definitions are measured; provider prompt framing, caches, and billing are not modeled."]}
+            "weighted_workflow": summary(results),
+            "weighted_including_requests": summary({side: results[side] + requests[side] for side in sides}),
+            "three_tool_definition_delta_tokens": after["three_tool_definition_tokens"] - before["three_tool_definition_tokens"],
+            "target_percent": 70, "offline_target_met": reduction >= 70, "production_target_validated": False,
+            "corpus_sha256": hashlib.sha256(packed(corpus).encode()).hexdigest(),
+            "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "tokenizer": {"package": "tiktoken", "version": TOKENIZER_VERSION, "encoding": ENCODING},
+            "limitations": [
+                "Simulated complete READ sequences, not agent decisions or completed project outcomes.",
+                "Small synthetic project with real domain outputs; weights are assumptions, not traffic measurements.",
+                "Extra detail reads, all pages, mandatory context and the explicit retry are counted; unknown live retries are not modeled.",
+                "Configuration-change and error recovery are separate stress cases, excluded from the frozen five-scenario weighting.",
+                "Configuration change is a real profile update, not a simulation of hook delivery acknowledgments or the refresh flag.",
+                "Result text tokens are the primary metric; MCP wrapper and request tokens are reported separately.",
+                "Only the three changed tool definitions are measured; provider prompt framing, caches, and billing are not modeled."]}
 
 
 def worker(*args, input=None):
     return json.loads(subprocess.check_output([sys.executable, str(Path(__file__).resolve()), *args],
-                                             input=input, text=True))
+                                              input=input, text=True))
 
 
 def main():
@@ -211,7 +215,11 @@ def main():
     parser.add_argument("--collect", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--measure", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    tokenizer()  # Fail before doing any fixture work, never silently estimate.
+    tokenizer()  # Fail before any fixture work.
+
+    def measured(repo, profile, corpus):
+        return worker("--measure", "--repo", repo, "--profile", profile, input=packed(corpus))
+
     if args.collect:
         result = collect(args.repo)
     elif args.measure:
@@ -223,12 +231,10 @@ def main():
         if args.save_corpus:
             with args.save_corpus.open("x") as output:
                 output.write(packed(corpus) + "\n")
-        before = worker("--measure", "--repo", args.before_repo, "--profile", "baseline", input=packed(corpus))
-        after = worker("--measure", "--repo", args.after_repo, "--profile", "phase1", input=packed(corpus))
-        result = compare(before, after, corpus)
+        before = measured(args.before_repo, "baseline", corpus)
+        result = compare(before, measured(args.after_repo, "phase1", corpus), corpus)
     else:
-        corpus = worker("--collect", "--repo", args.repo)
-        result = worker("--measure", "--repo", args.repo, "--profile", args.profile, input=packed(corpus))
+        result = measured(args.repo, args.profile, worker("--collect", "--repo", args.repo))
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

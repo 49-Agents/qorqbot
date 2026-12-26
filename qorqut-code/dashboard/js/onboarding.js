@@ -1,8 +1,5 @@
-// A small owner-only walkthrough. Navigation is real; the only message the tour ever sends is the hello its last step types for the
-// owner, when the owner presses done. Progress belongs to the installation, not a browser.
 const onboarding = (() => {
   const pane = () => document.querySelector('#agpad');
-  // One tour for everyone: Qorqbot runs every agent, and the owner only uses Chat. Ordubashy starts with the first Chat message.
   const allSteps = [
     {id: 'assistant', title: 'meet ordubashy',
       body: 'Ordubashy is your lead agent. Give him a goal. He carries the work forward, hands parts to helpers and brings decisions back to you. Qorqbot runs him for you, and you talk to him in Chat.',
@@ -18,15 +15,12 @@ const onboarding = (() => {
       body: 'The right side is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
       hint: 'Only you see these notes; agents never read them.',
       target: pane},
-    // The tour ends where the first conversation starts, so his questions never arrive behind the tour.
     {id: 'chat', title: 'say hello', hello: true,
       body: 'Type “hi, help me get set up” and press send. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
       hint: 'His replies appear here in Chat. He starts with your first message.',
-      // A first walkthrough types the hello for the owner, and done sends it.
       typed: '“hi, help me get set up” is typed in below. Press done to send it. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
       target: () => document.querySelector('#global-agent-chat .gchat-composer'),
       // terminals-begin
-      // Nothing starts Ordubashy by itself here, so the hello is typed only once he is running (see terminalHello).
       terminals: {
         body: 'Once Ordubashy is running, say “hi, help me get set up” in Chat. He asks a few quick questions about you, then connects the tools you want him to use.',
         hint: 'His replies appear here in Chat. He answers only while he is running in his Terminal.',
@@ -36,34 +30,37 @@ const onboarding = (() => {
   ];
   let steps = allSteps;
   // terminals-begin
-  // The Terminals wording replaces fields of a step only while agents run in terminals; otherwise the list is used as written.
   const terminalsOn = () => typeof agentMode !== 'undefined' && agentMode.terminals();
   // terminals-end
+  const HELLO = 'hi, help me get set up';
+  const FOCUSABLE = 'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]';
+  const HINT_CHIPS = '.focus-signoff-chip:is([data-signoff-key],[data-signoff-group])';
   let root = null, card = null, target = null, index = 0, generation = 0, busy = false;
   let saved = null, writes = Promise.resolve(), observer = null, resize = null, frame = 0, previousFocus = null;
   let targetDescription = null, welcome = false, booted = false, savedInert = false, stepTargetReady = false;
-  // Taking a finished walkthrough again (from Settings or the Help menu) never changes its saved progress.
-  let replay = false;
-  // The agent the first message goes to when a first walkthrough finishes on the hello step; null when the owner types it.
-  let greet = null, unanswered = false;
-  // The pointer at the first Signoff (see signoffHint): the saved state ('armed' or 'shown') and the Signoff it points at.
-  let hint = null, hintKey = null;
-  const HELLO = 'hi, help me get set up';
-  const SIGNOFF_HINT = 'Ordubashy is asking for your answer. Click the highlighted signoff to open it. Nothing he asks for happens until you answer.';
+  let replay = false;   // a finished walkthrough taken again never changes saved progress
+  let greet = null, unanswered = false;   // agent that "done" sends the typed hello to; nothing can answer yet
+  let hint = null, hintKey = null;   // first-signoff pointer: saved 'armed'|'shown'; selector of the icon pointed at
+
+  const find = selector => document.querySelector(selector);
+  const part = name => card.querySelector(`[data-tour-${name}]`);
+  const focusQuietly = el => el?.focus({preventScroll: true});
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
   const findAgent = role => globalAgentProfiles.find(a => globalRosterAgent(a) && (a.role?.id || a.role_id) === role);
   const appDialog = () => [...document.querySelectorAll('.overlay,.cmenu')].some(visible);
   const isCurrent = token => root && token === generation;
 
   function waitFor(resolve, timeout = 6000) {
-    const existing = resolve(); if (existing) return Promise.resolve(existing);
+    const existing = resolve();
+    if (existing) return Promise.resolve(existing);
     return new Promise((done, reject) => {
-      const watch = new MutationObserver(() => { const value = resolve(); if (value) { cleanup(); done(value); } });
-      const timer = setTimeout(() => { cleanup(); reject(new Error('This part of the workspace isn’t available yet.')); }, timeout);
-      const cleanup = () => { clearTimeout(timer); watch.disconnect(); };
+      const stop = () => { clearTimeout(timer); watch.disconnect(); };
+      const watch = new MutationObserver(() => { const value = resolve(); if (value) { stop(); done(value); } });
+      const timer = setTimeout(() => { stop(); reject(new Error('This part of the workspace isn’t available yet.')); }, timeout);
       watch.observe(document.body, {childList: true, subtree: true});
     });
   }
+  // Writes are serialized so an older one never lands last.
   function persist(status, step = steps[index].id) {
     if (replay) return Promise.resolve();
     saved = {status, step};
@@ -72,108 +69,123 @@ const onboarding = (() => {
     writes.catch(() => { if (root) notice('Progress couldn’t be saved. You can still continue or skip.'); });
     return writes;
   }
-  function notice(text) { const el = root?.querySelector('[data-tour-notice]'); if (el) { el.textContent = text; schedule(); } }
+  function notice(text) {
+    const el = root?.querySelector('[data-tour-notice]');
+    if (el) { el.textContent = text; schedule(); }
+  }
   function describeTarget(next) {
     if (target === next) return;
     if (target) {
       if (targetDescription === null) target.removeAttribute('aria-describedby');
       else target.setAttribute('aria-describedby', targetDescription);
     }
-    target = next; targetDescription = target?.getAttribute('aria-describedby') ?? null;
-    if (target) target.setAttribute('aria-describedby', [targetDescription, 'onboarding-description'].filter(Boolean).join(' '));
-    resize?.disconnect(); if (target) resize?.observe(target); if (card) resize?.observe(card);
+    target = next;
+    targetDescription = target?.getAttribute('aria-describedby') ?? null;
+    target?.setAttribute('aria-describedby', [targetDescription, 'onboarding-description'].filter(Boolean).join(' '));
+    resize?.disconnect();
+    if (target) resize?.observe(target);
+    if (card) resize?.observe(card);
   }
   function setWelcome(value) {
-    welcome = value; root?.classList.toggle('is-welcome', value);
-    const app = document.querySelector('.app'); if (app) app.inert = value || savedInert;
-    if (card) {
-      card.setAttribute('aria-modal', String(value));
-      if (value) card.removeAttribute('aria-describedby');
-      else card.setAttribute('aria-describedby', 'onboarding-description');
-    }
+    welcome = value;
+    root?.classList.toggle('is-welcome', value);
+    const app = find('.app');
+    if (app) app.inert = value || savedInert;
+    if (!card) return;
+    card.setAttribute('aria-modal', String(value));
+    if (value) card.removeAttribute('aria-describedby');
+    else card.setAttribute('aria-describedby', 'onboarding-description');
+  }
+  function listen(on) {
+    const method = on ? 'addEventListener' : 'removeEventListener';
+    window[method]('resize', schedule);
+    window[method]('scroll', schedule, true);
+    window.visualViewport?.[method]('resize', schedule);
+    document[method]('keydown', keydown, true);
+    document[method]('focusin', focusin, true);
   }
   function create() {
     stopWatching();
     if (root) return;
-    previousFocus = document.activeElement; savedInert = !!document.querySelector('.app')?.inert;
+    previousFocus = document.activeElement;
+    savedInert = !!find('.app')?.inert;
     replay = saved?.status === 'completed';
     // terminals-begin
     steps = onboardingPlan.stepsFor(allSteps, terminalsOn());
     // terminals-end
-    root = document.createElement('div'); root.className = 'onboarding';
-    root.innerHTML = `<div class="onboarding-shade" data-shade="top"></div><div class="onboarding-shade" data-shade="bottom"></div><div class="onboarding-shade" data-shade="left"></div><div class="onboarding-shade" data-shade="right"></div><div class="onboarding-outline" aria-hidden="true"></div><section class="onboarding-card" role="dialog" aria-labelledby="onboarding-title" aria-describedby="onboarding-description"></section>`;
-    card = root.querySelector('.onboarding-card'); document.body.appendChild(root);
+    root = document.createElement('div');
+    root.className = 'onboarding';
+    const shades = ['top', 'bottom', 'left', 'right'].map(side => `<div class="onboarding-shade" data-shade="${side}"></div>`).join('');
+    root.innerHTML = `${shades}<div class="onboarding-outline" aria-hidden="true"></div><section class="onboarding-card" role="dialog" aria-labelledby="onboarding-title" aria-describedby="onboarding-description"></section>`;
+    card = root.querySelector('.onboarding-card');
+    document.body.appendChild(root);
     observer = new MutationObserver(records => { if (records.some(r => !root?.contains(r.target))) schedule(); });
     observer.observe(document.body, {childList: true, subtree: true});
     resize = new ResizeObserver(schedule);
-    window.addEventListener('resize', schedule); window.addEventListener('scroll', schedule, true);
-    window.visualViewport?.addEventListener('resize', schedule);
-    document.addEventListener('keydown', keydown, true);
-    document.addEventListener('focusin', focusin, true);
+    listen(true);
   }
   function dispose() {
-    ++generation; cancelAnimationFrame(frame); frame = 0;
+    ++generation;
+    cancelAnimationFrame(frame); frame = 0;
     observer?.disconnect(); describeTarget(null); resize?.disconnect();
-    window.removeEventListener('resize', schedule); window.removeEventListener('scroll', schedule, true);
-    window.visualViewport?.removeEventListener('resize', schedule);
-    document.removeEventListener('keydown', keydown, true); document.removeEventListener('focusin', focusin, true);
-    const app = document.querySelector('.app'); if (app) app.inert = savedInert;
+    listen(false);
+    const app = find('.app');
+    if (app) app.inert = savedInert;
     document.removeEventListener('click', hintClick, true); hintKey = null;
     root?.remove(); root = card = null; busy = false;
-    if (visible(previousFocus)) previousFocus.focus({preventScroll: true});
+    if (visible(previousFocus)) focusQuietly(previousFocus);
   }
   function exit(status = 'skipped') {
     const again = replay;
-    persist(status).catch(() => {}); dispose();
-    if (status === 'completed') {
-      const assistant = findAgent('ordubashy');
-      // The tour ends in Chat, ready for the first message; open the agents view first in case it was left.
-      if (assistant) Promise.resolve(state.scope === 'global' && state.globalTab === 'agents' ? null : selectGlobal('agents'))
-        .then(() => waitFor(() => document.querySelector('.global-agents')?.openAgent))
-        .then(() => globalAgentsNavigate(assistant.agent_id, {chat: true}))
-        .then(() => sendHello(greet === assistant.agent_id))
-        .catch(() => {});
-      // Chat itself shows the rest: words are needed only when nothing can answer there yet.
-      if (unanswered) say('Connect Claude Code or Codex under Settings > Agents, then say hello to Ordubashy in Chat.');
-    } else if (!again) {
-      say('Walkthrough skipped. Take it anytime in Settings > About & privacy.');
+    persist(status).catch(() => {});
+    dispose();
+    if (status !== 'completed') {
+      if (!again) say('Walkthrough skipped. Take it anytime in Settings > About & privacy.');
+      return;
     }
+    const assistant = findAgent('ordubashy');
+    if (assistant) Promise.resolve(state.scope === 'global' && state.globalTab === 'agents' ? null : selectGlobal('agents'))
+      .then(() => waitFor(() => find('.global-agents')?.openAgent))
+      .then(() => globalAgentsNavigate(assistant.agent_id, {chat: true}))
+      .then(() => sendHello(greet === assistant.agent_id))
+      .catch(() => {});
+    if (unanswered) say('Connect Claude Code or Codex under Settings > Agents, then say hello to Ordubashy in Chat.');
   }
-  // Sends the typed hello when the owner left it as it is; otherwise only focuses the composer for their own first message.
+  // Sends the hello only if the box still holds it (or nothing); otherwise just focuses the composer.
   async function sendHello(send) {
     // terminals-begin
     if (send && terminalsOn()) send = onboardingPlan.helloLive(await readChat(findAgent('ordubashy')?.agent_id));
     // terminals-end
     const input = await waitFor(() => document.querySelector('#global-agent-chat .gchat-composer textarea:not(:disabled)'), 10000);
-    if (!send || ![HELLO, ''].includes(input.value.trim())) { input.focus({preventScroll: true}); return; }
+    if (!send || ![HELLO, ''].includes(input.value.trim())) return input.focus({preventScroll: true});
     input.value = HELLO; input.dispatchEvent(new Event('input', {bubbles: true}));
     const button = await waitFor(() => { const b = input.form?.querySelector('.gchat-send'); return b && !b.disabled && b; }, 4000);
     if (input.value === HELLO) input.form.requestSubmit(button);
   }
-  // Esc: the welcome, the Help menu's card and a replay close as they are; a first walkthrough keeps its place and offers to continue
-  // the next time the dashboard opens. Only skip and done record an outcome.
+  // Esc: a welcome or replay just closes; a first walkthrough keeps its place for next time.
   function pause() {
-    if (welcome || replay) { dispose(); return; }
-    persist('in_progress').catch(() => {}); dispose();
+    if (welcome || replay) return dispose();
+    persist('in_progress').catch(() => {});
+    dispose();
     say('Walkthrough paused. It picks up here next time.');
   }
   function focusables() {
-    const selector = 'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]';
-    return [...new Set([...(target?.matches(selector) ? [target] : []), ...(target?.querySelectorAll(selector) || []), ...card.querySelectorAll(selector)])].filter(visible);
+    const own = target?.matches(FOCUSABLE) ? [target] : [];
+    return [...new Set([...own, ...(target?.querySelectorAll(FOCUSABLE) || []), ...card.querySelectorAll(FOCUSABLE)])].filter(visible);
   }
   function focusin(event) {
     if (!root || appDialog() || card.contains(event.target) || target?.contains(event.target)) return;
-    card.querySelector('[data-tour-next], [data-tour-start], button')?.focus({preventScroll: true});
+    focusQuietly(card.querySelector('[data-tour-next], [data-tour-start], button'));
   }
   function keydown(event) {
     if (!root || appDialog()) return;
-    // The highlighted pane stays live. Something the owner opened in it closes on Esc first; the tour stays.
+    // The highlighted pane stays live: what the owner opened in it closes on Esc first.
     if (event.key === 'Escape' && !welcome) {
-      const close = document.querySelector('#agpad [data-surface-close]');
-      // An item opened from a queue list shows its way back in Close's place.
-      if (visible(close) || visible(document.querySelector('#agpad .focus-queue-back'))) {
-        event.preventDefault(); event.stopImmediatePropagation(); close.click(); notice('');
-        card?.querySelector('[data-tour-next]')?.focus({preventScroll: true});
+      const close = find('#agpad [data-surface-close]');
+      if (visible(close) || visible(find('#agpad .focus-queue-back'))) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        close.click(); notice('');
+        focusQuietly(card?.querySelector('[data-tour-next]'));
         return;
       }
     }
@@ -183,59 +195,51 @@ const onboarding = (() => {
   function position() {
     if (!root) return;
     root.classList.toggle('is-paused', appDialog());
-    if (hintKey && !hintChip()) { dispose(); return; }          // the Signoff was answered or left the strip
+    if (hintKey && !hintChip()) return dispose();
     if (!welcome) describeTarget(hintKey ? hintChip() : stepTargetReady && visible(steps[index].target()) ? steps[index].target() : null);
-    // Text size zooms the whole page (appearance.js). Everything is measured on screen, then placed in the page's own zoomed
-    // pixels: `scale` is the ratio between the two, read from the tour's full-window layer.
-    const frameBox = root.getBoundingClientRect(), scale = root.offsetWidth ? frameBox.width / root.offsetWidth : 1;
+    // Text size zooms the whole page (appearance.js): measured in screen pixels, placed in the page's zoomed pixels.
+    const layer = root.getBoundingClientRect(), scale = root.offsetWidth ? layer.width / root.offsetWidth : 1;
     const px = value => (value / scale) + 'px';
-    const w = frameBox.width, h = Math.min(frameBox.height, window.visualViewport?.height || innerHeight);
-    let box = target?.getBoundingClientRect();
-    const pad = 7;
-    let x = box ? Math.max(0, box.left - pad) : 0, y = box ? Math.max(0, box.top - pad) : 0;
-    let right = box ? Math.min(w, box.right + pad) : w, bottom = box ? Math.min(h, box.bottom + pad) : 0;
-    if (welcome || !box || right <= x || bottom <= y) { box = null; x = right = y = bottom = 0; }
-    const rects = {top: [0,0,w,y], bottom: [0,bottom,w,h-bottom], left: [0,y,x,bottom-y], right: [right,y,w-right,bottom-y]};
-    for (const [key, values] of Object.entries(rects)) {
-      const el = root.querySelector(`[data-shade="${key}"]`);
-      Object.assign(el.style, {left: px(values[0]), top: px(values[1]), width: px(values[2]), height: px(values[3])});
+    const place = (el, left, top, width, height) => Object.assign(el.style, {left: px(left), top: px(top), width: px(width), height: px(height)});
+    const w = layer.width, h = Math.min(layer.height, window.visualViewport?.height || innerHeight);
+    const pad = 7, edge = 16, gap = 18, minWidth = 280;
+    let box = welcome ? null : target?.getBoundingClientRect();
+    let x = 0, y = 0, right = 0, bottom = 0;
+    if (box) {
+      x = Math.max(0, box.left - pad); y = Math.max(0, box.top - pad);
+      right = Math.min(w, box.right + pad); bottom = Math.min(h, box.bottom + pad);
+      if (right <= x || bottom <= y) { box = null; x = y = right = bottom = 0; }
     }
-    // The outline's shadow dims the screen around a rounded cutout; with no target it shrinks to the centre and dims it all.
-    // The shades stay transparent and only keep clicks off the dimmed area, so the bright area remains live.
-    const outline = root.querySelector('.onboarding-outline'); outline.classList.toggle('is-empty', !box);
-    if (box) Object.assign(outline.style, {left: px(x), top: px(y), width: px(right-x), height: px(bottom-y)});
-    else Object.assign(outline.style, {left: px(w/2), top: px(h/2), width: '0px', height: '0px'});
-    const edge = 16, gap = 18, minWidth = 280;
-    // The card always fits the window, whatever the text size.
-    Object.assign(card.style, {maxWidth: px(w - 2*edge), maxHeight: px(h - 2*edge)});
-    // A wide highlight leaves no room beside it at the card's usual width: narrow the card into the larger side gap
-    // rather than covering the highlighted area.
+    const shades = {top: [0, 0, w, y], bottom: [0, bottom, w, h - bottom], left: [0, y, x, bottom - y], right: [right, y, w - right, bottom - y]};
+    for (const [side, rect] of Object.entries(shades)) place(root.querySelector(`[data-shade="${side}"]`), ...rect);
+    const outline = root.querySelector('.onboarding-outline');
+    outline.classList.toggle('is-empty', !box);
+    if (box) place(outline, x, y, right - x, bottom - y);
+    else Object.assign(outline.style, {left: px(w / 2), top: px(h / 2), width: '0px', height: '0px'});
+    Object.assign(card.style, {maxWidth: px(w - 2 * edge), maxHeight: px(h - 2 * edge)});
     card.style.width = '';
     let narrowed = null;
-    if (box && !welcome) {
+    if (box) {
       const natural = card.offsetWidth * scale, rightGap = w - right - gap - edge, leftGap = x - gap - edge;
-      if (natural > rightGap && natural > leftGap && Math.max(rightGap, leftGap) >= minWidth) {
+      const room = Math.max(rightGap, leftGap);
+      if (natural > room && room >= minWidth) {
         narrowed = rightGap >= leftGap ? 'right' : 'left';
-        card.style.width = px(Math.floor(Math.max(rightGap, leftGap)));
+        card.style.width = px(Math.floor(room));
       }
     }
     const cw = card.offsetWidth * scale, ch = card.offsetHeight * scale;
-    const clampX = v => Math.max(edge, Math.min(v, w-cw-edge));
-    const clampY = v => Math.max(edge, Math.min(v, h-ch-edge));
-    let cx = (w-cw)/2, cy = (h-ch)/2;
-    if (box && !welcome && narrowed) { cx = narrowed === 'right' ? right + gap : x - gap - cw; cy = y; }
-    else if (box && !welcome) {
-      if (right + gap + cw <= w-edge) { cx=right+gap; cy=y; }
-      else if (x-gap-cw >= edge) { cx=x-gap-cw; cy=y; }
-      else if (bottom+gap+ch <= h-edge) { cx=x; cy=bottom+gap; }
-      else if (y-gap-ch >= edge) { cx=x; cy=y-gap-ch; }
-      // Nothing fits beside, below or above: the card covers the end of the highlight, so its start (usually a heading) stays readable.
-      else { cx=right-cw; cy=h-ch-edge; }
+    let cx = (w - cw) / 2, cy = (h - ch) / 2;
+    if (box) {
+      if (narrowed) [cx, cy] = [narrowed === 'right' ? right + gap : x - gap - cw, y];
+      else if (right + gap + cw <= w - edge) [cx, cy] = [right + gap, y];
+      else if (x - gap - cw >= edge) [cx, cy] = [x - gap - cw, y];
+      else if (bottom + gap + ch <= h - edge) [cx, cy] = [x, bottom + gap];
+      else if (y - gap - ch >= edge) [cx, cy] = [x, y - gap - ch];
+      else [cx, cy] = [right - cw, h - ch - edge];   // cover the end, so the start (a heading) stays readable
     }
-    Object.assign(card.style, {left: px(clampX(cx)), top: px(clampY(cy))});
+    const clamp = (value, size, limit) => Math.max(edge, Math.min(value, limit - size - edge));
+    Object.assign(card.style, {left: px(clamp(cx, cw, w)), top: px(clamp(cy, ch, h))});
   }
-  // The card before the first step: a welcome on the first run, a shorter one from the desktop app's Help menu. Both work in
-  // any saved state, so a skipped or finished walkthrough can always be taken again.
   function invitation(resume = 0, menu = false) {
     create(); setWelcome(true); describeTarget(null);
     const mascot = findAgent('ordubashy');
@@ -249,17 +253,16 @@ const onboarding = (() => {
       <p class="onboarding-notice" data-tour-notice role="status"></p>
       ${intro}${menu ? '' : promise}
       <div class="onboarding-welcome-actions"><button type="button" data-tour-skip>${menu ? 'close' : 'skip'}</button>${resume ? '<button type="button" class="btn-line" data-tour-restart>start over</button>' : ''}<button type="button" class="btn-main" data-tour-start>${resume ? 'continue' : menu ? 'start' : 'next'}</button></div>`;
-    // Closing the Help menu's card leaves saved progress as it was; only the first-run welcome records a skip.
     const close = () => menu ? dispose() : exit();
-    card.querySelector('.onboarding-close').onclick = close; card.querySelector('[data-tour-skip]').onclick = close;
-    card.querySelector('[data-tour-start]').onclick = () => showStep(resume);
-    card.querySelector('[data-tour-restart]')?.addEventListener('click', () => showStep(0));
-    position(); card.querySelector('[data-tour-start]').focus({preventScroll: true});
+    card.querySelector('.onboarding-close').onclick = close;
+    part('skip').onclick = close;
+    part('start').onclick = () => showStep(resume);
+    part('restart')?.addEventListener('click', () => showStep(0));
+    position(); focusQuietly(part('start'));
   }
   // terminals-begin
   const readChat = id => id ? api(`${globalChatBase(id)}?limit=20`, {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null) : Promise.resolve(null);
-  // The last step when agents run in terminals: it never depends on the client checks, only on Ordubashy being live and able to
-  // receive. Otherwise it says where to start him and leaves the owner free to finish without sending.
+  // With terminals no client check applies: only whether Ordubashy is live and can receive.
   async function terminalHello(step, assistant, token) {
     const chat = await readChat(assistant.agent_id);
     if (!isCurrent(token)) return;
@@ -275,23 +278,19 @@ const onboarding = (() => {
   }
   // terminals-end
   async function prepareStep(step, token) {
-    // Every step opens its agent view first, because its target (Chat's composer, for example) may not exist until then.
     if (state.scope !== 'global' || state.globalTab !== 'agents' || !document.querySelector('.global-agents')) await selectGlobal('agents');
     if (!isCurrent(token)) return;
     await waitFor(() => document.querySelector('.global-agents')?.openAgent);
     if (!isCurrent(token)) return;
     const assistant = findAgent('ordubashy');
     if (!assistant) throw new Error('This agent isn’t available yet. You can continue or skip.');
-    // Select only; this never starts anything. A step without a view shows the main chat.
     const opened = await globalAgentsNavigate(assistant.agent_id, step.view ? {view: step.view} : {chat: true});
     if (!isCurrent(token)) return;
     if (!opened) throw new Error('This view could not open. Close the walkthrough, finish or close any open edit, then try again.');
-    if (opened && step.view && _agpad?.workspaceFrame) await _agpad.workspaceFrame.workspaceReady;
+    if (step.view && _agpad?.workspaceFrame) await _agpad.workspaceFrame.workspaceReady;
     if (!isCurrent(token)) return;
     await waitFor(() => visible(step.target()) && step.target());
-    // The last step asks for the first message. If neither Claude Code nor Codex is connected nothing could answer it, so the step
-    // says so and offers Settings instead. On the first walkthrough, while the owner has never written to him, it types the message
-    // for them and done sends it; that works whether he is asleep or off, because sending turns him on.
+    // A first walkthrough types the hello for an owner who never wrote; sending it also turns a sleeping agent on.
     if (step.hello) {
       // terminals-begin
       if (terminalsOn()) { await terminalHello(step, assistant, token); return; }
@@ -301,13 +300,13 @@ const onboarding = (() => {
         read(`${globalChatBase(assistant.agent_id)}/options`)]);
       if (!isCurrent(token)) return;
       const ready = onboardingPlan.helloReadiness(clients, options);
-      const hint = card.querySelector('.onboarding-hint');
       if (ready.state !== 'ready') {
         unanswered = true;
-        // What is missing, said for the clients as they are now.
+        const advice = card.querySelector('.onboarding-hint');
         card.querySelector('#onboarding-description').textContent = onboardingPlan.helloMissing(clients, ready);
-        if (hint) hint.remove();
-        const open = card.querySelector('[data-tour-settings]'); if (open) open.hidden = false;
+        advice?.remove();
+        const open = card.querySelector('[data-tour-settings]');
+        if (open) open.hidden = false;
         return;
       }
       const written = !chat || (chat.entries || []).some(entry => entry.speaker === 'user')
@@ -320,23 +319,23 @@ const onboarding = (() => {
       }
     }
   }
-  // Leaves the tour for Settings > Agents, where Claude Code and Codex get connected. Progress stays on this step, as with Esc. The tour
-  // steps aside completely (nothing of it stays on the screen to block a click) and comes back to this same step when the owner
-  // leaves Settings or a client becomes ready, whichever is first.
+  // Leaves the tour for Settings > Agents; it returns to this step once Settings is left or a client is ready.
   let comeBack = 0;
   const stopWatching = () => { if (comeBack) { clearInterval(comeBack); comeBack = 0; } };
   async function openSettings() {
     if (!replay) persist('in_progress').catch(() => {});
     const last = steps.length - 1;
     dispose();
-    try { await selectGlobal('settings'); if (typeof settingsShowSection === 'function') settingsShowSection('agents'); } catch (_) { /* The gear opens Settings too. */ }
+    try {
+      await selectGlobal('settings');
+      if (typeof settingsShowSection === 'function') settingsShowSection('agents');
+    } catch (_) {}
     say('Connect Claude Code or Codex here. The walkthrough comes back when one is ready.', {at: document.querySelector('.settingspane')});
     stopWatching();
     comeBack = setInterval(async () => {
-      if (root) { stopWatching(); return; }                              // the tour is on screen again some other way
+      if (root) return stopWatching();
       if (document.hidden || _modal) return;
-      const inSettings = state.scope === 'global' && state.globalTab === 'settings';
-      if (inSettings) {                                                  // still in Settings: back only once a client is ready
+      if (state.scope === 'global' && state.globalTab === 'settings') {
         const clients = await api('/root/agent-clients', {signal: AbortSignal.timeout(4000)}).then(coreData).catch(() => null);
         if (!clients || onboardingPlan.helloReadiness(clients).state !== 'ready') return;
       }
@@ -354,24 +353,28 @@ const onboarding = (() => {
       await card.animate([{opacity: 1}, {opacity: 0}], {duration: 120, easing: 'ease-out'}).finished.catch(() => {});
       if (!isCurrent(token)) return;
     }
-    index = Math.max(0, Math.min(next, steps.length-1)); const step = steps[index]; greet = null; unanswered = false;
+    index = Math.max(0, Math.min(next, steps.length - 1));
+    const step = steps[index]; greet = null; unanswered = false;
     card.style.opacity = '0';
     stepTargetReady = false; setWelcome(false); describeTarget(null);
     persist('in_progress').catch(() => {});
-    const place = `${index + 1} of ${steps.length}`;
+    const place = `${index + 1} of ${steps.length}`, last = index === steps.length - 1;
     card.innerHTML = `<div class="onboarding-count">${place}</div>
       <div class="onboarding-progress" role="img" aria-label="Card ${place}">${steps.map((_, i) => `<i class="${i <= index ? 'done' : ''}"></i>`).join('')}</div>
       <h2 id="onboarding-title">${step.title}</h2><p id="onboarding-description">${step.body}</p><p class="onboarding-hint">${step.hint}</p>
       ${step.hello ? '<button type="button" class="btn-line onboarding-action" data-tour-settings hidden>open Settings &gt; Agents<span aria-hidden="true">→</span></button>' : ''}
       <p class="onboarding-notice" data-tour-notice role="status">Opening this part of your workspace…</p>
-      <div class="onboarding-footer"><button type="button" class="onboarding-skip" data-tour-skip>skip</button><div>${index ? '<button type="button" class="btn-line" data-tour-back>back</button>' : ''}<button type="button" class="btn-main" data-tour-next disabled>${index === steps.length - 1 ? 'done' : 'next'}</button></div></div>`;
+      <div class="onboarding-footer"><button type="button" class="onboarding-skip" data-tour-skip>skip</button><div>${index ? '<button type="button" class="btn-line" data-tour-back>back</button>' : ''}<button type="button" class="btn-main" data-tour-next disabled>${last ? 'done' : 'next'}</button></div></div>`;
     card.querySelector('[data-tour-skip]').onclick = () => exit();
-    card.querySelector('[data-tour-back]')?.addEventListener('click', () => showStep(index-1));
-    card.querySelector('[data-tour-next]').onclick = () => index===steps.length-1 ? exit('completed') : showStep(index+1);
+    card.querySelector('[data-tour-back]')?.addEventListener('click', () => showStep(index - 1));
+    card.querySelector('[data-tour-next]').onclick = () => index === steps.length - 1 ? exit('completed') : showStep(index + 1);
     card.querySelector('[data-tour-settings]')?.addEventListener('click', openSettings);
-    try { await prepareStep(step, token); if (isCurrent(token)) { stepTargetReady = true; notice(''); } }
-    catch (error) { if (isCurrent(token)) notice(error.message || 'This area is unavailable. You can still continue.'); }
-    finally {
+    try {
+      await prepareStep(step, token);
+      if (isCurrent(token)) { stepTargetReady = true; notice(''); }
+    } catch (error) {
+      if (isCurrent(token)) notice(error.message || 'This area is unavailable. You can still continue.');
+    } finally {
       if (isCurrent(token)) {
         busy = false; card.querySelector('[data-tour-next]').disabled = false;
         position(); card.style.opacity = '1';
@@ -380,11 +383,7 @@ const onboarding = (() => {
       }
     }
   }
-  // The first Signoff after a first walkthrough: the tour's card and dimming, pointing at that Signoff's icon in Focus. The server
-  // arms it when a first walkthrough ends (installations that finished one earlier never see it); the attention queue calls this
-  // whenever it paints Signoffs. Shown once: clicking the Signoff, the close button or Esc ends it.
-  // hintKey is the icon's own selector: a kind's stack, or a Signoff that has an icon of its own.
-  const HINT_CHIPS = '.focus-signoff-chip:is([data-signoff-key],[data-signoff-group])';
+  // The first Signoff after a first walkthrough; the attention queue calls signoffHint when it paints Signoffs.
   const hintChip = () => hintKey ? [...document.querySelectorAll(hintKey)].find(visible) || null : null;
   function hintClick(event) { if (!card?.contains(event.target) && event.target.closest?.(HINT_CHIPS)) dispose(); }
   function signoffHint() {
@@ -394,38 +393,38 @@ const onboarding = (() => {
     hint = 'shown';
     post('/root/onboarding', {signoff_hint: 'shown'}).catch(() => {});
     create(); setWelcome(false); stepTargetReady = false;
-    hintKey = chip.dataset.signoffGroup ? `.focus-signoff-chip[data-signoff-group="${CSS.escape(chip.dataset.signoffGroup)}"]`
-      : `.focus-signoff-chip[data-signoff-key="${CSS.escape(chip.dataset.signoffKey)}"]`;
+    const {signoffGroup: group, signoffKey: key} = chip.dataset;
+    hintKey = group ? `.focus-signoff-chip[data-signoff-group="${CSS.escape(group)}"]` : `.focus-signoff-chip[data-signoff-key="${CSS.escape(key)}"]`;
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
       <h2 id="onboarding-title" class="onboarding-signoff-title">your first signoff</h2>
-      <p id="onboarding-description">${SIGNOFF_HINT}</p>`;
-    card.querySelector('.onboarding-close').onclick = dispose;
+      <p id="onboarding-description">Ordubashy is asking for your answer. Click the highlighted signoff to open it. Nothing he asks for happens until you answer.</p>`;
+    const close = card.querySelector('.onboarding-close');
+    close.onclick = dispose;
     document.addEventListener('click', hintClick, true);
-    position(); card.querySelector('.onboarding-close').focus({preventScroll: true});
+    position(); focusQuietly(close);
   }
   return {
     signoffHint,
     async boot() {
-      if (booted || agentWorkspaceEmbedded()) return; booted = true;
+      if (booted || agentWorkspaceEmbedded()) return;
+      booted = true;
       try {
         saved = coreData(await api('/root/onboarding'));
         hint = saved.signoff_hint || null;
-        if (!['new','in_progress'].includes(saved.status) || root) { signoffHint(); return; }
-        await waitFor(() => document.querySelector('.global-agents,.settingspane'));
+        if (!['new', 'in_progress'].includes(saved.status) || root) return signoffHint();
+        await waitFor(() => find('.global-agents,.settingspane'));
         if (root || _modal) return;
         invitation(onboardingPlan.resumeIndex(steps, saved));
-      } catch (_) { /* A walkthrough never blocks loading the app. Settings can retry. */ }
+      } catch (_) {}   // a walkthrough never blocks loading the app
     },
-    // "Take the walkthrough again" in Settings: straight to the first card.
     async start() {
       if (agentWorkspaceEmbedded()) return;
       if (root) dispose();
       index = 0; create(); await showStep(0);
     },
-    // The desktop app's Help menu. Offers to continue an unfinished walkthrough.
     async open() {
       if (agentWorkspaceEmbedded()) return;
-      try { saved = coreData(await api('/root/onboarding')); } catch (_) { /* Offer the card even if progress can't be read. */ }
+      try { saved = coreData(await api('/root/onboarding')); } catch (_) {}
       if (root) dispose();
       invitation(onboardingPlan.resumeIndex(steps, saved), true);
     },

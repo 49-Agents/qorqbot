@@ -1,83 +1,54 @@
-// ---------------------------------------------------------------- learning
-// The Learning page of the Context tab separates two collections: factual Context review (left: waiting on
-// you, right: decided) and a paginated, read-only view of retained historical procedural records. Historical
-// records are never accepted work: they have no decision, edit, work or reconciliation controls and no
-// automatic conversion path. Cards share the review-card markup (css/review-cards.css) with Signoffs.
-// Depends on core.js.
-//
-// The archive is loaded as bounded pages, never as one server-side loop. Each detail page is reassembled
-// byte-first (content_cursor, repeating the same evidence/history selection) and only then are the independent
-// evidence/history cursors followed. Inventory entries merge by original learning ID, sources by (run, session)
-// and history events by event ID, so a later page never loses or duplicates an earlier one.
-
-// ---------------------------------------------------------------- palette & icons
-// Type is a colour (five from the shared COLORS palette, so a learning never reads as an agent glyph),
-// scope is an icon. Lucide strokes at the same weight as the other icons.
-const LN_TAGS = [
-  ["fact", "Fact", COLORS.blue],
-  ["decision", "Decision", COLORS.plum],
-  ["rule", "Rule", COLORS.red],
-  ["idea", "Idea", COLORS.amber],
-  ["question", "Question", COLORS.teal],
-];
-const LN_TAG_BY_KEY = Object.fromEntries(LN_TAGS.map(([k, label, hex]) => [k, { key: k, label, hex }]));
-const lnTag = k => LN_TAG_BY_KEY[k] || { key: String(k || ""), label: String(k || "other"), hex: "var(--fg-3)" };
-const lnSvg = inner => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
-const LN_SCOPES = [
-  ["project", "This project", lnSvg('<path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/>')],
-  ["agent", "This agent", lnSvg(AICONS.bot)],
-  ["agent_kind", "This agent kind", lnSvg('<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m6.08 12.9-3.49 1.59a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.51-1.6"/>')],
-  ["global", "All projects", lnSvg(AICONS.globe)],
-];
-const LN_SCOPE_BY_KEY = Object.fromEntries(LN_SCOPES.map(([k, label, ico]) => [k, { key: k, label, ico }]));
-const LN_BUCKETS = {
-  context: { label: "Context", hex: COLORS.teal },
-  delta: { label: "Delta", hex: COLORS.plum },
+// The Learning page: factual Context learnings to decide, plus a read-only paged archive of older "delta" records. The
+// archive is read a page at a time: an oversized page arrives as byte chunks (content_cursor) before it is parsed, and only
+// then are the evidence and history cursors followed.
+const LN_TAGS = {fact: ["Fact", COLORS.blue], decision: ["Decision", COLORS.plum], rule: ["Rule", COLORS.red], idea: ["Idea", COLORS.amber], question: ["Question", COLORS.teal]};
+const lnTag = key => {
+  const known = LN_TAGS[key];
+  return known ? {label: known[0], hex: known[1]} : {label: String(key || "other"), hex: "var(--fg-3)"};
 };
-// the decided card's ball wears the same two colours as the notes gutter balls (done / blocked)
-const LN_STATE_HEX = { accepted: "#30D158", "in-progress": "#30D158", rejected: "#FF453A", "rejected-in-work": "#FF453A" };
-const lnCanRevert = it => ["accepted", "rejected"].includes(it && it.state) && !it.intake_pending && !(it.filing && it.filing.upload_id);
+const lnSvg = inner => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+const LN_SCOPE_BY_KEY = Object.fromEntries([
+  ["project", "This project", '<path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/>'],
+  ["agent", "This agent", AICONS.bot],
+  ["agent_kind", "This agent kind", '<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m6.08 12.9-3.49 1.59a1 1 0 0 0 0 1.81l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83l-3.51-1.6"/>'],
+  ["global", "All projects", AICONS.globe],
+].map(([key, label, paths]) => [key, {key, label, ico: lnSvg(paths)}]));
+const LN_BUCKETS = {context: {label: "Context", hex: COLORS.teal}, delta: {label: "Delta", hex: COLORS.plum}};
+const LN_STATE_HEX = {accepted: "#30D158", "in-progress": "#30D158", rejected: "#FF453A", "rejected-in-work": "#FF453A"};
+const lnCanRevert = it => ["accepted", "rejected"].includes(it?.state) && !it.intake_pending && !it.filing?.upload_id;
 
-// said: what went wrong with the last action on a card, shown on that card until the next one;
-// notes: draft notes per item, kept in localStorage per project until the decision goes through, so a
-// repaint, a reload or a revert never loses them; noteOpen: cards whose notes box is open; busy: ids with a
-// write in flight; q: the search box; view: factual review or the read-only historical inventory;
-// hist: the paginated archive state (inventory, selected detail, per-collection cursors and completeness)
-let _ln = { project: null, items: [], notes: {}, noteOpen: {}, said: {}, busy: {}, q: "", view: "review", hist: null };
+// notes: draft notes per id (saved until the decision goes through); said: last failure per id; busy: ids being written
+let _ln = lnFresh(null, {});
 const lnWorkspace = () => state.scope === 'global' ? 'global' : state.project;
 const lnBase = () => state.scope === 'global' ? '/root/learnings' : `/project/${state.project}/learnings`;
 const lnActive = () => state.scope === 'global' ? state.globalTab === 'context' && location.hash.split('/')[3] === 'learning' : state.ctx === '_learning';
 const lnDraftKey = () => `lnnotes:${lnWorkspace()}`;
-function lnDraftsLoad() { try { return JSON.parse(ls(lnDraftKey()) || "{}") || {}; } catch (e) { return {}; } }
+function lnDraftsLoad() { try { return JSON.parse(ls(lnDraftKey()) || "{}") || {}; } catch (_) { return {}; } }
 function lnDraftsSave() { ls(lnDraftKey(), JSON.stringify(_ln.notes)); }
-function lnFresh() { return { project: lnWorkspace(), items: [], notes: lnDraftsLoad(), noteOpen: {}, said: {}, busy: {}, q: "", view: "review", hist: null }; }
-// The inventory page size matches the operation's bounded limit; every request stays one bounded page.
+function lnFresh(project = lnWorkspace(), notes = lnDraftsLoad()) {
+  return {project, items: [], notes, noteOpen: {}, said: {}, busy: {}, q: "", view: "review", hist: null};
+}
 const LN_HISTORY_LIMIT = 50;
-// One user action reads at most this many byte chunks; a larger valid page is resumed by its Keep loading button.
-const LN_CONTENT_CHUNKS_PER_ACTION = 40;
-// The global Learning route keeps the candidate ID as its last hash segment, so an existing link still opens
-// that record's read-only history. The project page has no per-ID route in the existing router.
+const LN_CONTENT_CHUNKS_PER_ACTION = 40;   // a longer page is resumed with "Keep loading"
+// The global route may end in a record id, whose history it opens.
 function lnLinkedHistoryId() {
   if (state.scope !== 'global') return '';
-  try { return decodeURIComponent(location.hash.split('/')[4] || ''); } catch (error) { return ''; }
+  try { return decodeURIComponent(location.hash.split('/')[4] || ''); } catch (_) { return ''; }
 }
 
-// ---------------------------------------------------------------- pure helpers
 const lnOpenItem = it => !!it && (!it.state || it.state === "open");
-const lnCreated = it => Date.parse((it && it.created) || "") || 0;
-const lnDecided = it => Date.parse((it && it.decision && it.decision.created) || (it && it.created) || "") || 0;
-const lnNote = it => (it && it.decision && it.decision.note) || "";
+const lnNote = it => it?.decision?.note || "";
 const lnErr = r => r?.error?.message || r?.error || "No reply from the server";
 const lnReason = e => explainFailure(String(e?.code || ""), e?.message, e?.httpStatus, e?.details);
-const lnWho = a => String(a || "").replace(/^(agent|human|system):/, "");
-// "in 3h" / "2h ago" / "in 1d"; `t` is an ISO string or epoch seconds
+const lnWho = actor => String(actor || "").replace(/^(agent|human|system):/, "");
+// `t`: ISO string or epoch seconds
 function lnRel(t) {
   const ms = typeof t === "number" ? t * 1000 : Date.parse(t);
   if (isNaN(ms)) return "";
-  const d = ms - Date.now(), a = Math.abs(d);
-  if (a < 60e3) return "now";
-  const u = a < 3600e3 ? `${Math.round(a / 60e3)}m` : a < 129600e3 ? `${Math.round(a / 3600e3)}h` : `${Math.round(a / 86400e3)}d`;
-  return d < 0 ? `${u} ago` : `in ${u}`;
+  const delta = ms - Date.now(), size = Math.abs(delta);
+  if (size < 60e3) return "now";
+  const span = size < 3600e3 ? `${Math.round(size / 60e3)}m` : size < 129600e3 ? `${Math.round(size / 3600e3)}h` : `${Math.round(size / 86400e3)}d`;
+  return delta < 0 ? `${span} ago` : `in ${span}`;
 }
 function lnSourceAge(t) {
   const at = Date.parse(t || "");
@@ -87,58 +58,31 @@ function lnSourceAge(t) {
   const [n, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 1440 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / 1440), "day"];
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
-// context-bucket items are scope project by rule (the CLI refuses anything else), so their other buttons are dead
-const lnScopeLocked = it => !!it && it.bucket === "context";
-
-// open newest first, decided newest decision first. Retained deltas belong to the historical view, never to the
-// factual columns, so they are excluded even if an older server still returns them here.
-function lnSplit(items) {
-  const all = (Array.isArray(items) ? items : []).filter(it => !lnIsHistorical(it) && it.state !== "implemented" && !(it.filing && it.filing.upload_id));
-  return {
-    open: all.filter(lnOpenItem).slice().sort((a, b) => lnCreated(b) - lnCreated(a)),
-    decided: all.filter(it => !lnOpenItem(it)).slice().sort((a, b) => lnDecided(b) - lnDecided(a)),
-  };
-}
-// Who a decision would touch: every
-// person the text names. Pure so the test can check it without a DOM.
+// the people a learning's text names
 function lnTouches(item, people) {
-  const it = item || {}, out = [];
-  const text = String(it.text || "");
-  for (const p of people || []) {
-    const names = [p.name].concat(p.aka || []).filter(Boolean);
-    if (names.some(n => new RegExp(`\\b${String(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text))) {
-      out.push({ label: p.name, kind: "person" });
-    }
-  }
-  return out;
+  const text = String(item?.text || "");
+  const named = name => new RegExp(`\\b${String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text);
+  return (people || []).filter(p => [p.name].concat(p.aka || []).filter(Boolean).some(named)).map(p => ({label: p.name, kind: "person"}));
 }
-
-// The search box: every whitespace-separated word must appear somewhere on the card — text, type, scope,
-// agent, the decision's or the draft's note, the touch chips, the id.
+// every word of the query must appear somewhere on the card
 function lnMatch(item, q, people, draft) {
   const words = String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
-  const it = item || {}, obs = it.observed || {};
-  const hay = [it.text, it.tag, it.scope, it.bucket, it.state, it.agent_note, obs.agent, obs.agent_kind, lnNote(it), draft, it.id, it.learning_id, (it.evidence || {}).owner_quote]
-    .concat(lnTouches(it, people).map(x => x.label)).filter(Boolean).join(" ").toLowerCase();
-  return words.every(w => hay.includes(w));
+  const it = item || {}, observed = it.observed || {};
+  const hay = [it.text, it.tag, it.scope, it.bucket, it.state, it.agent_note, observed.agent, observed.agent_kind, lnNote(it), draft, it.id, it.learning_id, it.evidence?.owner_quote,
+    ...lnTouches(it, people).map(x => x.label)].filter(Boolean).join(" ").toLowerCase();
+  return words.every(word => hay.includes(word));
 }
 
-// ---------------------------------------------------------------- historical records (read-only)
-// A delta is retained history, never an actionable candidate. It is shown with its original ID and status and
-// can only be read; the server-side guards stay authoritative.
-const lnIsHistorical = it => !!it && it.bucket === "delta";
-const LN_STATE_LABEL = { open: "Open", accepted: "Accepted", rejected: "Rejected", "in-progress": "In progress",
-  implemented: "Implemented", "rejected-in-work": "Rejected in work" };
+const lnIsHistorical = it => it?.bucket === "delta";
+const LN_STATE_LABEL = {open: "Open", accepted: "Accepted", rejected: "Rejected", "in-progress": "In progress", implemented: "Implemented", "rejected-in-work": "Rejected in work"};
 const lnStateLabel = v => LN_STATE_LABEL[v] || String(v || "open");
-const lnHistoryId = it => String((it && (it.learning_id || it.id)) || "");
-const lnSourceKey = s => `${String((s && s.run) || "")}\u0000${String((s && s.session) || "")}`;
-const lnEventKey = e => String((e && (e.id || e.event_id)) || "");
-const lnHistFresh = () => ({ items: [], count: null, next_cursor: null, complete: false, read_only: true,
-  busy: false, error: "", failed: null, detail: null });
+const lnHistoryId = it => String(it?.learning_id || it?.id || "");
+const lnSourceKey = s => `${String(s?.run || "")}\u0000${String(s?.session || "")}`;
+const lnEventKey = e => String(e?.id || e?.event_id || "");
+const lnHistFresh = () => ({items: [], count: null, next_cursor: null, complete: false, read_only: true, busy: false, error: "", failed: null, detail: null});
 
-// Deterministic page merge: keeps earlier order, appends only identities not already displayed. A missing
-// identity is never silently dropped; it is appended so nothing displayed is lost.
+// Appends the entries whose identity is not shown yet; entries without one are never dropped.
 function lnMergeKeyed(existing, incoming, key) {
   const out = Array.isArray(existing) ? existing.slice() : [];
   const seen = new Set(out.map(key));
@@ -150,42 +94,25 @@ function lnMergeKeyed(existing, incoming, key) {
   }
   return out;
 }
-const lnMergeInventory = (a, b) => lnMergeKeyed(a, b, lnHistoryId);
-const lnMergeSources = (a, b) => lnMergeKeyed(a, b, lnSourceKey);
-const lnMergeHistory = (a, b) => lnMergeKeyed(a, b, lnEventKey);
-
-// Which completeness/cursor values a page owns. The contract's page_collections is authoritative; an older
-// or unwrapped page is read from the collections it actually carries.
-function lnPageCollections(page) {
-  if (Array.isArray(page && page.page_collections)) return page.page_collections.slice();
-  const found = [];
-  if (page && Object.prototype.hasOwnProperty.call(page, "sources")) found.push("evidence");
-  if (page && Object.prototype.hasOwnProperty.call(page, "history")) found.push("history");
-  return found;
-}
 function lnDetailFresh(id) {
-  return { id, item: null, sources: [], history: [], evidence_complete: false,
-    references_complete: false, history_complete: false, original_transcripts_included: null,
-    next_evidence_cursor: null, next_history_cursor: null, loading: true, busy: "", error: "",
-    streams: {} };
+  return {id, item: null, sources: [], history: [], evidence_complete: false, references_complete: false, history_complete: false,
+    original_transcripts_included: null, next_evidence_cursor: null, next_history_cursor: null, loading: true, busy: "", error: "", streams: {}};
 }
-// Merge one decoded page into the selected detail. Only the collections the page names are touched, so
-// loading evidence necessarily leaves history (and vice versa) exactly as it was.
+// Only the collections the page names are touched.
 function lnApplyDetailPage(detail, page) {
-  const collections = lnPageCollections(page);
-  if (page && page.item) detail.item = page.item;
-  if (page && page.original_transcripts_included !== undefined) detail.original_transcripts_included = page.original_transcripts_included;
-  if (collections.includes("evidence")) {
-    detail.sources = lnMergeSources(detail.sources, page.sources);
-    if (page.evidence_complete !== undefined) detail.evidence_complete = !!page.evidence_complete;
-    if (page.references_complete !== undefined) detail.references_complete = !!page.references_complete;
-    // The page's own availability label is not kept: what is shown is derived from the merged sources and the current
-    // enumeration indicators, so an intermediate empty or partial page cannot latch forever.
+  const owns = Array.isArray(page?.page_collections) ? page.page_collections
+    : [["sources", "evidence"], ["history", "history"]].filter(([key]) => page && Object.hasOwn(page, key)).map(([, name]) => name);
+  const flags = (...keys) => { for (const key of keys) if (page[key] !== undefined) detail[key] = !!page[key]; };
+  if (page?.item) detail.item = page.item;
+  if (page?.original_transcripts_included !== undefined) detail.original_transcripts_included = page.original_transcripts_included;
+  if (owns.includes("evidence")) {
+    detail.sources = lnMergeKeyed(detail.sources, page.sources, lnSourceKey);
+    flags("evidence_complete", "references_complete");
     detail.next_evidence_cursor = page.next_evidence_cursor || null;
   }
-  if (collections.includes("history")) {
-    detail.history = lnMergeHistory(detail.history, page.history);
-    if (page.history_complete !== undefined) detail.history_complete = !!page.history_complete;
+  if (owns.includes("history")) {
+    detail.history = lnMergeKeyed(detail.history, page.history, lnEventKey);
+    flags("history_complete");
     detail.next_history_cursor = page.next_history_cursor || null;
   }
   detail.loading = false;
@@ -193,497 +120,400 @@ function lnApplyDetailPage(detail, page) {
   return detail;
 }
 
-// One archive page, byte-first: an oversized page returns JSON chunks addressed by content_cursor. Every
-// chunk repeats the same collection selection, and the page is only decoded once the stream is complete.
-// Automatic work is bounded per user action; the accumulated parts, original selection, next cursor and the
-// already-fetched cursor set live in the selected detail so a Continue control resumes the same page. No
-// partial JSON is parsed or merged and no collection cursor advances before the page is complete.
 function lnReviewUrl(base, id, selection) {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(selection || {})) if (value) query.set(key, String(value));
-  const suffix = query.toString();
-  return `${base}/${encodeURIComponent(id)}/review${suffix ? `?${suffix}` : ""}`;
+  const query = new URLSearchParams(Object.entries(selection || {}).filter(([, value]) => value));
+  return `${base}/${encodeURIComponent(id)}/review${String(query) && `?${query}`}`;
 }
-function lnStreamFresh(kind, selection, candidate) {
-  return { kind, candidate, workspace: lnWorkspace(), selection: { ...(selection || {}) },
-    parts: [], next: null, seen: [] };
-}
-const lnStreamError = () => ({ error: { message: "The server's answer could not be read." } });
-function lnStreamText(stream) { return (stream.parts || []).join(""); }
-function lnStreamPage(stream) {
-  try { return { page: JSON.parse(lnStreamText(stream)) }; }
-  catch (error) { return lnStreamError(); }
-}
-// Validate one chunk and advance the stream. A repeated or non-progressing cursor is an explicit protocol
-// error; it is never followed in a loop and never silently starts the page again.
-function lnAdvanceStream(stream, chunk, requestCursor) {
-  if (!chunk || chunk.error) return chunk;
-  if (typeof chunk.content !== "string" || chunk.encoding !== "json")
-    return lnStreamError();
-  const next = chunk.complete ? null : chunk.next_content_cursor;
-  if (!chunk.complete && (!next || next === requestCursor || stream.seen.includes(next)))
-    return lnStreamError();
-  if (requestCursor !== null) stream.seen.push(requestCursor);
-  stream.parts.push(chunk.content);
-  stream.next = next;
-  return chunk.complete ? null : "more";
-}
-// Load (or resume) one bounded page. Returns {page}, {stream} when the per-action budget ran out, or an error.
-// Network/JSON failures throw; callers catch them and keep the saved stream so the same cursor can be retried.
-async function lnReadReviewPage(detail, kind, selection) {
-  const base = lnBase(), id = detail.id;
-  detail.streams = detail.streams || {};
-  let stream = detail.streams[kind];
-  // A saved stream belongs to this workspace, candidate and exact selection; anything else is abandoned safely.
-  if (stream && (stream.candidate !== id || stream.workspace !== lnWorkspace())) {
-    delete detail.streams[kind];
-    stream = null;
-  }
-  let budget = LN_CONTENT_CHUNKS_PER_ACTION;
+// Reads or resumes one page: {page}, {stream} when the chunk budget ran out, or an error answer. The unfinished stream stays in
+// detail.streams[kind]; a cursor that repeats or does not advance is an error.
+async function lnAdvanceStream(detail, kind, selection) {
+  const base = lnBase(), {id} = detail;
+  const drop = () => { delete detail.streams[kind]; };
+  const fail = () => { drop(); return {error: {message: "The server's answer could not be read."}}; };
+  let stream = detail.streams[kind], chunk = null, cursor = null, budget = LN_CONTENT_CHUNKS_PER_ACTION;
+  if (stream && stream.workspace !== lnWorkspace()) { drop(); stream = null; }
   if (!stream) {
-    const chosen = { ...(selection || {}) };
-    const first = await api(lnReviewUrl(base, id, chosen));
+    const first = await api(lnReviewUrl(base, id, selection));
     if (!first || first.error) return first;
     const stub = first.next_content_cursor && first.item === undefined && first.sources === undefined && first.history === undefined;
-    if (typeof first.content !== "string" && !stub) return { page: first };
-    stream = detail.streams[kind] = lnStreamFresh(kind, chosen, id);
-    if (typeof first.content === "string") {
-      const movement = lnAdvanceStream(stream, first, null);
-      if (movement && movement.error) { delete detail.streams[kind]; return movement; }
-      budget -= 1;
-      if (!movement) { delete detail.streams[kind]; return lnStreamPage(stream); }
-    } else {
-      stream.next = first.next_content_cursor;
+    if (typeof first.content !== "string" && !stub) return {page: first};
+    stream = detail.streams[kind] = {workspace: lnWorkspace(), selection: {...selection}, parts: [], seen: [], next: first.next_content_cursor};
+    if (typeof first.content === "string") chunk = first;
+  }
+  for (;;) {
+    if (chunk) {
+      if (typeof chunk.content !== "string" || chunk.encoding !== "json") return fail();
+      const next = chunk.complete ? null : chunk.next_content_cursor;
+      if (!chunk.complete && (!next || next === cursor || stream.seen.includes(next))) return fail();
+      if (cursor !== null) stream.seen.push(cursor);
+      stream.parts.push(chunk.content);
+      stream.next = next;
+      budget--;
     }
+    if (budget <= 0 || !stream.next) break;
+    cursor = stream.next;
+    if (stream.seen.includes(cursor)) return fail();
+    chunk = await api(lnReviewUrl(base, id, {...stream.selection, content_cursor: cursor}));
+    if (!chunk || chunk.error) return chunk;
   }
-  while (budget > 0 && stream.next) {
-    const cursor = stream.next;
-    if (stream.seen.includes(cursor)) { delete detail.streams[kind]; return lnStreamError(); }
-    const chunk = await api(lnReviewUrl(base, id, { ...stream.selection, content_cursor: cursor }));
-    if (!chunk || chunk.error) { stream.next = cursor; return chunk; }
-    const movement = lnAdvanceStream(stream, chunk, cursor);
-    budget -= 1;
-    if (movement && movement.error) { delete detail.streams[kind]; return movement; }
-    if (!movement) { delete detail.streams[kind]; return lnStreamPage(stream); }
-  }
-  if (!stream.next) { delete detail.streams[kind]; return lnStreamPage(stream); }
-  return { stream };
+  if (stream.next) return {stream};
+  drop();
+  try { return {page: JSON.parse(stream.parts.join(""))}; } catch (_) { return fail(); }
 }
-// The failure a caller shows: a thrown transport/JSON error or a returned archive error body. Access loss is
-// terminal for the already-loaded content; a transient failure keeps it for the next retry.
+// Reads one page into the open record, unless that record or workspace was left meanwhile.
+async function lnReadReviewPage(hist, detail, kind, selection) {
+  const workspace = lnWorkspace();
+  const current = () => _ln.hist === hist && hist.detail === detail && workspace === lnWorkspace();
+  lnHistPaint();
+  try {
+    const result = await lnAdvanceStream(detail, kind, selection);
+    if (!current()) return;
+    detail.busy = "";
+    if (!result || result.error) lnDetailFailed(detail, result);
+    else if (result.stream) detail.loading = false;
+    else lnApplyDetailPage(detail, result.page);
+  } catch (error) {
+    if (!current()) return;
+    lnDetailFailed(detail, error);
+  }
+  lnHistPaint();
+}
+// `lost` means access was withdrawn, so loaded content must go.
 function lnFailure(input) {
-  const body = input && input.error && typeof input.error === "object" ? input.error : input || {};
-  const status = input && input.httpStatus;
-  const code = (input && input.coreError && input.coreError.code) || body.code;
+  const body = input?.error && typeof input.error === "object" ? input.error : input || {};
+  const code = input?.coreError?.code || body.code;
   const message = (typeof body.message === "string" && body.message) || (typeof input === "string" && input)
     || (typeof body.error === "string" && body.error) || "The request failed.";
-  return { message, lost: [401, 403].includes(status)
-    || ["forbidden", "policy_denied", "invalid_principal", "unauthenticated", "expired_credential"].includes(code) };
+  return {message, lost: [401, 403].includes(input?.httpStatus)
+    || ["forbidden", "policy_denied", "invalid_principal", "unauthenticated", "expired_credential"].includes(code)};
 }
 function lnDetailFailed(detail, input) {
-  const failure = lnFailure(input);
-  detail.loading = false;
-  detail.busy = "";
-  if (failure.lost) {
-    detail.item = null;
-    detail.sources = [];
-    detail.history = [];
-    detail.streams = {};
-    detail.next_evidence_cursor = null;
-    detail.next_history_cursor = null;
-    detail.evidence_complete = false;
-    detail.history_complete = false;
-  }
-  detail.error = failure.message;
+  const {message, lost} = lnFailure(input);
+  Object.assign(detail, {loading: false, busy: "", error: message});
+  if (lost) Object.assign(detail, {item: null, sources: [], history: [], streams: {}, next_evidence_cursor: null, next_history_cursor: null,
+    evidence_complete: false, history_complete: false});
 }
 
-const lnHistUrl = cursor => `${lnBase()}/history?limit=${LN_HISTORY_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-
-// ---------------------------------------------------------------- fetch, status pane
 async function lnFetch() {
   const workspace = lnWorkspace();
   if (!workspace) return null;
-  const d = await api(lnBase());
+  const data = await api(lnBase());
   if (workspace !== lnWorkspace()) return null;
-  if (!d || d.error || !Array.isArray(d.items)) return d;
-  _ln.project = lnWorkspace(); _ln.items = d.items;
-  // a reverted decision hands its note back as the draft, unless the owner already typed a new one
-  for (const it of d.items) if (lnOpenItem(it) && _ln.notes[it.id] === undefined) {
-    const note = (it.reopened && it.reopened.note) || lnNote(it);
+  if (!data || data.error || !Array.isArray(data.items)) return data;
+  _ln.project = workspace;
+  _ln.items = data.items;
+  // a reverted decision hands its note back as the draft
+  for (const it of data.items) {
+    const note = lnOpenItem(it) && _ln.notes[it.id] === undefined && (it.reopened?.note || lnNote(it));
     if (note) _ln.notes[it.id] = note;
   }
-  return d;
+  return data;
 }
 
-// ---------------------------------------------------------------- the page
 async function openLearning() {
-  if (_ln.project !== lnWorkspace()) _ln = lnFresh();                   // another project's cards never flash
+  if (_ln.project !== lnWorkspace()) _ln = lnFresh();
   const linked = lnLinkedHistoryId();
   if (linked) _ln.view = "history";
-  if (_ln.view === "history") {
-    // The archive never depends on the factual agenda route: its inventory is the only page it needs.
-    lnPaint();
-    if (!_ln.hist) _ln.hist = lnHistFresh();
-    await lnHistoryLoad({ reset: !_ln.hist.items.length });
-    if (!lnActive()) return;
-    if (linked) await lnHistoryOpen(linked);
-    else lnHistPaint();
+  if (_ln.view !== "history") {
+    lnPaint(!_ln.items.length);
+    await lnReviewLoad();
     return;
   }
-  lnPaint(!_ln.items.length);
-  await lnReviewLoad();
+  lnPaint();
+  if (!_ln.hist) _ln.hist = lnHistFresh();
+  await lnHistoryLoad({reset: !_ln.hist.items.length});
+  if (!lnActive()) return;
+  if (linked) await lnHistoryOpen(linked);
+  else lnHistPaint();
 }
 async function lnReviewLoad() {
-  let d;
-  try { d = await lnFetch(); } catch (error) { d = { error: uiFailure(error, { load: true }) }; }
-  if (!lnActive() || _ln.view !== "review") return;                     // moved on while it was loading
-  if (d && d.error) { $("#ctxview")?.replaceChildren(stateBlock("failed", lnErr(d), { run: openLearning })); return; }
+  let data;
+  try { data = await lnFetch(); } catch (error) { data = {error: uiFailure(error, {load: true})}; }
+  if (!lnActive() || _ln.view !== "review") return;
+  if (data?.error) { $("#ctxview")?.replaceChildren(stateBlock("failed", lnErr(data), {run: openLearning})); return; }
   lnPaint();
 }
-function lnViewTabs() {
-  return `<div class="seg" role="group" aria-label="Learning view">
-    <button type="button" aria-pressed="${_ln.view !== "history"}" data-view="review">Learnings</button>
-    <button type="button" aria-pressed="${_ln.view === "history"}" data-view="history">Older records</button></div>`;
-}
-function lnWireViewTabs(v) {
+function lnPaint(loading) {
+  const v = $("#ctxview");
+  if (!v) return;
+  const history = _ln.view === "history";
+  const tab = (view, label) => `<button type="button" aria-pressed="${_ln.view === view}" data-view="${view}">${label}</button>`;
+  const column = (cls, title) => `<div class="${cls}"><div class="sh">${title} <span class="cnt"></span></div><div class="lnbody"></div></div>`;
+  v.innerHTML = `${state.scope !== "global" && typeof ctxCrumbs === "function" ? ctxCrumbs("", "Learning") : ""}
+    <div class="th"><h2>Learning</h2><span class="sp"></span><div class="seg" role="group" aria-label="Learning view">
+    ${tab("review", "Learnings")}
+    ${tab("history", "Older records")}</div>
+      <input class="inp lnsearch" id="lnsearch" type="search" placeholder="${history ? "Search older records" : "Search"}" aria-label="Search" spellcheck="false" value="${esc(_ln.q)}"></div>
+    ${history ? `<p class="lnfootnote">Older learnings about how agents work. They are kept to read; nothing here can be changed.</p><div class="lnhist"></div>`
+      : `<div class="lnsplit">
+      ${column("lnq", "Waiting on you")}
+      ${column("lndone", "Decided")}
+    </div>`}`;
+  if (typeof wireCrumbs === "function") wireCrumbs(v);
   v.querySelectorAll("[data-view]").forEach(button => button.onclick = () => {
     const view = button.dataset.view === "history" ? "history" : "review";
     if (_ln.view === view) return;
     _ln.view = view;
     if (view === "history" && !_ln.hist) _ln.hist = lnHistFresh();
     lnPaint(!_ln.items.length && view === "review");
-    if (view === "history") lnHistoryLoad({ reset: !(_ln.hist.items.length) }).then(() => { if (lnActive()) lnHistPaint(); });
+    if (view === "history") lnHistoryLoad({reset: !_ln.hist.items.length}).then(() => { if (lnActive()) lnHistPaint(); });
     else if (!_ln.items.length) lnReviewLoad();
   });
+  const body = () => history ? lnHistPaint() : lnPaintCols(loading);
+  const search = v.querySelector("#lnsearch");
+  if (search) search.oninput = () => { _ln.q = search.value; body(); };
+  body();
 }
-function lnPaint(loading) {
-  const v = $("#ctxview"); if (!v) return;
-  const history = _ln.view === "history";
-  v.innerHTML = `${state.scope !== "global" && typeof ctxCrumbs === "function" ? ctxCrumbs("", "Learning") : ""}
-    <div class="th"><h2>Learning</h2><span class="sp"></span>${lnViewTabs()}
-      <input class="inp lnsearch" id="lnsearch" type="search" placeholder="${history ? "Search older records" : "Search"}" aria-label="Search" spellcheck="false" value="${esc(_ln.q)}"></div>
-    ${history ? `<p class="lnfootnote">Older learnings about how agents work. They are kept to read; nothing here can be changed.</p><div class="lnhist"></div>`
-      : `<div class="lnsplit">
-      <div class="lnq"><div class="sh">Waiting on you <span class="cnt"></span></div><div class="lnbody"></div></div>
-      <div class="lndone"><div class="sh">Decided <span class="cnt"></span></div><div class="lnbody"></div></div>
-    </div>`}`;
-  if (typeof wireCrumbs === "function") wireCrumbs(v);
-  lnWireViewTabs(v);
-  const q = v.querySelector("#lnsearch");
-  if (q) q.oninput = () => { _ln.q = q.value; if (history) lnHistPaint(); else lnPaintCols(loading); };
-  if (history) lnHistPaint(); else lnPaintCols(loading);
-}
-// the two columns alone, so typing in the search box never repaints the box itself
+// repaints the two columns only, never the search box
 function lnPaintCols(loading) {
-  const v = $("#ctxview"); if (!v) return;
-  const people = state.scope === "global" ? [] : (typeof _ctxData !== "undefined" && _ctxData && _ctxData.people) || [];
-  const all = lnSplit(_ln.items), q = _ln.q.trim();
-  const open = all.open.filter(it => lnMatch(it, q, people, _ln.notes[it.id]));
-  const decided = all.decided.filter(it => lnMatch(it, q, people));
-  const cards = list => `<div class="mkcards">${lnRelatedGroups(list).map(group => group.length > 1
-    ? `<section class="lnrelatedgroup"><p class="lnpending">These are related. Look at them together.</p>${group.map(it => lnCardHtml(it, people)).join('')}</section>`
-    : lnCardHtml(group[0], people)).join('')}</div>`;
-  const left = loading ? `<div class="empty">Loading…</div>`
-    : open.length ? cards(open)
-    : q ? `<div class="empty">No open card matches.</div>` : `<div class="empty">Nothing waiting on you.</div>`;
-  const right = decided.length ? cards(decided)
-    : q ? `<div class="empty">No decided card matches.</div>` : `<div class="empty">Nothing decided yet.</div>`;
-  const cnt = (col, n, total) => { const c = v.querySelector(`${col} .cnt`); if (c) c.textContent = q && n !== total ? `${n}/${total}` : String(total); };
-  cnt(".lnq", open.length, all.open.length); cnt(".lndone", decided.length, all.decided.length);
-  const lb = v.querySelector(".lnq .lnbody"), rb = v.querySelector(".lndone .lnbody");
-  // Another card's decision may be saved while a note is typed: that note keeps its focus and caret over the repaint.
+  const v = $("#ctxview");
+  if (!v) return;
+  const people = state.scope === "global" ? [] : (typeof _ctxData !== "undefined" && _ctxData?.people) || [];
+  const all = (Array.isArray(_ln.items) ? _ln.items : []).filter(it => !lnIsHistorical(it) && it.state !== "implemented" && !it.filing?.upload_id);
+  const q = _ln.q.trim();
+  const time = value => Date.parse(value || "") || 0;
+  const cards = list => `<div class="mkcards">${lnRelatedGroups(list).map(group => {
+    const html = group.map(it => lnCardHtml(it, people)).join('');
+    return group.length > 1 ? `<section class="lnrelatedgroup"><p class="lnpending">These are related. Look at them together.</p>${html}</section>` : html;
+  }).join('')}</div>`;
+  const column = (selector, list, draft, when, waiting, empty) => {
+    const shown = list.filter(it => lnMatch(it, q, people, draft(it))).sort((a, b) => when(b) - when(a));
+    const count = v.querySelector(`${selector} .cnt`);
+    if (count) count.textContent = q && shown.length !== list.length ? `${shown.length}/${list.length}` : String(list.length);
+    return waiting || (shown.length ? cards(shown) : `<div class="empty">${empty}</div>`);
+  };
+  const left = column(".lnq", all.filter(lnOpenItem), it => _ln.notes[it.id], it => time(it.created),
+    loading && `<div class="empty">Loading…</div>`, q ? "No open card matches." : "Nothing waiting on you.");
+  const right = column(".lndone", all.filter(it => !lnOpenItem(it)), () => undefined, it => time(it.decision?.created || it.created),
+    "", q ? "No decided card matches." : "Nothing decided yet.");
+  // a note being typed keeps its focus and caret over the repaint
   const note = document.activeElement?.matches?.(".lncard .lnnote") ? document.activeElement : null;
-  const typing = note && { id: note.closest(".lncard").dataset.id, start: note.selectionStart, end: note.selectionEnd };
-  if (lb) lb.innerHTML = left;
-  if (rb) rb.innerHTML = right;
+  const typing = note && {id: note.closest(".lncard").dataset.id, start: note.selectionStart, end: note.selectionEnd};
+  for (const [selector, html] of [[".lnq .lnbody", left], [".lndone .lnbody", right]]) {
+    const body = v.querySelector(selector);
+    if (body) body.innerHTML = html;
+  }
   lnWire(v);
   const again = typing && [...v.querySelectorAll(".lncard")].find(card => card.dataset.id === typing.id)?.querySelector(".lnnote");
   if (!again) return;
-  if (again.closest("details")) again.closest("details").open = true;
-  again.focus({ preventScroll: true }); again.setSelectionRange(typing.start, typing.end);
+  const details = again.closest("details");
+  if (details) details.open = true;
+  again.focus({preventScroll: true});
+  again.setSelectionRange(typing.start, typing.end);
 }
 
-// ---------------------------------------------------------------- historical inventory & detail
-async function lnHistoryLoad({ reset = false, cursor } = {}) {
+// `cursor` repeats an exact failed request
+async function lnHistoryLoad({reset = false, cursor} = {}) {
   const workspace = lnWorkspace();
   if (!workspace) return;
   if (!_ln.hist) _ln.hist = lnHistFresh();
   const hist = _ln.hist;
   if (hist.busy) return;
-  // Retries pass the exact failed selection; normal loads start or continue from the current inventory.
-  const requested = cursor !== undefined ? cursor : (reset ? null : hist.next_cursor);
-  hist.busy = true; hist.error = ""; hist.failed = null;
+  const requested = cursor !== undefined ? cursor : reset ? null : hist.next_cursor;
+  Object.assign(hist, {busy: true, error: "", failed: null});
   let page;
-  try { page = await api(lnHistUrl(requested)); }
-  catch (error) { page = { error: error.message }; }
+  try { page = await api(`${lnBase()}/history?limit=${LN_HISTORY_LIMIT}${requested ? `&cursor=${encodeURIComponent(requested)}` : ""}`); }
+  catch (error) { page = {error: error.message}; }
   hist.busy = false;
   if (workspace !== lnWorkspace() || _ln.hist !== hist) return;
   if (!page || page.error || !Array.isArray(page.items)) {
-    const failure = lnFailure(page);
-    if (failure.lost) {
-      // Access loss withholds the inventory and any selected detail; the retry starts cleanly rather than
-      // merging a later page into rows from an earlier authorization.
-      hist.items = []; hist.count = null; hist.next_cursor = null;
-      hist.detail = null; hist.failed = { reset: true, cursor: null };
-    } else {
-      hist.failed = { reset, cursor: requested };
-    }
-    hist.error = failure.message;
-    lnHistPaint(); return;
-  }
-  hist.items = reset ? page.items : lnMergeInventory(hist.items, page.items);
-  if (Number.isFinite(page.count)) hist.count = page.count;
-  hist.next_cursor = page.next_cursor || null;
-  hist.failed = null;
-  lnHistPaint();
-}
-const lnDetailCurrent = (hist, detail, workspace) =>
-  _ln.hist === hist && hist.detail === detail && workspace === lnWorkspace();
-async function lnHistoryOpen(id) {
-  const workspace = lnWorkspace();
-  if (!_ln.hist) _ln.hist = lnHistFresh();
-  const hist = _ln.hist;
-  const detail = lnDetailFresh(id);
-  hist.detail = detail;                                    // an inventory failure keeps its Retry underneath
-  lnHistPaint();
-  try {
-    const result = await lnReadReviewPage(detail, "initial", {});
-    if (!lnDetailCurrent(hist, detail, workspace)) return;             // abandoned: no late write
-    if (!result || result.error) { lnDetailFailed(detail, result); lnHistPaint(); return; }
-    if (result.stream) { detail.loading = false; lnHistPaint(); return; }
-    lnApplyDetailPage(detail, result.page);
-    lnHistPaint();
-  } catch (error) {
-    if (!lnDetailCurrent(hist, detail, workspace)) return;
-    lnDetailFailed(detail, error);
-    lnHistPaint();
-  }
-}
-async function lnHistoryMore(kind) {
-  const workspace = lnWorkspace();
-  if (!_ln.hist || !_ln.hist.detail) return;
-  const hist = _ln.hist, detail = _ln.hist.detail;
-  if (detail.busy) return;
-  let selection;
-  if (detail.streams && detail.streams[kind]) {
-    selection = detail.streams[kind].selection;                        // resume this exact page, not a new selection
-  } else if (kind === "initial") {
-    return lnHistoryOpen(detail.id);                                   // a fresh page after an unrecoverable failure
+    const {message, lost} = lnFailure(page);
+    // lost access withholds everything, and the retry starts over
+    if (lost) Object.assign(hist, {items: [], count: null, next_cursor: null, detail: null, failed: {reset: true, cursor: null}});
+    else hist.failed = {reset, cursor: requested};
+    hist.error = message;
   } else {
+    hist.items = reset ? page.items : lnMergeKeyed(hist.items, page.items, lnHistoryId);
+    if (Number.isFinite(page.count)) hist.count = page.count;
+    hist.next_cursor = page.next_cursor || null;
+  }
+  lnHistPaint();
+}
+async function lnHistoryOpen(id) {
+  if (!_ln.hist) _ln.hist = lnHistFresh();
+  const hist = _ln.hist, detail = hist.detail = lnDetailFresh(id);
+  await lnReadReviewPage(hist, detail, "initial", {});
+}
+// kind: "initial", "evidence" or "history"; an unfinished stream is resumed with its own selection
+async function lnHistoryMore(kind) {
+  const hist = _ln.hist, detail = hist?.detail;
+  if (!detail || detail.busy) return;
+  let selection = detail.streams[kind]?.selection;
+  if (!selection) {
+    if (kind === "initial") return lnHistoryOpen(detail.id);
     const cursor = kind === "evidence" ? detail.next_evidence_cursor : detail.next_history_cursor;
     if (!cursor) return;
-    selection = kind === "evidence" ? { evidence_cursor: cursor } : { history_cursor: cursor };
+    selection = kind === "evidence" ? {evidence_cursor: cursor} : {history_cursor: cursor};
   }
   detail.busy = kind;
   detail.error = "";
-  lnHistPaint();
-  try {
-    const result = await lnReadReviewPage(detail, kind, selection);
-    if (!lnDetailCurrent(hist, detail, workspace)) return;             // scope/detail changed: discard the late result
-    detail.busy = "";
-    if (!result || result.error) { lnDetailFailed(detail, result); lnHistPaint(); return; }
-    if (result.stream) { lnHistPaint(); return; }                      // parts and next cursor retained
-    lnApplyDetailPage(detail, result.page);
-    lnHistPaint();
-  } catch (error) {
-    if (!lnDetailCurrent(hist, detail, workspace)) return;
-    lnDetailFailed(detail, error);                                     // keep the saved cursor/parts for retry
-    lnHistPaint();
-  }
-}
-function lnHistoryBack() {
-  if (!_ln.hist) return;
-  _ln.hist.detail = null;                                  // retain an inventory failure and its retry
-  lnHistPaint();
-}
-function lnHistoryRetry() {
-  const hist = _ln.hist;
-  if (!hist || !hist.failed) return;
-  return lnHistoryLoad({ reset: !!hist.failed.reset, cursor: hist.failed.cursor });
-}
-const lnHistoryTotal = hist => Number.isFinite(hist.count) ? hist.count : hist.items.length;
-function lnHistoryCompleteness(hist) {
-  const shown = hist.items.length, total = lnHistoryTotal(hist);
-  return shown < total ? `${shown} of ${total}` : `All ${total}`;
-}
-function lnHistCaption(hist) {
-  const scope = state.scope === "global" ? "all projects" : "this project";
-  return `${lnHistoryCompleteness(hist)} · ${scope}`;
+  await lnReadReviewPage(hist, detail, kind, selection);
 }
 function lnHistoricalStatus(it) {
-  const bits = [];
   const decision = it.decision && typeof it.decision === "object" ? it.decision.state : it.decision;
-  for (const value of [it.state, decision, it.work_state]) {
-    if (!value) continue;
-    const label = lnStateLabel(value);
-    if (!bits.includes(label)) bits.push(label);
-  }
+  const bits = [...new Set([it.state, decision, it.work_state].filter(Boolean).map(lnStateLabel))];
   if (it.filed) bits.push("Filed");
   if (it.reconciled_into) bits.push("Reconciled");
-  return bits.length ? bits.join(" · ") : "Open";
+  return bits.join(" · ") || "Open";
+}
+// `pad` is the indentation inside the emitted markup
+function lnHistCaption(it, pad) {
+  const {label, hex} = lnTag(it.tag);
+  return `<div class="lnhisthead"><span class="lntag" style="--tc:${esc(hex)}">${esc(label)}</span>
+${pad}${it.filed ? `<span class="lnstatus">Filed</span>` : ""}${it.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(it.reconciled_into)}</span>` : ""}
+${pad}<span class="sp"></span><span class="ago">${esc(lnRel(it.created))}</span></div>`;
 }
 function lnHistRowHtml(it) {
-  const id = lnHistoryId(it), state = lnHistoricalStatus(it), t = lnTag(it.tag);
-  const truncated = it.text_truncated ? `<span class="lntrunc">Shortened</span>` : "";
+  const id = lnHistoryId(it);
   return `<button type="button" class="lnhistrow" data-hist-id="${esc(id)}">
-    <div class="lnhisthead"><span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>
-      ${it.filed ? `<span class="lnstatus">Filed</span>` : ""}${it.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(it.reconciled_into)}</span>` : ""}
-      <span class="sp"></span><span class="ago">${esc(lnRel(it.created))}</span></div>
-    <div class="lnhisttext">${esc(it.text || "")}</div>${truncated}
-    <div class="lnhistmeta"><span>${esc(state)}</span><span class="lnhistid">${esc(id)}</span><span>${esc((LN_SCOPE_BY_KEY[it.scope] || {}).label || it.scope || "")}</span></div>
+    ${lnHistCaption(it, "      ")}
+    <div class="lnhisttext">${esc(it.text || "")}</div>${it.text_truncated ? `<span class="lntrunc">Shortened</span>` : ""}
+    <div class="lnhistmeta"><span>${esc(lnHistoricalStatus(it))}</span><span class="lnhistid">${esc(id)}</span><span>${esc(LN_SCOPE_BY_KEY[it.scope]?.label || it.scope || "")}</span></div>
   </button>`;
 }
 function lnHistListHtml(hist) {
-  const q = _ln.q.trim();
-  const items = hist.items.filter(it => lnMatch(it, q, [], ""));
+  const items = hist.items.filter(it => lnMatch(it, _ln.q.trim(), [], ""));
   const banner = hist.error ? `<div class="empty bad lnhistfailure">${esc(hist.error)}</div>` : "";
-  const retry = hist.error && hist.failed
-    ? `<button type="button" class="btn-line btn-sm" data-hist-retry ${hist.busy ? "disabled" : ""}>Try again</button>` : "";
-  const foot = `<div class="lnhistfoot"><span>${hist.items.length ? esc(lnHistCaption(hist)) : ""}</span><span class="sp"></span>
-    ${retry || (hist.next_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more ${hist.busy ? "disabled" : ""}>Load more</button>` : "")}</div>`;
-  if (!hist.items.length) {
+  const button = (attr, label) => `<button type="button" class="btn-line btn-sm" ${attr} ${hist.busy ? "disabled" : ""}>${label}</button>`;
+  const shown = hist.items.length, total = Number.isFinite(hist.count) ? hist.count : shown;
+  const caption = shown ? `${shown < total ? `${shown} of` : "All"} ${total} · ${state.scope === "global" ? "all projects" : "this project"}` : "";
+  const foot = `<div class="lnhistfoot"><span>${caption && esc(caption)}</span><span class="sp"></span>
+    ${hist.error && hist.failed ? button("data-hist-retry", "Try again") : hist.next_cursor ? button("data-hist-more", "Load more") : ""}</div>`;
+  if (!shown) {
     if (hist.busy && !hist.error) return `<div class="empty">Loading…</div>`;
-    if (hist.error) return `${banner}${foot}`;
-    return `<div class="empty">No older records here.</div>`;
+    return hist.error ? `${banner}${foot}` : `<div class="empty">No older records here.</div>`;
   }
   return `${banner}<div class="lnhistlist">${items.length ? items.map(lnHistRowHtml).join("") : `<div class="empty">No record matches.</div>`}</div>${foot}`;
 }
 function lnSnapshotSummary(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return "";
-  const bits = [];
-  for (const key of ["revision", "state", "work_state", "decision", "scope", "bucket", "tag"]) {
-    if (snapshot[key] !== undefined && snapshot[key] !== null && snapshot[key] !== "") bits.push(`${key}: ${typeof snapshot[key] === "object" ? JSON.stringify(snapshot[key]) : snapshot[key]}`);
-  }
+  const bits = ["revision", "state", "work_state", "decision", "scope", "bucket", "tag"].filter(key => ![undefined, null, ""].includes(snapshot[key]))
+    .map(key => `${key}: ${typeof snapshot[key] === "object" ? JSON.stringify(snapshot[key]) : snapshot[key]}`);
   const note = snapshot.decision && typeof snapshot.decision === "object" ? snapshot.decision.note : snapshot.note;
   if (note) bits.push(`note: ${note}`);
-  if (snapshot.text) bits.push(`text: ${String(snapshot.text).slice(0, 300)}${String(snapshot.text).length > 300 ? "…" : ""}`);
-  if (snapshot.agent_note) bits.push(`agent note: ${String(snapshot.agent_note).slice(0, 300)}${String(snapshot.agent_note).length > 300 ? "…" : ""}`);
+  for (const [label, value] of [["text", snapshot.text], ["agent note", snapshot.agent_note]]) {
+    if (value) bits.push(`${label}: ${String(value).slice(0, 300)}${String(value).length > 300 ? "…" : ""}`);
+  }
   return bits.join(" · ");
 }
 function lnHistEventHtml(event) {
   const id = lnEventKey(event);
-  const before = lnSnapshotSummary(event.before_json), after = lnSnapshotSummary(event.after_json);
+  const state = (label, snapshot) => {
+    const text = lnSnapshotSummary(snapshot);
+    return text ? `<div class="lnhiststate"><span class="lnnotelabel">${label}</span>${esc(text)}</div>` : "";
+  };
   return `<article class="lnhistevent" data-event="${esc(id)}">
     <div class="lnhisthead"><span class="lnhisteventname">${esc(event.event || "change")}</span><span class="sp"></span>
       <span class="ago">${esc(event.created_at ? sjDateTime(event.created_at) : "")}</span></div>
     <div class="lnhistmeta"><span>${esc(lnWho(event.actor_id))}</span><span class="lnhistid">${esc(id)}</span></div>
-    ${before ? `<div class="lnhiststate"><span class="lnnotelabel">Before</span>${esc(before)}</div>` : ""}
-    ${after ? `<div class="lnhiststate"><span class="lnnotelabel">After</span>${esc(after)}</div>` : ""}
+    ${state("Before", event.before_json)}
+    ${state("After", event.after_json)}
     <details class="lnhistjson"><summary>Everything recorded</summary>
-      <pre>${esc(JSON.stringify({ before: event.before_json, after: event.after_json }, null, 2))}</pre></details>
+      <pre>${esc(JSON.stringify({before: event.before_json, after: event.after_json}, null, 2))}</pre></details>
   </article>`;
 }
 function lnStreamPendingHtml(detail, kind, subject) {
-  if (!(detail.streams && detail.streams[kind])) return "";
-  return `<p class="lncompleteness warn">${esc(subject)} is long and only part of it has been read. Press “Keep loading” to read the rest and show it.</p>`;
+  return detail.streams?.[kind] ? `<p class="lncompleteness warn">${esc(subject)} is long and only part of it has been read. Press “Keep loading” to read the rest and show it.</p>` : "";
 }
-function lnStreamButtonHtml(detail, kind) {
-  if (!(detail.streams && detail.streams[kind])) return "";
-  return `<button type="button" class="btn-line btn-sm" data-hist-more="${esc(kind)}" ${detail.busy ? "disabled" : ""}>${detail.error ? "Try again" : "Keep loading"}</button>`;
-}
-const lnMoreLabel = detail => detail.error ? "Try again" : "Load more";
-// What the sources loaded so far amount to. Only a source that cannot be shown is worth a line here; whether there are
-// more to load is said once, below the list.
-function lnEvidenceView(detail) {
-  const sources = detail.sources || [], available = sources.filter(source => source.status === "available").length;
-  const missing = sources.length - available;
-  const text = !missing ? "" : available ? `${missing} of ${sources.length} sources cannot be shown.`
-    : `The text of ${missing === 1 ? "this source" : "these sources"} was not saved.`;
-  return { available, text };
+// resumes an unfinished stream, else follows `cursor`
+function lnStreamButtonHtml(detail, kind, cursor) {
+  const pending = detail.streams?.[kind];
+  if (!pending && !cursor) return "";
+  return `<button type="button" class="btn-line btn-sm" data-hist-more="${pending ? esc(kind) : kind}" ${detail.busy ? "disabled" : ""}>${detail.error ? "Try again" : pending ? "Keep loading" : "Load more"}</button>`;
 }
 function lnHistEvidenceHtml(detail) {
-  const sources = detail.sources || [];
-  const view = lnEvidenceView(detail);
-  const pending = !!(detail.streams && detail.streams.evidence);
-  return `<section class="lnhistsection"><div class="sh">Sources <span class="cnt">${view.available}/${sources.length}</span></div>
-    ${view.text ? `<p class="lncompleteness warn">${esc(view.text)}</p>` : ""}
+  const sources = detail.sources || [], available = sources.filter(source => source.status === "available").length, missing = sources.length - available;
+  const lacking = !missing ? "" : available ? `${missing} of ${sources.length} sources cannot be shown.`
+    : `The text of ${missing === 1 ? "this source" : "these sources"} was not saved.`;
+  const warn = text => `<p class="lncompleteness warn">${text}</p>`;
+  const card = source => {
+    const saved = source.status === "available";
+    return `<article class="lnsource" data-run="${esc(source.run || "")}" data-session="${esc(source.session || "")}">
+      <div class="lnhisthead"><span class="lnsourcestatus ${saved ? "ok" : "missing"}">${esc(saved ? "saved" : "missing")}</span><span class="sp"></span>
+        <span class="lnhistid">run ${esc(source.run || "unknown")} · session ${esc(source.session || "unknown")}</span></div>
+      ${source.core?.markdown ? `<pre>${esc(source.core.markdown)}</pre>` : `<p class="lnmissing">The text of this source was not saved.</p>`}
+    </article>`;
+  };
+  return `<section class="lnhistsection"><div class="sh">Sources <span class="cnt">${available}/${sources.length}</span></div>
+    ${lacking && warn(esc(lacking))}
     ${detail.original_transcripts_included === false ? `<p class="lnfootnote">These are the parts saved at the time, not the whole conversation.</p>` : ""}
     ${lnStreamPendingHtml(detail, "evidence", "This list of sources")}
-    ${sources.length ? `<div class="lnsources">${sources.map(source => `<article class="lnsource" data-run="${esc(source.run || "")}" data-session="${esc(source.session || "")}">
-      <div class="lnhisthead"><span class="lnsourcestatus ${source.status === "available" ? "ok" : "missing"}">${esc(source.status === "available" ? "saved" : "missing")}</span><span class="sp"></span>
-        <span class="lnhistid">run ${esc(source.run || "unknown")} · session ${esc(source.session || "unknown")}</span></div>
-      ${source.core && source.core.markdown ? `<pre>${esc(source.core.markdown)}</pre>` : `<p class="lnmissing">The text of this source was not saved.</p>`}
-    </article>`).join("")}</div>` : detail.evidence_complete ? `<div class="empty">No sources are recorded.</div>` : ""}
-    ${!pending && !detail.evidence_complete ? `<p class="lncompleteness warn">There may be more sources than these.</p>` : ""}
-    ${detail.references_complete === false ? `<p class="lncompleteness warn">Some sources could not be identified, so this list may not be complete.</p>` : ""}
-    <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "evidence")
-      || (detail.next_evidence_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more="evidence" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail)}</button>` : "")}</div>
+    ${sources.length ? `<div class="lnsources">${sources.map(card).join("")}</div>` : detail.evidence_complete ? `<div class="empty">No sources are recorded.</div>` : ""}
+    ${!detail.streams?.evidence && !detail.evidence_complete ? warn("There may be more sources than these.") : ""}
+    ${detail.references_complete === false ? warn("Some sources could not be identified, so this list may not be complete.") : ""}
+    <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "evidence", detail.next_evidence_cursor)}</div>
   </section>`;
 }
 function lnHistHistoryHtml(detail) {
-  const events = detail.history || [];
-  const pending = !!(detail.streams && detail.streams.history);
+  const events = detail.history || [], pending = !!detail.streams?.history;
   return `<section class="lnhistsection"><div class="sh">History <span class="cnt">${events.length}</span></div>
     ${events.length ? `<div class="lnhistevents">${events.map(lnHistEventHtml).join("")}</div>` : detail.history_complete && !pending ? `<div class="empty">No history is recorded.</div>` : ""}
     ${lnStreamPendingHtml(detail, "history", "This history")}
     ${!pending && !detail.history_complete ? `<p class="lncompleteness warn">There may be more history than this.</p>` : ""}
-    <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "history")
-      || (detail.next_history_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more="history" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail)}</button>` : "")}</div>
+    <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "history", detail.next_history_cursor)}</div>
   </section>`;
 }
 function lnHistDetailHtml(detail) {
-  const item = detail.item || {};
   const head = `<div class="lnhistdetailhead"><button type="button" class="btn-line btn-sm" data-hist-back>← Older records</button></div>`;
   const failure = detail.error ? `<div class="empty bad lnhistfailure">${esc(detail.error)}</div>` : "";
-  if (detail.streams && detail.streams.initial) return `${head}${failure}
+  const foot = button => `<div class="lnhistfoot"><span class="sp"></span>${button}</div>`;
+  if (detail.streams?.initial) return `${head}${failure}
     <div class="lnhistdetail" data-id="${esc(detail.id)}">${lnStreamPendingHtml(detail, "initial", "This record")}
-      <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "initial")}</div></div>`;
-  if (!detail.item) {
+      ${foot(lnStreamButtonHtml(detail, "initial"))}</div>`;
+  const {item} = detail;
+  if (!item) {
     if (detail.loading) return `${head}<div class="empty">Loading…</div>`;
-    if (detail.error) return `${head}${failure}<div class="lnhistfoot"><span class="sp"></span>
-      <button type="button" class="btn-line btn-sm" data-hist-more="initial" ${detail.busy ? "disabled" : ""}>Try again</button></div>`;
-    return `${head}<div class="empty">Nothing is open.</div>`;
+    return detail.error ? `${head}${failure}${foot(`\n      ${lnStreamButtonHtml(detail, "initial", true)}`)}` : `${head}<div class="empty">Nothing is open.</div>`;
   }
-  const t = lnTag(item.tag);
   const note = lnNote(item);
+  const block = (cls, label, text) => `<div class="${cls}"><span class="lnnotelabel">${label}</span>${esc(text)}</div>`;
   return `${head}${failure}
     <article class="lnhistdetail" data-id="${esc(detail.id)}">
-      <div class="lnhisthead"><span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>
-        ${item.filed ? `<span class="lnstatus">Filed</span>` : ""}${item.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(item.reconciled_into)}</span>` : ""}
-        <span class="sp"></span><span class="ago">${esc(lnRel(item.created))}</span></div>
+      ${lnHistCaption(item, "        ")}
       <div class="mkt">${esc(item.text || "")}</div>
       ${item.text_truncated ? `<p class="lncompleteness warn">This text is shortened; the whole record is longer.</p>` : ""}
-      <div class="lnhistmeta"><span>${esc(lnHistoricalStatus(item))}</span><span>${esc((LN_SCOPE_BY_KEY[item.scope] || {}).label || item.scope || "")}</span>
+      <div class="lnhistmeta"><span>${esc(lnHistoricalStatus(item))}</span><span>${esc(LN_SCOPE_BY_KEY[item.scope]?.label || item.scope || "")}</span>
         <span class="lnhistid">${esc(detail.id)}</span>${item.revision !== undefined ? `<span>revision ${esc(item.revision)}</span>` : ""}</div>
-      ${note ? `<div class="lnwhy"><span class="lnnotelabel">Your note</span>${esc(note)}</div>` : ""}
-      ${item.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(item.agent_note)}</div>` : ""}
-      ${Array.isArray(item.targets) && item.targets.length ? `<div class="lnhiststate"><span class="lnnotelabel">Commit targets</span>${esc(JSON.stringify(item.targets, null, 2))}</div>` : ""}
-      ${item.outcome && Object.keys(item.outcome).length ? `<div class="lnhiststate"><span class="lnnotelabel">Outcome</span>${esc(JSON.stringify(item.outcome, null, 2))}</div>` : ""}
+      ${note ? block("lnwhy", "Your note", note) : ""}
+      ${item.agent_note ? block("lnagentnote", "Agent note", item.agent_note) : ""}
+      ${Array.isArray(item.targets) && item.targets.length ? block("lnhiststate", "Commit targets", JSON.stringify(item.targets, null, 2)) : ""}
+      ${item.outcome && Object.keys(item.outcome).length ? block("lnhiststate", "Outcome", JSON.stringify(item.outcome, null, 2)) : ""}
       ${lnHistEvidenceHtml(detail)}
       ${lnHistHistoryHtml(detail)}
     </article>`;
 }
 function lnHistPaint() {
-  const host = document.querySelector(".lnhist"); if (!host) return;
+  const host = document.querySelector(".lnhist");
+  if (!host) return;
   const hist = _ln.hist;
   if (!hist) { host.innerHTML = `<div class="empty">Loading…</div>`; return; }
   host.innerHTML = hist.detail ? lnHistDetailHtml(hist.detail) : lnHistListHtml(hist);
-  const back = host.querySelector("[data-hist-back]");
-  if (back) back.onclick = lnHistoryBack;
-  host.querySelectorAll("[data-hist-id]").forEach(row => row.onclick = () => lnHistoryOpen(row.dataset.histId));
-  host.querySelectorAll("[data-hist-more]").forEach(button => button.onclick = () => {
-    if (button.dataset.histMore) return lnHistoryMore(button.dataset.histMore);
-    return lnHistoryLoad();
+  const on = (attr, run) => host.querySelectorAll(`[${attr}]`).forEach(el => el.onclick = () => run(el.dataset));
+  on("data-hist-back", () => { if (_ln.hist) { _ln.hist.detail = null; lnHistPaint(); } });
+  on("data-hist-id", data => lnHistoryOpen(data.histId));
+  on("data-hist-more", data => data.histMore ? lnHistoryMore(data.histMore) : lnHistoryLoad());
+  on("data-hist-retry", () => {
+    const failed = _ln.hist?.failed;
+    if (failed) lnHistoryLoad({reset: !!failed.reset, cursor: failed.cursor});
   });
-  host.querySelectorAll("[data-hist-retry]").forEach(button => button.onclick = lnHistoryRetry);
 }
 
-// one card, open or decided: one head line (state ball on decided, type, scope icon(s), bucket icon, people
-// chips, who, votes, age), the text, the
-// evidence, the passes, then the notes box (closed until the card takes focus) and Reject / Approve —
-// decided cards carry their note instead, and a Revert that puts them back on the left
+// cards linked by a contradiction or an unsettled reconciliation stay together
 function lnRelatedGroups(items) {
   const byId = new Map(items.map(it => [it.id, it])), links = new Map(items.map(it => [it.id, new Set()]));
   for (const it of items) {
-    const related = [...(it.contradicts || []), ...(it.reconciliations || []).filter(r => !r.kept_both).map(r => r.earlier?.id)];
-    for (const id of related) if (byId.has(id) && id !== it.id) { links.get(it.id).add(id); links.get(id).add(it.id); }
+    for (const id of [...(it.contradicts || []), ...(it.reconciliations || []).filter(r => !r.kept_both).map(r => r.earlier?.id)]) {
+      if (byId.has(id) && id !== it.id) { links.get(it.id).add(id); links.get(id).add(it.id); }
+    }
   }
   const seen = new Set(), groups = [];
   for (const it of items) {
     if (seen.has(it.id)) continue;
-    const stack = [it.id], group = []; seen.add(it.id);
+    const stack = [it.id], group = [];
+    seen.add(it.id);
     while (stack.length) {
-      const id = stack.pop(); group.push(byId.get(id));
+      const id = stack.pop();
+      group.push(byId.get(id));
       for (const other of links.get(id)) if (!seen.has(other)) { seen.add(other); stack.push(other); }
     }
     groups.push(group);
@@ -691,169 +521,167 @@ function lnRelatedGroups(items) {
   return groups;
 }
 
-function lnReconciliationHtml(it) {
-  const labels = {answered: 'Question answered', updated: 'Later update', duplicate: 'Duplicate combined'};
-  return (it.reconciliations || []).map(r => {
+async function lnKeepBoth(it) {
+  const workspace = lnWorkspace();
+  const failed = reason => lnTell(it.id, `Could not keep both. ${reason}`);
+  try {
+    const r = await post(`${lnBase()}/${encodeURIComponent(it.id)}/keep-both`, {expected_revision: it.revision});
+    if (workspace !== lnWorkspace()) return;
+    if (r.error) return failed(lnErr(r));
+    await lnRefetch();
+  } catch (error) { if (workspace === lnWorkspace()) failed(lnReason(error)); }
+}
+
+function lnCardHtml(item, people) {
+  const it = item || {}, tag = lnTag(it.tag), observed = it.observed || {}, evidence = it.evidence || {}, isGlobal = it.origin_scope === "global";
+  const action = (name, label, cls = "btn-line", attrs = "") => `<button class="${cls} btn-sm" type="button" data-act="${name}"${attrs}>${label}</button>`;
+  let choices = 0;
+  const pick = Object.values(LN_SCOPE_BY_KEY).map(({key, label, ico}) => {
+    // context learnings are project scoped by rule
+    const off = (it.bucket === "context" && key !== (isGlobal ? "global" : "project"))
+      || (isGlobal && (key === "project" || (["agent", "agent_kind"].includes(key) && !observed.agent))) || !!it.intake_pending;
+    if (!off) choices++;
+    const reason = key === 'project' ? 'This did not come from one project' : 'It is not known which agent this came from';
+    return `<button class="lnscope" type="button" aria-label="${esc(label)}" aria-pressed="${it.scope === key}" data-scope="${esc(key)}" ${off ? `disabled title="${esc(reason)}"` : `title="${esc(label)}"`}>${ico}</button>`;
+  }).join("");
+  const scopeWord = `<span class="lnscopeword">${esc(LN_SCOPE_BY_KEY[it.scope]?.label || it.scope || "")}</span>`;
+  const touches = lnTouches(it, people).map(x => `<span class="chip ${esc(x.kind)}">${esc(x.label)}</span>`).join("");
+  const bucket = LN_BUCKETS[it.bucket];
+  const bucketTag = bucket ? `<span class="lntag lnbucket" data-bucket="${esc(it.bucket)}" style="--tc:${esc(bucket.hex)}">${esc(bucket.label)}</span>` : "";
+  const typeTag = `<span class="lntag" style="--tc:${esc(tag.hex)}">${esc(tag.label)}</span>`;
+  const quoted = (text, parts) => `<div class="lnquote">“${esc(text)}”<span class="src">${esc(parts.filter(Boolean).join(" · "))}</span></div>`;
+  const session = e => String(e.session || "").slice(0, 8);
+  const {source} = evidence;
+  const stamp = source ? [String(source.kind).replaceAll('_', ' '), source.actor_name, lnSourceAge(source.at)]
+    : [(evidence.turns || []).join(" "), lnWho(observed.agent), session(evidence)];
+  const reconciled = (it.reconciliations || []).map(r => {
     const old = r.earlier || {};
-    const label = r.kept_both ? 'Kept separately' : r.automatic ? (labels[r.kind] || 'Related evidence') : 'Proposed update — review both';
+    const label = r.kept_both ? 'Kept separately' : !r.automatic ? 'Proposed update — review both'
+      : {answered: 'Question answered', updated: 'Later update', duplicate: 'Duplicate combined'}[r.kind] || 'Related evidence';
     return `<details class="lnreconciliation"><summary>${esc(label)}</summary><p><strong>Earlier:</strong> ${esc(old.text || '')}</p>
       <p>${esc(lnSourceAge(old.evidence?.source_at || old.evidence?.source?.at))}</p>
       <blockquote>${esc(old.evidence?.owner_quote || '')}</blockquote><p>${esc(r.reason || '')}</p>
       ${r.automatic && !r.kept_both ? '<button type="button" class="btn-line btn-sm" data-act="keep-both">Keep both</button>' : ''}</details>`;
   }).join('');
-}
-
-async function lnKeepBoth(it) {
-  const workspace = lnWorkspace();
-  try {
-    const r = await post(`${lnBase()}/${encodeURIComponent(it.id)}/keep-both`, {expected_revision: it.revision});
-    if (workspace !== lnWorkspace()) return;
-    if (r.error) { lnTell(it.id, `Could not keep both. ${lnErr(r)}`); return; }
-    await lnRefetch();
-  } catch (error) { if (workspace === lnWorkspace()) lnTell(it.id, `Could not keep both. ${lnReason(error)}`); }
-}
-
-function lnCardHtml(item, people) {
-  const it = item || {}, t = lnTag(it.tag), obs = it.observed || {}, ev = it.evidence || {};
-  const locked = lnScopeLocked(it);
-  let choices = 0;
-  const pick = LN_SCOPES.map(([k, label, ico]) => {
-    const off = (locked && k !== (it.origin_scope === "global" ? "global" : "project")) ||
-      (it.origin_scope === "global" && (k === "project" || (["agent", "agent_kind"].includes(k) && !it.observed?.agent))) || !!it.intake_pending;
-    if (!off) choices += 1;
-    const reason = k === 'project' ? 'This did not come from one project' : 'It is not known which agent this came from';
-    return `<button class="lnscope" type="button" aria-label="${esc(label)}" aria-pressed="${it.scope === k}" data-scope="${esc(k)}" ${off ? `disabled title="${esc(reason)}"` : `title="${esc(label)}"`}>${ico}</button>`;
-  }).join("");
-  // Where it counts: a choice only when there is one, otherwise one word.
-  const scopeWord = `<span class="lnscopeword">${esc((LN_SCOPE_BY_KEY[it.scope] || {}).label || it.scope || "")}</span>`;
-  const votes = it.votes != null && it.passes ? `<span class="chip" title="passes that agreed">${esc(it.votes)}/${esc(it.passes)}</span>` : "";
-  const touches = lnTouches(it, people).map(x => `<span class="chip ${esc(x.kind)}">${esc(x.label)}</span>`).join("");
-  const bk = LN_BUCKETS[it.bucket];
-  const bucketIco = bk ? `<span class="lntag lnbucket" data-bucket="${esc(it.bucket)}" style="--tc:${esc(bk.hex)}">${esc(bk.label)}</span>` : "";
-  const source = ev.source;
-  const stamp = source ? [String(source.kind).replaceAll('_', ' '), source.actor_name, lnSourceAge(source.at)].filter(Boolean).join(' · ') : [(ev.turns || []).join(" "), lnWho(obs.agent), String(ev.session || "").slice(0, 8)].filter(Boolean).join(" · ");
-  const conflict = it.contradicts?.length ? `<p class="lnpending">Possible conflict with ${it.contradicts.length} related learning${it.contradicts.length === 1 ? '' : 's'}.</p>` : '';
-  const sourceInfo = `${lnReconciliationHtml(it)}${conflict}`;
-  const sourceButton = `<button type="button" class="btn-line btn-sm" data-act="source">Source${it.contradicts?.length ? ' & conflicts' : ''}</button>`;
-  const quote = ev.owner_quote ? `<div class="lnquote">“${esc(ev.owner_quote)}”<span class="src">${esc(stamp)}</span></div>` : "";
-  const more = Array.isArray(it.evidence_more) ? it.evidence_more.filter(e => e && e.owner_quote) : [];
-  const moreEv = more.length ? `<details class="mkchain"><summary title="Seen ${more.length} more time${more.length === 1 ? '' : 's'}">+${more.length} repeat${more.length === 1 ? "" : "s"}</summary>${more.map(e =>
-    `<div class="lnquote">“${esc(e.owner_quote)}”<span class="src">${esc([(e.turns || []).join(" "), String(e.session || "").slice(0, 8)].filter(Boolean).join(" · "))}</span></div>`).join("")}</details>` : "";
-  const vs = Array.isArray(it.variants) ? it.variants : [];
-  const variants = vs.length ? `<details class="mkchain"><summary>${esc(it.passes || vs.length)} passes · ${vs.length} wording${vs.length === 1 ? "" : "s"}</summary>${vs.map(vr =>
-    `<div class="lnvar"><div class="vt">${esc(vr.text || "")}</div><div class="vm">${esc(vr.scope || "")} · ${esc(vr.confidence != null ? vr.confidence : "?")}</div></div>`).join("")}</details>` : "";
+  const conflicts = it.contradicts?.length;
+  const sourceInfo = `${reconciled}${conflicts ? `<p class="lnpending">Possible conflict with ${conflicts} related learning${conflicts === 1 ? '' : 's'}.</p>` : ''}`;
+  const sourceButton = `<button type="button" class="btn-line btn-sm" data-act="source">Source${conflicts ? ' & conflicts' : ''}</button>`;
+  const quote = evidence.owner_quote ? quoted(evidence.owner_quote, stamp) : "";
+  const agentNote = it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : "";
   if (!lnOpenItem(it)) {
-    const st = String(it.state), note = lnNote(it);
-    const pill = {"in-progress": "In progress", "rejected-in-work": "Rejected in work"}[st];
-    const pending = it.origin_scope === "global" && it.bucket === "context" && st === "accepted" ? "Accepted for all projects" : it.intake_pending ? "Not in Context yet" : ({accepted: "Accepted", rejected: "Rejected"}[st] || (pill ? "" : st));
-    return `<div class="mkcard lncard done" data-id="${esc(it.id)}" data-state="${esc(st)}" style="--sc:${esc(LN_STATE_HEX[st] || "var(--fg-3)")}">
-      <div class="mkhead">${bucketIco}<span class="lnball" title="${esc(st)}"></span>${pill ? `<span class="lnstate">${esc(pill)}</span>` : ""}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>${scopeWord}${touches}<span class="sp"></span><span class="ago">${esc(lnRel((it.decision || {}).created || it.created))}</span></div>
+    const state = String(it.state), note = lnNote(it);
+    const pill = {"in-progress": "In progress", "rejected-in-work": "Rejected in work"}[state];
+    const pending = isGlobal && it.bucket === "context" && state === "accepted" ? "Accepted for all projects" : it.intake_pending ? "Not in Context yet"
+      : {accepted: "Accepted", rejected: "Rejected"}[state] || (pill ? "" : state);
+    return `<div class="mkcard lncard done" data-id="${esc(it.id)}" data-state="${esc(state)}" style="--sc:${esc(LN_STATE_HEX[state] || "var(--fg-3)")}">
+      <div class="mkhead">${bucketTag}<span class="lnball" title="${esc(state)}"></span>${pill ? `<span class="lnstate">${esc(pill)}</span>` : ""}${typeTag}${scopeWord}${touches}<span class="sp"></span><span class="ago">${esc(lnRel(it.decision?.created || it.created))}</span></div>
       <div class="mkt">${esc(it.text || "")}</div>
       ${note ? `<div class="lnwhy"><span class="lnnotelabel">Your note</span>${esc(note)}</div>` : ""}
-      ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}</div>${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-      ${!it.intake_pending ? `<details class="lnowneredit"><summary>Edit your note</summary><textarea class="lnnote" spellcheck="false">${esc(_ln.notes[it.id] ?? note)}</textarea><button class="btn-line btn-sm" type="button" data-act="save-note">Save</button></details>` : ""}
+      ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}</div>${agentNote}
+      ${!it.intake_pending ? `<details class="lnowneredit"><summary>Edit your note</summary><textarea class="lnnote" spellcheck="false">${esc(_ln.notes[it.id] ?? note)}</textarea>${action("save-note", "Save")}</details>` : ""}
       ${lnSaidHtml(it.id)}<div class="mkfoot"><span class="lnpending">${esc(pending)}</span><div class="mkacts">
-        ${it.intake_pending ? `<button class="btn-line btn-sm" type="button" data-act="resume-intake">Try again</button>` : ""}
-        ${lnCanRevert(it) ? `<button class="btn-line btn-sm" type="button" data-act="reopen" title="Put it back under Waiting on you; the note stays">Revert</button>` : ""}
+        ${it.intake_pending ? action("resume-intake", "Try again") : ""}
+        ${lnCanRevert(it) ? action("reopen", "Revert", "btn-line", ' title="Put it back under Waiting on you; the note stays"') : ""}
       </div></div></div>`;
   }
-  const notes = _ln.notes[it.id] || "";
-  const noteBox = `<textarea class="lnnote" placeholder="Note (required to reject)" spellcheck="false" ${_ln.noteOpen[it.id] || notes ? "" : "hidden"}>${esc(notes)}</textarea>`;
-  const failed = it.intake_failed && !it.intake_pending ? `<p class="lnpending">Your approval could not be completed. This learning is still open. Please approve or reject it again.</p>` : "";
+  const more = Array.isArray(it.evidence_more) ? it.evidence_more.filter(e => e?.owner_quote) : [];
+  const repeats = more.length ? `<details class="mkchain"><summary title="Seen ${more.length} more time${more.length === 1 ? '' : 's'}">+${more.length} repeat${more.length === 1 ? "" : "s"}</summary>${
+    more.map(e => quoted(e.owner_quote, [(e.turns || []).join(" "), session(e)])).join("")}</details>` : "";
+  const wordings = Array.isArray(it.variants) ? it.variants : [];
+  const variants = wordings.length ? `<details class="mkchain"><summary>${esc(it.passes || wordings.length)} passes · ${wordings.length} wording${wordings.length === 1 ? "" : "s"}</summary>${
+    wordings.map(v => `<div class="lnvar"><div class="vt">${esc(v.text || "")}</div><div class="vm">${esc(v.scope || "")} · ${esc(v.confidence ?? "?")}</div></div>`).join("")}</details>` : "";
+  const votes = it.votes != null && it.passes ? `<span class="chip" title="passes that agreed">${esc(it.votes)}/${esc(it.passes)}</span>` : "";
+  const draft = _ln.notes[it.id] || "";
   return `<div class="mkcard lncard" tabindex="0" data-id="${esc(it.id)}" data-tag="${esc(it.tag || "")}">
-    <div class="mkhead">${bucketIco}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>${choices > 1 ? `<span class="lnpick">${pick}</span>` : scopeWord}${touches}
-      <span class="who">${esc(lnWho(obs.agent))}</span><span class="sp"></span>${votes}<span class="ago">${esc(lnRel(it.created))}</span></div>
+    <div class="mkhead">${bucketTag}${typeTag}${choices > 1 ? `<span class="lnpick">${pick}</span>` : scopeWord}${touches}
+      <span class="who">${esc(lnWho(observed.agent))}</span><span class="sp"></span>${votes}<span class="ago">${esc(lnRel(it.created))}</span></div>
     <div class="mkt">${esc(it.text || "")}</div>
-    ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}${moreEv}${variants}</div>${noteBox}
-    ${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-    ${failed}${lnSaidHtml(it.id)}<div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
-      ${it.intake_pending ? `<span class="lnpending">Not in Context yet</span><button class="btn-line btn-sm" type="button" data-act="resume-intake">Try again</button>` : `<button class="btn-line btn-sm" type="button" data-act="reject">Reject</button>
-      <button class="btn-main btn-sm" type="button" data-act="approve">Approve</button>`}
+    ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}${repeats}${variants}</div><textarea class="lnnote" placeholder="Note (required to reject)" spellcheck="false" ${_ln.noteOpen[it.id] || draft ? "" : "hidden"}>${esc(draft)}</textarea>
+    ${agentNote}
+    ${it.intake_failed && !it.intake_pending ? `<p class="lnpending">Your approval could not be completed. This learning is still open. Please approve or reject it again.</p>` : ""}${lnSaidHtml(it.id)}<div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
+      ${it.intake_pending ? `<span class="lnpending">Not in Context yet</span>${action("resume-intake", "Try again")}` : `${action("reject", "Reject")}
+      ${action("approve", "Approve", "btn-main")}`}
     </div></div></div>`;
 }
 
-// ---------------------------------------------------------------- wiring
-const lnFind = id => _ln.items.find(x => x.id === id);
+const lnFind = id => _ln.items.find(it => it.id === id);
 const lnSaidHtml = id => _ln.said[id] ? `<p class="lnsaid" role="alert">${esc(_ln.said[id])}</p>` : "";
-function lnTell(id, text) { _ln.said[id] = text; if (lnActive() && _ln.view === "review") lnPaintCols(); }
-// focusing a card opens its notes box and puts the caret there; nothing is re-rendered, so focus holds
+function lnTell(id, text) {
+  _ln.said[id] = text;
+  if (lnActive() && _ln.view === "review") lnPaintCols();
+}
 function lnOpenNote(card) {
-  const ta = card.querySelector(".lnnote"); if (!ta) return;
+  const note = card.querySelector(".lnnote");
+  if (!note) return;
   _ln.noteOpen[card.dataset.id] = 1;
-  ta.hidden = false;
-  if (document.activeElement !== ta) ta.focus();
+  note.hidden = false;
+  if (document.activeElement !== note) note.focus();
 }
 function lnWire(root) {
   root.querySelectorAll(".lncard").forEach(card => { if (_ln.busy[card.dataset.id]) lnReviewBusy(card.dataset.id); });
   root.querySelectorAll(".lncard:not(.done)").forEach(card => {
     card.onfocus = () => lnOpenNote(card);
-    card.onclick = e => { if (!e.target.closest || !e.target.closest("button, a, summary, details")) lnOpenNote(card); };
+    card.onclick = e => { if (!e.target.closest?.("button, a, summary, details")) lnOpenNote(card); };
   });
-  root.querySelectorAll(".lncard .lnnote").forEach(ta => {
-    ta.oninput = () => { const c = ta.closest(".lncard"); if (!c) return;
-      _ln.notes[c.dataset.id] = ta.value; lnDraftsSave();
-      delete _ln.said[c.dataset.id]; c.querySelector(".lnsaid")?.remove();
+  const hush = card => { delete _ln.said[card.dataset.id]; card.querySelector(".lnsaid")?.remove(); };
+  root.querySelectorAll(".lncard .lnnote").forEach(note => {
+    note.oninput = () => {
+      const card = note.closest(".lncard");
+      if (!card) return;
+      _ln.notes[card.dataset.id] = note.value;
+      lnDraftsSave();
+      hush(card);
     };
   });
-  root.querySelectorAll(".lnscope").forEach(b => b.onclick = e => {
+  const onCard = (selector, run) => root.querySelectorAll(selector).forEach(button => button.onclick = e => {
     e.stopPropagation();
-    const card = b.closest(".lncard"), it = card && lnFind(card.dataset.id);
-    if (it && !b.disabled) lnSetScope(it, b.dataset.scope);
+    const card = button.closest(".lncard"), it = card && lnFind(card.dataset.id);
+    if (it) run(it, button, card);
   });
-  root.querySelectorAll(".lncard [data-act]").forEach(b => b.onclick = e => {
-    e.stopPropagation();
-    const card = b.closest(".lncard"), it = card && lnFind(card.dataset.id);
-    if (!it) return;
-    delete _ln.said[it.id]; card.querySelector(".lnsaid")?.remove();
-    ({ "keep-both": lnKeepBoth, source: lnShowSource, approve: lnApprove, reject: lnReject, reopen: lnReopen, "save-note": lnSaveOwnerNote, "resume-intake": lnResumeIntake }[b.dataset.act] || (() => {}))(it);
-  });
+  onCard(".lnscope", (it, button) => { if (!button.disabled) lnSetScope(it, button.dataset.scope); });
+  const actions = {"keep-both": lnKeepBoth, source: lnShowSource, approve: lnApprove, reject: lnReject, reopen: lnReopen, "save-note": lnSaveOwnerNote, "resume-intake": lnResumeIntake};
+  onCard(".lncard [data-act]", (it, button, card) => { hush(card); actions[button.dataset.act]?.(it); });
 }
-// Keep drafts and the current card until the service confirms the durable change.
-function lnDecide(it, st, note) {
-  it.state = st;
-  it.decision = { state: st, note: note || "", actor: "human:owner", created: new Date().toISOString() };
-  delete it.reopened;
-  delete _ln.notes[it.id]; delete _ln.noteOpen[it.id]; lnDraftsSave();
-  lnPaintCols();
+// a refresh that fails keeps the cards already shown
+async function lnRefetch() {
+  const data = await lnFetch().catch(() => null);
+  if (data && !data.error && lnActive()) lnPaintCols();
 }
-function lnUndecide(it) {
-  const note = lnNote(it);
-  it.reopened = { state: "open", note, created: new Date().toISOString() };
-  delete it.state; delete it.decision;
-  if (note && !_ln.notes[it.id]) { _ln.notes[it.id] = note; lnDraftsSave(); }
-  lnPaintCols();
-}
-// A refresh after an action; when it fails, the cards already shown stay.
-async function lnRefetch() { const d = await lnFetch().catch(() => null); if (d && !d.error && lnActive()) lnPaintCols(); }
-// Context decisions share an index: commit one review at a time, without blocking card interaction.
-let lnReviewQueue = Promise.resolve();
+let lnReviewQueue = Promise.resolve();   // decisions share an index: they are sent one at a time
 function lnReviewBusy(id) {
   const card = document.querySelector(`.lncard[data-id="${id}"]`);
   if (!card) return;
   card.setAttribute('aria-busy', 'true');
   card.querySelectorAll('button, textarea').forEach(el => { el.disabled = true; });
   let status = card.querySelector('.lnsaving');
-  if (!status) { status = document.createElement('span'); status.className = 'lnsaving'; status.setAttribute('role', 'status'); card.querySelector('.mkfoot')?.prepend(status); }
+  if (!status) {
+    status = document.createElement('span');
+    status.className = 'lnsaving';
+    status.setAttribute('role', 'status');
+    card.querySelector('.mkfoot')?.prepend(status);
+  }
   status.textContent = 'Saving…';
 }
+// Sets state `st` on one card; `apply` updates it when the answer carries no item. Drafts stay until the change is confirmed.
 async function lnSend(it, st, note, apply) {
-  const id = it.id, project = lnWorkspace(), base = lnBase(), model = _ln;
+  const {id} = it, project = lnWorkspace(), base = lnBase(), model = _ln;
   if (model.busy[id]) return;
-  model.busy[id] = 1; delete model.said[id];
+  model.busy[id] = 1;
+  delete model.said[id];
   lnReviewBusy(id);
   const previous = lnReviewQueue;
-  let release; lnReviewQueue = new Promise(resolve => { release = resolve; });
+  let release;
+  lnReviewQueue = new Promise(resolve => { release = resolve; });
   await previous;
   try {
-    // A queued click belongs to the workspace where it was made.
     const request = {state: st, ...(note !== undefined ? {note} : {}), ...(it.revision ? {expected_revision: it.revision} : {}), idempotency_key: newRequestId()};
     let r, observed;
     try { r = await post(`${base}/${id}/state`, request); } catch (e) { r = {error: lnReason(e)}; }
     if (!r || r.error) {
-      // A transport failure can happen after commit. Read this item, never resubmit blindly.
+      // the failure may have come after the commit: read the item, never resubmit
       try {
-        const saved = await api(`${base}/${id}`), item = saved?.item || saved?.data?.item;
-        observed = item;
+        const saved = await api(`${base}/${id}`);
+        const item = observed = saved?.item || saved?.data?.item;
         if (item && (item.decision?.state || item.state) === st && (note === undefined || lnNote(item) === note)) r = {item};
       } catch (_) {}
     }
@@ -863,83 +691,111 @@ async function lnSend(it, st, note, apply) {
       model.said[id] = `${observed ? 'This was not saved.' : 'It is not certain that this was saved.'} ${lnErr(r)}`;
       return;
     }
-    delete model.notes[id]; delete model.noteOpen[id]; lnDraftsSave();
-    if (r.item) {
-      const current = lnFind(id) || it;
-      Object.assign(current, r.item);
-      if (st === "open" && lnNote(current)) { model.notes[id] = lnNote(current); lnDraftsSave(); }
-      if (r.item.filing?.upload_id) {     // the card goes away here, so say where it went
-        model.items = model.items.filter(item => item.id !== id);
-        say('Approved. It is being added to Context.', {at: $("#ctxview")});
-      }
-    } else { apply(); }
+    delete model.notes[id];
+    delete model.noteOpen[id];
+    lnDraftsSave();
+    if (!r.item) { apply(); return; }
+    const current = lnFind(id) || it;
+    Object.assign(current, r.item);
+    if (st === "open" && lnNote(current)) { model.notes[id] = lnNote(current); lnDraftsSave(); }
+    if (r.item.filing?.upload_id) {   // the card leaves the page, so say where it went
+      model.items = model.items.filter(item => item.id !== id);
+      say('Approved. It is being added to Context.', {at: $("#ctxview")});
+    }
   } finally {
-    delete model.busy[id]; release();
-    if (_ln === model && lnWorkspace() === project) { lnPaintCols(); }
+    delete model.busy[id];
+    release();
+    if (_ln === model && lnWorkspace() === project) lnPaintCols();
   }
 }
-function lnApprove(it) {
-  if (!lnOpenItem(it)) return;
-  const note = (_ln.notes[it.id] || "").trim();
-  return lnSend(it, "accepted", note, () => lnDecide(it, "accepted", note));
+function lnDecide(it, st, note) {
+  return lnSend(it, st, note, () => {
+    it.state = st;
+    it.decision = {state: st, note, actor: "human:owner", created: new Date().toISOString()};
+    delete it.reopened;
+    delete _ln.notes[it.id];
+    delete _ln.noteOpen[it.id];
+    lnDraftsSave();
+    lnPaintCols();
+  });
 }
-// Reject takes its reason from the notes box; without one it opens the box instead of a dialog
+function lnApprove(it) {
+  if (lnOpenItem(it)) return lnDecide(it, "accepted", (_ln.notes[it.id] || "").trim());
+}
 function lnReject(it) {
   if (!lnOpenItem(it)) return;
   const note = (_ln.notes[it.id] || "").trim();
-  if (!note) {
-    lnTell(it.id, "Write why, then press Reject again.");
-    const card = document.querySelector(`.lncard[data-id="${it.id}"]`);
-    if (card) lnOpenNote(card);
-    return;
-  }
-  return lnSend(it, "rejected", note, () => lnDecide(it, "rejected", note));
+  if (note) return lnDecide(it, "rejected", note);
+  lnTell(it.id, "Write why, then press Reject again.");
+  const card = document.querySelector(`.lncard[data-id="${it.id}"]`);
+  if (card) lnOpenNote(card);
 }
-// Revert: back to the left as if it never went right; the old note becomes the draft
+// Revert: the old note becomes the draft again
 function lnReopen(it) {
   if (!lnCanRevert(it)) return;
-  return lnSend(it, "open", undefined, () => lnUndecide(it));
+  return lnSend(it, "open", undefined, () => {
+    const note = lnNote(it);
+    it.reopened = {state: "open", note, created: new Date().toISOString()};
+    delete it.state;
+    delete it.decision;
+    if (note && !_ln.notes[it.id]) { _ln.notes[it.id] = note; lnDraftsSave(); }
+    lnPaintCols();
+  });
 }
 function lnSaveOwnerNote(it) {
   const note = _ln.notes[it.id] ?? lnNote(it);
-  return lnSend(it, (it.decision || {}).state || it.state, note, () => {
-    it.decision = {...it.decision, note}; delete _ln.notes[it.id]; lnDraftsSave();
+  return lnSend(it, it.decision?.state || it.state, note, () => {
+    it.decision = {...it.decision, note};
+    delete _ln.notes[it.id];
+    lnDraftsSave();
   });
 }
 async function lnResumeIntake(it) {
   const project = lnWorkspace(), base = lnBase(), model = _ln;
-  if (_ln.busy[it.id]) return;
-  _ln.busy[it.id] = 1; delete model.said[it.id];
+  if (model.busy[it.id]) return;
+  model.busy[it.id] = 1;
+  delete model.said[it.id];
   lnReviewBusy(it.id);
-  let r; try { r = await post(`${base}/${it.id}/intake/retry`, {}); } catch (e) { r = {error: lnReason(e)}; }
+  let r;
+  try { r = await post(`${base}/${it.id}/intake/retry`, {}); } catch (e) { r = {error: lnReason(e)}; }
   delete model.busy[it.id];
   if (lnWorkspace() !== project || _ln !== model) return;
   if (!r || r.error) lnTell(it.id, `Could not add this to Context. ${lnErr(r)}`);
-  else { delete _ln.notes[it.id]; lnDraftsSave(); lnPaintCols(); say("It is being added to Context.", {at: $("#ctxview")}); }
+  else {
+    delete _ln.notes[it.id];
+    lnDraftsSave();
+    lnPaintCols();
+    say("It is being added to Context.", {at: $("#ctxview")});
+  }
   return lnRefetch();
 }
-// the scope picker saves on the click; there is no Save button anywhere on this page
+// the scope picker saves on click
 async function lnSetScope(it, scope) {
   if (!scope || it.scope === scope || _ln.busy[it.id]) return;
-  const model = _ln, workspace = lnWorkspace(), base = lnBase();
-  const was = it.scope;
-  _ln.busy[it.id] = 1; delete model.said[it.id];
-  it.scope = scope; lnPaintCols();
-  let r; try { r = await post(`${base}/${it.id}/edit`, { scope }); } catch (e) { r = { error: lnReason(e) }; }
+  const model = _ln, workspace = lnWorkspace(), base = lnBase(), previous = it.scope;
+  model.busy[it.id] = 1;
+  delete model.said[it.id];
+  it.scope = scope;
+  lnPaintCols();
+  let r;
+  try { r = await post(`${base}/${it.id}/edit`, {scope}); } catch (e) { r = {error: lnReason(e)}; }
   delete model.busy[it.id];
   if (_ln !== model || workspace !== lnWorkspace()) return;
-  if (!r || r.error) { it.scope = was; lnTell(it.id, `Where it counts did not change. ${lnErr(r)}`); return lnRefetch(); }
+  if (!r || r.error) {
+    it.scope = previous;
+    lnTell(it.id, `Where it counts did not change. ${lnErr(r)}`);
+    return lnRefetch();
+  }
   if (r.item) Object.assign(it, r.item);
   else await lnRefetch();
   lnPaintCols();
 }
 
-// The candidate's own saved evidence for Context learning; the older records never use this session-keyed `cores`
-// projection as their evidence.
 async function lnShowSource(it) {
-  const workspace = lnWorkspace(), id = it.id;
+  const workspace = lnWorkspace(), {id} = it;
+  const read = learning => api(`${lnBase()}/${encodeURIComponent(learning)}`);
   let result;
-  try { result = await api(`${lnBase()}/${encodeURIComponent(id)}`); }
+  try { result = await read(id); }
   catch (error) { if (workspace === lnWorkspace()) lnTell(id, `Could not open the source. ${lnReason(error)}`); return; }
   if (workspace !== lnWorkspace()) return;
   const data = result?.data || result;
@@ -950,8 +806,9 @@ async function lnShowSource(it) {
     body.append(...cores.map(core => elt('pre', 'lnsourcetext', core.markdown || '')));
     if (!cores.length) body.append(elt('p', '', 'The saved source is no longer there. The quotation on the card is what was kept.'));
     for (const other of (data.item?.contradicts || []).slice(0, 10)) {
-      const line = elt('p', '', 'Loading a learning that may conflict…'); body.append(line);
-      api(`${lnBase()}/${encodeURIComponent(other)}`).then(answer => {
+      const line = elt('p', '', 'Loading a learning that may conflict…');
+      body.append(line);
+      read(other).then(answer => {
         const item = answer?.data?.item || answer?.item;
         line.textContent = item ? `May conflict with (${lnStateLabel(item.state).toLowerCase()}): ${item.text}` : 'A learning that may conflict is not available.';
       }).catch(() => { line.textContent = 'A learning that may conflict could not be loaded.'; });

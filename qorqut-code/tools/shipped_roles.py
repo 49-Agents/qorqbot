@@ -21,7 +21,6 @@ import re
 import subprocess
 import sys
 
-# The folders that held shipped role packages, old and new. A role.yaml outside them is not part of a release.
 ROLE_FOLDERS = (
     "qorqut-agentic/src/qorqut_agentic/resources/defaults/roles/imported-roles/native/roles",
     "qorqut-roles/agent-roles/roles",
@@ -38,26 +37,7 @@ def _git(repository, *arguments, text=True):
     return subprocess.run(["git", "-C", str(repository), *arguments], check=True, capture_output=True, text=text).stdout
 
 
-def _sha256(data):
-    return "sha256:" + hashlib.sha256(data).hexdigest()
-
-
-def role_files(repository, revision):
-    """``{blob: path}`` of every ``role.yaml`` in the history of ``revision``, in the shipped role folders.
-
-    ``--full-history`` keeps files that came in through a merge side branch; the plain listing skips them.
-    """
-    listing = _git(repository, "rev-list", "--objects", "--full-history", revision, "--", *ROLE_FOLDERS)
-    files = {}
-    for line in listing.splitlines():
-        sha, _, path = line.partition(" ")
-        if path.endswith("/role.yaml"):
-            files[sha] = path
-    return files
-
-
-def _shipped_role(data, name):
-    """One list entry for the bytes of one ``role.yaml``; ``ValueError`` naming the file when it breaks the role schema."""
+def _entry(data, name):
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -67,11 +47,17 @@ def _shipped_role(data, name):
         raise ValueError(f"The role file {name} does not have exactly one id line and one version line.")
     if not SEMVER.fullmatch(versions[0]):
         raise ValueError(f"The role file {name} has the version {versions[0]}, not MAJOR.MINOR.PATCH.")
-    return {"id": ids[0], "version": versions[0], "sha256": _sha256(data)}
+    return {"id": ids[0], "version": versions[0], "sha256": "sha256:" + hashlib.sha256(data).hexdigest()}
+
+
+def role_files(repository, revision):
+    # --full-history keeps files that only came in through a merged side branch.
+    listing = _git(repository, "rev-list", "--objects", "--full-history", revision, "--", *ROLE_FOLDERS)
+    rows = (line.partition(" ") for line in listing.splitlines())
+    return {blob: path for blob, _, path in rows if path.endswith("/role.yaml")}
 
 
 def listed_roles(target):
-    """The entries already on the list at ``target``; a missing list contributes none."""
     try:
         return json.loads(Path(target).read_text(encoding="utf-8"))["roles"]
     except FileNotFoundError:
@@ -79,28 +65,24 @@ def listed_roles(target):
 
 
 def history_roles(repository, revision):
-    """The entries of every ``role.yaml`` in the history of ``revision``."""
-    return [_shipped_role(_git(repository, "cat-file", "blob", blob, text=False), f"{path} ({blob})")
+    return [_entry(_git(repository, "cat-file", "blob", blob, text=False), f"{path} ({blob})")
             for blob, path in role_files(repository, revision).items()]
 
 
 def working_tree_roles(repository):
-    """The entries of every ``role.yaml`` that stands in the shipped role folders of the working tree, committed or not."""
-    return [_shipped_role(path.read_bytes(), str(path.relative_to(repository)))
+    return [_entry(path.read_bytes(), str(path.relative_to(repository)))
             for folder in ROLE_FOLDERS for path in sorted((Path(repository) / folder).glob("*/role.yaml"))]
 
 
 def entries(repository, revision="HEAD"):
-    """The list value: the union of the entries already on the list, of the revision's history and of the working tree,
-    sorted by id, version and hash. No entry is ever dropped."""
+    """The union of the list so far, the history and the working tree: an entry is never dropped."""
     roles = {}
-    for role in listed_roles(Path(repository) / LIST_PATH):
+    for role in [*listed_roles(Path(repository) / LIST_PATH), *history_roles(repository, revision),
+                 *working_tree_roles(repository)]:
         if role["id"] not in RETIRED_ROLE_IDS:
             roles.setdefault(role["sha256"], role)
-    for role in history_roles(repository, revision) + working_tree_roles(repository):
-        if role["id"] not in RETIRED_ROLE_IDS:
-            roles.setdefault(role["sha256"], role)
-    ordered = sorted(roles.values(), key=lambda role: (role["id"], tuple(int(part) for part in role["version"].split(".")), role["sha256"]))
+    ordered = sorted(roles.values(), key=lambda role: (
+        role["id"], tuple(map(int, role["version"].split("."))), role["sha256"]))
     return {"schema_version": 1, "roles": ordered}
 
 

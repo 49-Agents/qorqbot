@@ -4,8 +4,6 @@ All inputs/outputs belong to the supplied scratch root. Real host/module/MCP
 handlers run in-process through ASGI. No socket listener, provider, service
 lifetime, native model or product agent starts.
 """
-from __future__ import annotations
-
 import argparse
 import io
 import json
@@ -34,170 +32,8 @@ from qorqut.transport.auth import Authentication
 
 VERSIONS = {"claude-code": "2.1.263 (Claude Code)", "codex": "codex-cli 0.170.0"}
 
-
-def check(value, message):
-    if not value:
-        raise AssertionError(message)
-    return value
-
-
-def edited(layer, path, body, actor):
-    return layer.authoring.apply({"actor_id": actor, "actor_kind": "agent", "reason": "Synthetic explicit owner instruction"},
-        [{"op": "edit", "path": path, "expected_sha256": digest((layer.root / path).read_bytes()), "content": body}])
-
-
-class OpenClient:
-    """A request bridge must not close the shared test ASGI lifespan."""
-    def __init__(self, client): self.client = client
-    def stream(self, *args, **kwargs): return self.client.stream(*args, **kwargs)
-    def close(self): pass
-
-
-def call(client, registration, operation, arguments=None, context=None):
-    request = {"operation": operation, "arguments": arguments or {}}
-    if context is not None: request["context"] = context
-    output = io.BytesIO()
-    bridge = ReconnectBridge(registration, client=OpenClient(client))
-    code = native.run(registration, stream=io.BytesIO(json.dumps(request).encode()), output=output, bridge=bridge)
-    value = json.loads(output.getvalue())
-    check(code == (0 if value["ok"] else 1), value)
-    return value
-
-
-def run(prepared, scratch):
-    check(sys.flags.isolated and not os.environ.get("PYTHONPATH"), "Use Python -I without source PYTHONPATH")
-    check(Path(sys.prefix).resolve() == prepared / "venv", "Use the prepared host interpreter")
-    scratch.mkdir(parents=True, exist_ok=False)
-    config = {"extensions": [
-        {"factory": "qorqut_paper.extension:create", "config": {"command": str(scratch / "absent-paper-command"), "token_root": str(scratch / "paper-tokens")}},
-        {"factory": "qorqut_fastmail.extension:create", "config": {"engine_url": "http://127.0.0.1:9", "admin_token_file": str(scratch / "absent-engine-token")}}]}
-    selection_file = scratch / "extensions.json"
-    selection_file.write_text(json.dumps(config))
-    started = time.monotonic()
-    receipt = initialize(prepared, scratch / "instance", owner_name="Synthetic Owner", extensions_config=selection_file)
-    (scratch / "initialization.json").write_text(json.dumps(receipt, indent=2))
-    _, _, components = load_prepared(prepared)
-    paths = InstancePaths(scratch / "instance", components)
-    selection = installed_selection(config)
-    runtime = build_runtime(prepared / "src", paths=paths, extensions=selection)
-    layer = runtime.agentic_layer
-    manager = Principal(receipt["agents"]["ordubashy"], "agent")
-    evidence = {"transport": "in-process ASGI with real MCP authentication/registration and descriptor",
-                "initialization_seconds": round(time.monotonic() - started, 3), "instance_id": layer.instance_id,
-                "selected_extensions": list(selection.ids), "catalog_valid": layer.catalog.validate()["valid"]}
-    check(evidence["catalog_valid"], "Invalid initialized catalog")
-    check(layer.catalog.read_entry("agentic-management/bootstrap"), "Missing bootstrap")
-    check(layer.catalog.read_entry("agentic-management/manage"), "Missing management skill")
-    inventory = json.loads((paths.instance_root / "config/agentic-layer.json").read_text())["inventory"]
-    check(all(s.get("provenance_kind") == "committed_export" and s["clean"] is None for s in inventory["sources"]), "Export provenance lost")
-    evidence["inventory"] = inventory["coverage"]
-    evidence["module_runtime_registry"] = "No host execution adapter registered; native client owns LocalProcessRuntime"
-    with runtime.owned_preparation(), patch.dict(os.environ, {"SYNTHETIC_SECRET": "not inherited by tools"}), patch("qorqut.installation.helper_launcher", return_value=None), \
-            patch.object(preparation, "checkpoint_protocols", return_value={"claude-code": 0, "codex": 0}), \
-            patch("qorqut.bootstrap.bridge_binding.BridgeBinding", side_effect=lambda registration: ProcessBinding(registration, ancestor=lambda runtime: None)):
-        from qorqut_agentic import util as agentic_util
-        evidence["yaml_loader"] = agentic_util._StrictLoader.__mro__[1].__name__
-        resolution_started = time.perf_counter()
-        before = runtime.resolver.resolve_agent_config(manager).to_dict()
-        first_resolution = time.perf_counter() - resolution_started
-        resolution_started = time.perf_counter()
-        repeated = runtime.resolver.resolve_agent_config(manager).to_dict()
-        subsequent_resolution = time.perf_counter() - resolution_started
-        check(before["effective_config_id"] == repeated["effective_config_id"], "Unchanged resolution changed identity")
-        evidence["context_resolution_seconds"] = {"first": round(first_resolution, 4), "subsequent": round(subsequent_resolution, 4)}
-        check(max(first_resolution, subsequent_resolution) < 15, "Context resolution exceeds the existing native request budget")
-        check(before["mandatory_context"]["rendered"].count("## Agentic Toolkit") == 1, "Duplicate toolkit context")
-        # Both a directly modified procedural skill and a new package are immediately visible.
-        skill_path = "packages/imported-host-builtins/native/app/qorqut/agents/skills/cleanup/SKILL.md"
-        edited(layer, skill_path, (layer.root / skill_path).read_text() + "\nSynthetic new direct rule.\n", manager.id)
-        fresh = runtime.resolver.resolve_agent_config(manager).to_dict()
-        check(fresh["effective_config_id"] != before["effective_config_id"], "Saved skill not reflected in next resolution")
-        token_root = scratch / "paper-tokens"
-        token_root.mkdir(mode=0o700)
-        synthetic_token = token_root / (manager.id + ".token")
-        synthetic_token.write_text("synthetic-rehearsal-token-not-a-live-credential")
-        synthetic_token.chmod(0o600)
-        prepared_manager = preparation.prepare_agent(runtime.resolver, manager, endpoint="http://testserver", versions=VERSIONS,
-            interpreter=sys.executable, interpreter_validator=lambda p: Path(p).is_file())
-        workspace = Path(prepared_manager["workspace"])
-        registration = workspace / ".qorqut/registration.json"
-        from qorqut.bootstrap.email_guidance import home as email_home
-        guide = email_home(paths, agentic_view=runtime.agentic_view)
-        check(guide == paths.agentic_root / "packages/imported-email-management/guidance/email", "Incorrect canonical email pointer")
-        # Safe skill refresh and explicit orientation re-preparation use real peer components.
-        edited(layer, skill_path, (layer.root / skill_path).read_text() + "\nSynthetic refresh rule.\n", manager.id)
-        changed = runtime.resolver.resolve_agent_config(manager)
-        check(skill_refresh.refresh(runtime.resolver, manager, changed, prepared_manager["registration_id"], "codex"), "Skill refresh did not run")
-        check(b"Synthetic refresh rule." in (workspace / ".agents/skills/qorqut-cleanup/SKILL.md").read_bytes(), "Skill refresh lost current body")
-        note_path = "packages/imported-host-builtins/native/app/qorqut/agentic/assets/inbox-session-note.md"
-        edited(layer, note_path, "Current synthetic session note.", manager.id)
-        note = runtime.resolver.bootstrap(manager, registration_id=prepared_manager["registration_id"], session_id="synthetic-session", event="prompt", runtime="codex")
-        check(note.get("inbox_session_note") == "Current synthetic session note.", "Stale bootstrap session note")
-        orientation = "packages/imported-host-builtins/native/app/qorqut/agentic/assets/software-ownership.md"
-        edited(layer, orientation, "Current synthetic software ownership rule.", manager.id)
-        drift = runtime.resolver.resolve_agent_config(manager)
-        check("native_guidance_changed" in drift.data["preparation"]["projection_drift"], "No explicit orientation drift")
-        check(not skill_refresh.refresh(runtime.resolver, manager, drift, prepared_manager["registration_id"], "codex"), "Orientation silently refreshed")
-        preparation.prepare_agent(runtime.resolver, manager, endpoint="http://testserver", versions=VERSIONS,
-            interpreter=sys.executable, interpreter_validator=lambda p: Path(p).is_file())
-        check(b"Current synthetic software ownership rule." in (workspace / "AGENTS.md").read_bytes(), "Explicit reprepare failed")
-        # The subject is a session, created through the internal path (there is no create operation).
-        from qorqut.agents.internal_create import ensure_agent
-        session_role = receipt["role_pins"]["session"]
-        session_id = ensure_agent(runtime, name="synthetic-session", display_name="Synthetic Session", role=session_role,
-            assignment_brief="Synthetic verification only", agent_runtime="codex", plugins=[],
-            scope={"kind": "ecosystem", "global_capabilities": ["read_global_context"]})
-        check(session_id, "The synthetic session was not created")
-        worker = Principal(session_id, "agent")
-        synthetic_token = token_root / (worker.id + ".token")
-        synthetic_token.write_text("synthetic-rehearsal-token-not-a-live-credential")
-        synthetic_token.chmod(0o600)
-        ready_worker = preparation.prepare_agent(runtime.resolver, worker, endpoint="http://testserver", versions=VERSIONS,
-            interpreter=sys.executable, interpreter_validator=lambda p: Path(p).is_file())
-        worker_registration = Path(ready_worker["workspace"]) / ".qorqut/registration.json"
-        runtime.freeze_registry()
-        web = create_app(runtime, origins=["http://testserver"], manage_lifecycle=False,
-            authentication=Authentication(runtime.database, paths, bootstrap_token="synthetic" + "x" * 40, signing_key=b"z" * 48))
-        with TestClient(web) as transport:
-            check(transport.post("/mcp", json={}).status_code == 401, "Unauthenticated MCP accepted")
-            catalog = call(transport, registration, "catalog.list")
-            check(catalog["ok"], catalog)
-            authored = {"schema_version": 1, "id": "synthetic-tools", "name": "Synthetic tools", "description": "Isolated rehearsal",
-                "entries": [{"id": "echo", "kind": "tool", "path": "echo.json", "description": "Echo", "when_to_use": "Synthetic check"},
-                            {"id": "flow", "kind": "workflow", "path": "flow.json", "description": "Progress", "when_to_use": "Synthetic check"},
-                            {"id": "new-skill", "kind": "skill", "path": "skills/rehearsal/SKILL.md", "description": "New procedure", "when_to_use": "Synthetic check"}]}
-            files = {"agentic.yaml": json.dumps(authored), "skills/rehearsal/SKILL.md": "---\nname: rehearsal\ndescription: Synthetic newly authored procedure.\n---\nFollow the synthetic check.\n",
-                "echo.json": json.dumps({"schema_version": 1, "runtime": "python", "code": "echo.py", "input_schema": {"type": "object"}, "output_schema": {"type": "object"}}),
-                "echo.py": "import json,sys,os\nv=json.load(sys.stdin)\nprint(json.dumps({'echo':v,'secret':os.environ.get('SYNTHETIC_SECRET')}))\n",
-                "flow.json": json.dumps({"schema_version": 1, "id": "flow", "description": "Synthetic workflow", "steps": [{"id": "one", "instructions": "Synthetic first step"}, {"id": "two", "instructions": "Synthetic second step", "depends_on": ["one"]}]})}
-            args = {"attribution": {"reason": "Synthetic explicit owner request", "source_refs": ["owner:synthetic"]},
-                    "changes": [{"op": "create", "path": "packages/synthetic-tools/" + path, "content": text} for path, text in files.items()]}
-            check(not call(transport, worker_registration, "authoring.apply", args)["ok"], "Worker gained management")
-            mutation = call(transport, registration, "authoring.apply", args)
-            from qorqut_agentic.errors import AgenticError
-            check(mutation["ok"] and mutation["result"]["change"]["attribution"]["actor_id"] == manager.id, mutation)
-            discovered = call(transport, worker_registration, "catalog.read_entry", {"ref": "synthetic-tools/new-skill"})
-            check(discovered["ok"], "New procedural skill not visible on the next read")
-            check(not call(transport, registration, "catalog.list", {"root": "/forged"})["ok"], "Root override accepted")
-            try:
-                layer.tools.invoke("synthetic-tools/echo", {}, "host-runtime-refused", {"actor_id": manager.id, "actor_kind": "agent"})
-            except AgenticError as error:
-                check(error.code == "runtime_unavailable", error)
-            else:
-                raise AssertionError("Host registered a privileged runtime")
-            invoke = call(transport, worker_registration, "tools.invoke", {"ref": "synthetic-tools/echo", "arguments": {"test": True}, "invocation_id": "synthetic-invoke"})
-            check(invoke["ok"] and invoke["result"]["receipt"]["output"] == {"echo": {"test": True}, "secret": None}, invoke)
-            tested = call(transport, worker_registration, "tools.test", {"ref": "synthetic-tools/echo", "cases": [{"name": "echo", "input": {"x": 1}, "expect": {"status": "succeeded", "output": {"echo": {"x": 1}, "secret": None}}}]})
-            check(tested["ok"] and tested["result"]["passed"], tested)
-            # Exercise the configured installed-helper launcher branch with an explicit
-            # bounded fixture transport. Real authentication is separately proved above.
-            authority = native.NativeClient(worker_registration, bridge=ReconnectBridge(worker_registration, client=OpenClient(transport)))
-            access = authority.access("tools.invoke", {})
-            authority.close()
-            access_path = scratch / "fixture-access.json"
-            access_path.write_text(json.dumps(access))
-            fixture_runner = scratch / "fixture-client.py"
-            fixture_runner.write_text("""import json,sys
+# Run by the rehearsal's own installed-helper stand-in, with the access record as its first argument.
+_FIXTURE_CLIENT = """import json,sys
 from pathlib import Path
 from qorqut.agentic import client
 access=json.loads(Path(sys.argv[1]).read_text())
@@ -214,86 +50,340 @@ class Bridge:
  def close(self): pass
 client.ReconnectBridge=lambda path:Bridge()
 raise SystemExit(client.main(sys.argv[3:]))
-""")
-            fixture_helper = scratch / "fixture-agent-helper"
-            fixture_helper.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-I', '-B', str(fixture_runner), str(access_path)]) + ' "$@"\n')
-            fixture_helper.chmod(0o700)
-            with patch("qorqut.installation.helper_launcher", return_value=str(fixture_helper)):
-                projection = preparation.build_projection(runtime.resolver, runtime.resolver.resolve_agent_config(worker),
-                    registration_id=ready_worker["registration_id"], endpoint="http://testserver", interpreter=sys.executable,
-                    interpreter_validator=lambda p: Path(p).is_file())
-            fixture_launcher = scratch / "fixture-agentic"
-            fixture_launcher.write_bytes(projection.files['.qorqut/agentic'])
-            fixture_launcher.chmod(0o700)
-            child = subprocess.run([str(fixture_launcher)], input=json.dumps({"operation":"tools.invoke", "arguments":{
-                "ref":"synthetic-tools/echo","arguments":{"launcher":True},"invocation_id":"launcher-echo"}}),
-                text=True,capture_output=True,timeout=30,cwd=scratch,
-                env={"PATH":os.defpath,"TMPDIR":str(scratch),"PYTHONDONTWRITEBYTECODE":"1"})
-            check(child.returncode==0 and json.loads(child.stdout)['result']['receipt']['output']['echo']=={'launcher':True}, child.stdout+child.stderr)
-            evidence['configured_launcher']={'installed_client':True,'fixture_transport':True,'http_roundtrip':False,'invocation_id':'launcher-echo'}
-            flow = call(transport, worker_registration, "workflows.start", {"ref": "synthetic-tools/flow", "operation_id": "synthetic-flow"})
-            check(flow["ok"], flow)
-            run_id = flow["result"]["run"]["run_id"]
-            progress = call(transport, worker_registration, "workflows.complete_step", {"run_id": run_id, "step_id": "one", "operation_id": "step-one"})
-            check(progress["ok"], progress)
-            # Remove the package through public authoring; saved progress remains owned.
-            layer.authoring.apply({"actor_id": manager.id, "actor_kind": "agent", "reason": "Synthetic revoke"},
-                [{"op": "delete", "path": "packages/synthetic-tools/" + path,
-                  "expected_sha256": digest((layer.root / "packages/synthetic-tools" / path).read_bytes())} for path in files])
-            reopened = call(transport, worker_registration, "workflows.get", {"run_id": run_id})
-            check(reopened["ok"] and reopened["result"]["run"]["steps"][0]["state"] == "completed", reopened)
-            denied = call(transport, worker_registration, "workflows.complete_step", {"run_id": run_id, "step_id": "two", "operation_id": "step-two"})
-            check(not denied["ok"], "Revoked package still executed")
-            evidence["native"] = {"authenticated_catalog": True, "authoring_identity": manager.id, "worker_management_denied": True,
-                "tool_invocation": invoke["result"]["receipt"]["invocation_id"], "tool_test": tested["result"],
-                "saved_run": run_id, "reopened_after_revocation": True, "revoked_execution_denied": True}
-        # The real generated default launcher is tested as an isolated subprocess.
-        # A malformed override fails before transport, so it contacts no HTTP server.
-        launcher = subprocess.run([str(workspace / ".qorqut/agentic")], input=json.dumps({"operation": "catalog.list", "arguments": {"root": "/forged"}}),
-            text=True, capture_output=True, timeout=20, env={"PATH": os.defpath, "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1"}, cwd=scratch)
-        check(launcher.returncode == 1 and json.loads(launcher.stdout)["error"]["code"] == "invalid_request", launcher.stdout + launcher.stderr)
-        evidence["launcher"] = {"default_installed_python": True, "override_refused_before_transport": True, "http_roundtrip": False}
-        def notice_count():
-            with runtime.database.read() as uow:
-                return uow.connection.execute("SELECT count(*) FROM inbox_events WHERE source_type='agentic_changes'").fetchone()[0]
-        runtime.inbox_nudges._run_hook()
-        count = notice_count()
-        edited(layer, note_path, "Known manager edit for notice.", manager.id)
-        runtime.inbox_nudges._run_hook()
-        check(notice_count() == count + 1, "Known edit notice missing/duplicated")
+"""
+_SKILL = "packages/imported-host-builtins/native/app/qorqut/agents/skills/cleanup/SKILL.md"
+_ASSETS = "packages/imported-host-builtins/native/app/qorqut/agentic/assets/"
+
+
+def check(value, message):
+    if not value:
+        raise AssertionError(message)
+    return value
+
+
+def edited(layer, path, body, actor):
+    return layer.authoring.apply({"actor_id": actor, "actor_kind": "agent", "reason": "Synthetic explicit owner instruction"},
+        [{"op": "edit", "path": path, "expected_sha256": digest((layer.root / path).read_bytes()), "content": body}])
+
+
+class OpenClient:
+    """So a bridge cannot close the shared test client's ASGI lifespan."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def stream(self, *args, **kwargs):
+        return self.client.stream(*args, **kwargs)
+
+    def close(self):
+        pass
+
+
+def _bridge(registration, client):
+    return ReconnectBridge(registration, client=OpenClient(client))
+
+
+def call(client, registration, operation, arguments=None, context=None):
+    request = {"operation": operation, "arguments": arguments or {}}
+    if context is not None:
+        request["context"] = context
+    output = io.BytesIO()
+    code = native.run(registration, stream=io.BytesIO(json.dumps(request).encode()), output=output,
+                      bridge=_bridge(registration, client))
+    value = json.loads(output.getvalue())
+    check(code == (0 if value["ok"] else 1), value)
+    return value
+
+
+def _interpreter():
+    return {"interpreter": sys.executable, "interpreter_validator": lambda p: Path(p).is_file()}
+
+
+def _prepare(runtime, agent):
+    return preparation.prepare_agent(runtime.resolver, agent, endpoint="http://testserver", versions=VERSIONS,
+                                     **_interpreter())
+
+
+def _private_token(root, agent):
+    token = root / (agent.id + ".token")
+    token.write_text("synthetic-rehearsal-token-not-a-live-credential")
+    token.chmod(0o600)
+
+
+def _run_executable(path, request, scratch, timeout):
+    return subprocess.run([str(path)], input=json.dumps(request), text=True, capture_output=True, timeout=timeout,
+                          cwd=scratch, env={"PATH": os.defpath, "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1"})
+
+
+def _executable(path, data):
+    path.write_bytes(data)
+    path.chmod(0o700)
+    return path
+
+
+def _notices(runtime):
+    with runtime.database.read() as uow:
+        return uow.connection.execute("SELECT count(*) FROM inbox_events WHERE source_type='agentic_changes'").fetchone()[0]
+
+
+def _close(runtime):
+    runtime.domains.shared_context.close()
+    runtime.database.close()
+
+
+def _resolution(runtime, manager, evidence):
+    seconds, resolved = [], []
+    for _ in range(2):
+        began = time.perf_counter()
+        resolved.append(runtime.resolver.resolve_agent_config(manager).to_dict())
+        seconds.append(time.perf_counter() - began)
+    before, repeated = resolved
+    check(before["effective_config_id"] == repeated["effective_config_id"], "Unchanged resolution changed identity")
+    evidence["context_resolution_seconds"] = {"first": round(seconds[0], 4), "subsequent": round(seconds[1], 4)}
+    check(max(seconds) < 15, "Context resolution exceeds the existing native request budget")
+    check(before["mandatory_context"]["rendered"].count("## Agentic Toolkit") == 1, "Duplicate toolkit context")
+    return before
+
+
+def _guidance(runtime, layer, paths, manager, before, token_root):
+    def append(rule):
+        edited(layer, _SKILL, (layer.root / _SKILL).read_text() + rule, manager.id)
+
+    def resolve():
+        return runtime.resolver.resolve_agent_config(manager)
+
+    append("\nSynthetic new direct rule.\n")
+    check(resolve().to_dict()["effective_config_id"] != before["effective_config_id"],
+          "Saved skill not reflected in next resolution")
+    token_root.mkdir(mode=0o700)
+    _private_token(token_root, manager)
+    prepared = _prepare(runtime, manager)
+    workspace, registration_id = Path(prepared["workspace"]), prepared["registration_id"]
+    from qorqut.bootstrap.email_guidance import home as email_home
+    guide = email_home(paths, agentic_view=runtime.agentic_view)
+    check(guide == paths.agentic_root / "packages/imported-email-management/guidance/email",
+          "Incorrect canonical email pointer")
+    append("\nSynthetic refresh rule.\n")
+    check(skill_refresh.refresh(runtime.resolver, manager, resolve(), registration_id, "codex"), "Skill refresh did not run")
+    check(b"Synthetic refresh rule." in (workspace / ".agents/skills/qorqut-cleanup/SKILL.md").read_bytes(),
+          "Skill refresh lost current body")
+    edited(layer, _ASSETS + "inbox-session-note.md", "Current synthetic session note.", manager.id)
+    note = runtime.resolver.bootstrap(manager, registration_id=registration_id, session_id="synthetic-session",
+                                      event="prompt", runtime="codex")
+    check(note.get("inbox_session_note") == "Current synthetic session note.", "Stale bootstrap session note")
+    edited(layer, _ASSETS + "software-ownership.md", "Current synthetic software ownership rule.", manager.id)
+    drift = resolve()
+    check("native_guidance_changed" in drift.data["preparation"]["projection_drift"], "No explicit orientation drift")
+    check(not skill_refresh.refresh(runtime.resolver, manager, drift, registration_id, "codex"),
+          "Orientation silently refreshed")
+    _prepare(runtime, manager)
+    check(b"Current synthetic software ownership rule." in (workspace / "AGENTS.md").read_bytes(),
+          "Explicit reprepare failed")
+    return prepared
+
+
+def _configured_launcher(runtime, scratch, transport, worker, registration, ready, evidence):
+    authority = native.NativeClient(registration, bridge=_bridge(registration, transport))
+    access = authority.access("tools.invoke", {})
+    authority.close()
+    access_path, runner = scratch / "fixture-access.json", scratch / "fixture-client.py"
+    access_path.write_text(json.dumps(access))
+    runner.write_text(_FIXTURE_CLIENT)
+    command = shlex.join([sys.executable, '-I', '-B', str(runner), str(access_path)])
+    helper = _executable(scratch / "fixture-agent-helper", f'#!/bin/sh\nexec {command} "$@"\n'.encode())
+    with patch("qorqut.installation.helper_launcher", return_value=str(helper)):
+        projection = preparation.build_projection(runtime.resolver, runtime.resolver.resolve_agent_config(worker),
+            registration_id=ready["registration_id"], endpoint="http://testserver", **_interpreter())
+    launcher = _executable(scratch / "fixture-agentic", projection.files['.qorqut/agentic'])
+    child = _run_executable(launcher, {"operation": "tools.invoke", "arguments": {
+        "ref": "synthetic-tools/echo", "arguments": {"launcher": True}, "invocation_id": "launcher-echo"}}, scratch, 30)
+    check(child.returncode == 0 and json.loads(child.stdout)['result']['receipt']['output']['echo'] == {'launcher': True},
+          child.stdout + child.stderr)
+    evidence['configured_launcher'] = {'installed_client': True, 'fixture_transport': True, 'http_roundtrip': False,
+                                       'invocation_id': 'launcher-echo'}
+
+
+def _package_files():
+    def entry(key, kind, path, description, when="Synthetic check"):
+        return {"id": key, "kind": kind, "path": path, "description": description, "when_to_use": when}
+
+    skill = "skills/rehearsal/SKILL.md"
+    authored = {"schema_version": 1, "id": "synthetic-tools", "name": "Synthetic tools", "description": "Isolated rehearsal",
+                "entries": [entry("echo", "tool", "echo.json", "Echo"), entry("flow", "workflow", "flow.json", "Progress"),
+                            entry("new-skill", "skill", skill, "New procedure")]}
+    return {
+        "agentic.yaml": json.dumps(authored),
+        skill: "---\nname: rehearsal\ndescription: Synthetic newly authored procedure.\n---\nFollow the synthetic check.\n",
+        "echo.json": json.dumps({"schema_version": 1, "runtime": "python", "code": "echo.py",
+                                 "input_schema": {"type": "object"}, "output_schema": {"type": "object"}}),
+        "echo.py": "import json,sys,os\nv=json.load(sys.stdin)\nprint(json.dumps({'echo':v,'secret':os.environ.get('SYNTHETIC_SECRET')}))\n",
+        "flow.json": json.dumps({"schema_version": 1, "id": "flow", "description": "Synthetic workflow", "steps": [
+            {"id": "one", "instructions": "Synthetic first step"},
+            {"id": "two", "instructions": "Synthetic second step", "depends_on": ["one"]}]})}
+
+
+def _native(runtime, layer, scratch, transport, manager, registration, worker, ready, evidence):
+    worker_registration = Path(ready["workspace"]) / ".qorqut/registration.json"
+    check(transport.post("/mcp", json={}).status_code == 401, "Unauthenticated MCP accepted")
+
+    def manage(operation, arguments=None):
+        return call(transport, registration, operation, arguments)
+
+    def work(operation, arguments):
+        return call(transport, worker_registration, operation, arguments)
+
+    catalog = manage("catalog.list")
+    check(catalog["ok"], catalog)
+    files = _package_files()
+    change = {"attribution": {"reason": "Synthetic explicit owner request", "source_refs": ["owner:synthetic"]},
+              "changes": [{"op": "create", "path": "packages/synthetic-tools/" + path, "content": text}
+                          for path, text in files.items()]}
+    check(not work("authoring.apply", change)["ok"], "Worker gained management")
+    mutation = manage("authoring.apply", change)
+    from qorqut_agentic.errors import AgenticError
+    check(mutation["ok"] and mutation["result"]["change"]["attribution"]["actor_id"] == manager.id, mutation)
+    discovered = work("catalog.read_entry", {"ref": "synthetic-tools/new-skill"})
+    check(discovered["ok"], "New procedural skill not visible on the next read")
+    check(not manage("catalog.list", {"root": "/forged"})["ok"], "Root override accepted")
+    try:
+        layer.tools.invoke("synthetic-tools/echo", {}, "host-runtime-refused", {"actor_id": manager.id, "actor_kind": "agent"})
+    except AgenticError as error:
+        check(error.code == "runtime_unavailable", error)
+    else:
+        raise AssertionError("Host registered a privileged runtime")
+    invoke = work("tools.invoke", {"ref": "synthetic-tools/echo", "arguments": {"test": True},
+                                   "invocation_id": "synthetic-invoke"})
+    check(invoke["ok"] and invoke["result"]["receipt"]["output"] == {"echo": {"test": True}, "secret": None}, invoke)
+    tested = work("tools.test", {"ref": "synthetic-tools/echo", "cases": [{
+        "name": "echo", "input": {"x": 1},
+        "expect": {"status": "succeeded", "output": {"echo": {"x": 1}, "secret": None}}}]})
+    check(tested["ok"] and tested["result"]["passed"], tested)
+    _configured_launcher(runtime, scratch, transport, worker, worker_registration, ready, evidence)
+    flow = work("workflows.start", {"ref": "synthetic-tools/flow", "operation_id": "synthetic-flow"})
+    check(flow["ok"], flow)
+    run_id = flow["result"]["run"]["run_id"]
+
+    def complete(step):
+        return work("workflows.complete_step", {"run_id": run_id, "step_id": step, "operation_id": "step-" + step})
+
+    progress = complete("one")
+    check(progress["ok"], progress)
+    layer.authoring.apply({"actor_id": manager.id, "actor_kind": "agent", "reason": "Synthetic revoke"},
+        [{"op": "delete", "path": "packages/synthetic-tools/" + path,
+          "expected_sha256": digest((layer.root / "packages/synthetic-tools" / path).read_bytes())} for path in files])
+    reopened = work("workflows.get", {"run_id": run_id})
+    check(reopened["ok"] and reopened["result"]["run"]["steps"][0]["state"] == "completed", reopened)
+    check(not complete("two")["ok"], "Revoked package still executed")
+    evidence["native"] = {"authenticated_catalog": True, "authoring_identity": manager.id, "worker_management_denied": True,
+        "tool_invocation": invoke["result"]["receipt"]["invocation_id"], "tool_test": tested["result"],
+        "saved_run": run_id, "reopened_after_revocation": True, "revoked_execution_denied": True}
+
+
+def run(prepared, scratch):
+    check(sys.flags.isolated and not os.environ.get("PYTHONPATH"), "Use Python -I without source PYTHONPATH")
+    check(Path(sys.prefix).resolve() == prepared / "venv", "Use the prepared host interpreter")
+    scratch.mkdir(parents=True, exist_ok=False)
+    config = {"extensions": [
+        {"factory": "qorqut_paper.extension:create",
+         "config": {"command": str(scratch / "absent-paper-command"), "token_root": str(scratch / "paper-tokens")}},
+        {"factory": "qorqut_fastmail.extension:create",
+         "config": {"engine_url": "http://127.0.0.1:9", "admin_token_file": str(scratch / "absent-engine-token")}}]}
+    selection_file = scratch / "extensions.json"
+    selection_file.write_text(json.dumps(config))
+    started = time.monotonic()
+    receipt = initialize(prepared, scratch / "instance", owner_name="Synthetic Owner", extensions_config=selection_file)
+    (scratch / "initialization.json").write_text(json.dumps(receipt, indent=2))
+    _, _, components = load_prepared(prepared)
+    paths = InstancePaths(scratch / "instance", components)
+    selection = installed_selection(config)
+
+    def build(extensions):
+        return build_runtime(prepared / "src", paths=paths, extensions=extensions)
+
+    runtime = build(selection)
+    layer = runtime.agentic_layer
+    manager = Principal(receipt["agents"]["ordubashy"], "agent")
+    evidence = {"transport": "in-process ASGI with real MCP authentication/registration and descriptor",
+                "initialization_seconds": round(time.monotonic() - started, 3), "instance_id": layer.instance_id,
+                "selected_extensions": list(selection.ids), "catalog_valid": layer.catalog.validate()["valid"]}
+    check(evidence["catalog_valid"], "Invalid initialized catalog")
+    check(layer.catalog.read_entry("agentic-management/bootstrap"), "Missing bootstrap")
+    check(layer.catalog.read_entry("agentic-management/manage"), "Missing management skill")
+    inventory = json.loads((paths.instance_root / "config/agentic-layer.json").read_text())["inventory"]
+    check(all(s.get("provenance_kind") == "committed_export" and s["clean"] is None for s in inventory["sources"]),
+          "Export provenance lost")
+    evidence["inventory"] = inventory["coverage"]
+    evidence["module_runtime_registry"] = "No host execution adapter registered; native client owns LocalProcessRuntime"
+    binding = lambda registration: ProcessBinding(registration, ancestor=lambda runtime: None)
+    with runtime.owned_preparation(), patch.dict(os.environ, {"SYNTHETIC_SECRET": "not inherited by tools"}), \
+            patch("qorqut.installation.helper_launcher", return_value=None), \
+            patch.object(preparation, "checkpoint_protocols", return_value={"claude-code": 0, "codex": 0}), \
+            patch("qorqut.bootstrap.bridge_binding.BridgeBinding", side_effect=binding):
+        from qorqut_agentic import util as agentic_util
+        evidence["yaml_loader"] = agentic_util._StrictLoader.__mro__[1].__name__
+        before = _resolution(runtime, manager, evidence)
+        token_root = scratch / "paper-tokens"
+        prepared_manager = _guidance(runtime, layer, paths, manager, before, token_root)
+        workspace = Path(prepared_manager["workspace"])
+        registration = workspace / ".qorqut/registration.json"
+        # There is no create operation for sessions, only the internal path.
+        from qorqut.agents.internal_create import ensure_agent
+        session_id = ensure_agent(runtime, name="synthetic-session", display_name="Synthetic Session",
+            role=receipt["role_pins"]["session"], assignment_brief="Synthetic verification only", agent_runtime="codex",
+            plugins=[], scope={"kind": "ecosystem", "global_capabilities": ["read_global_context"]})
+        check(session_id, "The synthetic session was not created")
+        worker = Principal(session_id, "agent")
+        _private_token(token_root, worker)
+        ready = _prepare(runtime, worker)
+        runtime.freeze_registry()
+        authentication = Authentication(runtime.database, paths, bootstrap_token="synthetic" + "x" * 40, signing_key=b"z" * 48)
+        web = create_app(runtime, origins=["http://testserver"], manage_lifecycle=False, authentication=authentication)
+        with TestClient(web) as transport:
+            _native(runtime, layer, scratch, transport, manager, registration, worker, ready, evidence)
+        # A malformed override fails before transport, so the real default launcher contacts no server.
+        launcher = _run_executable(workspace / ".qorqut/agentic",
+                                   {"operation": "catalog.list", "arguments": {"root": "/forged"}}, scratch, 20)
+        check(launcher.returncode == 1 and json.loads(launcher.stdout)["error"]["code"] == "invalid_request",
+              launcher.stdout + launcher.stderr)
+        evidence["launcher"] = {"default_installed_python": True, "override_refused_before_transport": True,
+                                "http_roundtrip": False}
+
+        def reconcile():
+            runtime.inbox_nudges._run_hook()
+            return _notices(runtime)
+
+        count = reconcile()
+        edited(layer, _ASSETS + "inbox-session-note.md", "Known manager edit for notice.", manager.id)
+        check(reconcile() == count + 1, "Known edit notice missing/duplicated")
         (layer.root / "external-rehearsal.md").write_text("Synthetic external edit")
-        runtime.inbox_nudges._run_hook()
-        check(notice_count() == count + 2, "External notice missing/duplicated")
-        runtime.inbox_nudges._run_hook()
-        check(notice_count() == count + 2, "Repeated reconcile duplicated notices")
-        check(layer.changes.list()["changes"][-1]["attribution"]["actor_id"] == "external/unknown", "Invented external attribution")
+        check(reconcile() == count + 2, "External notice missing/duplicated")
+        check(reconcile() == count + 2, "Repeated reconcile duplicated notices")
+        check(layer.changes.list()["changes"][-1]["attribution"]["actor_id"] == "external/unknown",
+              "Invented external attribution")
         evidence["notices"] = {"known": 1, "external": 1, "repeat_duplicates": 0}
         check(open_installation(paths, selection.ids)[0].instance_id == layer.instance_id, "Legitimate edits refused")
         from qorqut.operations_history.catalog import catalog as history_catalog
         from qorqut_operations.history_exports import TECHNICAL_EXCLUDED
         history = history_catalog(selection.history())
-        check(history.classifications["agentic_inbox_cursor"][1].kind == TECHNICAL_EXCLUDED, "Technical cursor leaked into public history")
-    runtime.domains.shared_context.close()
-    runtime.database.close()
-    runtime = build_runtime(prepared / "src", paths=paths, extensions=selection)
+        check(history.classifications["agentic_inbox_cursor"][1].kind == TECHNICAL_EXCLUDED,
+              "Technical cursor leaked into public history")
+    _close(runtime)
+    runtime = build(selection)
     with runtime.owned_preparation():
         runtime.inbox_nudges._run_hook()
-        with runtime.database.read() as uow:
-            actual = uow.connection.execute("SELECT count(*) FROM inbox_events WHERE source_type='agentic_changes'").fetchone()[0]
-        check(actual == count + 2, "Reopen duplicated inbox notices")
+        check(_notices(runtime) == count + 2, "Reopen duplicated inbox notices")
     evidence["notices"]["reopen_duplicates"] = 0
-    runtime.domains.shared_context.close()
-    runtime.database.close()
+    _close(runtime)
     record_path = paths.instance_root / "config/agentic-layer.json"
     record_bytes = record_path.read_bytes()
-    without_fastmail = installed_selection({"extensions": [item for item in config["extensions"] if "fastmail" not in item["factory"]]})
-    disabled = build_runtime(prepared / "src", paths=paths, extensions=without_fastmail)
+    disabled = build(installed_selection(
+        {"extensions": [item for item in config["extensions"] if "fastmail" not in item["factory"]]}))
     check("imported-fastmail-metadata" not in disabled.agentic_view.selection({})["package_ids"], "Trusted deactivation failed")
     check(not disabled.registry.known("fastmail_send"), "Disabled native Fastmail operation survived")
-    disabled.domains.shared_context.close(); disabled.database.close()
-    enabled = build_runtime(prepared / "src", paths=paths, extensions=selection)
+    _close(disabled)
+    enabled = build(selection)
     check("imported-fastmail-metadata" in enabled.agentic_view.selection({})["package_ids"], "Trusted reactivation failed")
-    enabled.domains.shared_context.close(); enabled.database.close()
+    _close(enabled)
     check(record_path.read_bytes() == record_bytes, "Activation rewrote the host binding")
     evidence["trusted_activation"] = "Fastmail disabled and re-enabled with unchanged record and Operations schema"
     evidence["seconds"] = round(time.monotonic() - started, 3)

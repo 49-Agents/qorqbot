@@ -17,20 +17,21 @@ import shutil
 import sys
 import uuid
 
-from qorqut_operations.contracts import DomainError, canonical_hash
-from qorqut_agentic.store import Store
-from qorqut.extensions import installed_selection
-from qorqut.instance_paths import InstancePaths
-from qorqut.private_files import read_private_file, require_private_directory, write_private_file, fsync_directory
-from qorqut.service.ownership import InstanceOwnership
 from qorqut.agentic import managed_plan, managed_update
 from qorqut.agentic.installation import open_installation
+from qorqut.extensions import installed_selection
+from qorqut.instance_paths import InstancePaths
+from qorqut.private_files import fsync_directory, read_private_file, require_private_directory, write_private_file
+from qorqut.service.ownership import InstanceOwnership
+from qorqut_agentic.store import Store
+from qorqut_operations.contracts import DomainError, canonical_hash
+
 from . import agentic_migration as storage
 
 JOURNAL = "extension-install.json"
 MAX_JOURNAL = 128 * 1024 * 1024
-_fault_hook = lambda _phase: None
 PHASES = {"prepared", "backed-up", "schema-applied", "managed-applied", "complete"}
+_fault_hook = lambda _phase: None
 
 
 def _read(path):
@@ -49,10 +50,17 @@ def _save(path, value):
 
 def require_complete(paths):
     journal = paths.instance_root / "config" / JOURNAL
-    if os.path.lexists(journal):
-        state = _read(journal)
-        if state.get("phase") != "complete":
-            raise DomainError("extension_install_incomplete", "Resume the interrupted local extension installation before starting Qorqbot")
+    if os.path.lexists(journal) and _read(journal).get("phase") != "complete":
+        raise DomainError("extension_install_incomplete",
+                          "Resume the interrupted local extension installation before starting Qorqbot")
+
+
+def _sha256(path, *, sync=False):
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if sync:
+            os.fsync(stream.fileno())
+    return digest
 
 
 def _backup(paths, directory, transition, configuration):
@@ -63,42 +71,72 @@ def _backup(paths, directory, transition, configuration):
             database = storage._publish_backup(connection, directory / "operations.sqlite3", transition)
         finally:
             connection.close()
-        # Planner validation already rejects symlinks and dirty managed state.
-        # Preserve complete authored Git history and runtime evidence, never restore automatically.
+        # Managed state was validated by the planner; it is preserved here and never restored automatically.
         for name, source in (("agentic-tree", paths.agentic_root), ("agentic-runtime", paths.agentic_runtime)):
-            if any(p.is_symlink() for p in source.rglob("*")):
+            if any(path.is_symlink() for path in source.rglob("*")):
                 raise DomainError("invalid_installation", "Managed backup contains a symlink")
             shutil.copytree(source, directory / name)
         _save(directory / "extensions.json", configuration)
-        files = {}
-        for path in sorted(directory.rglob("*")):
-            if path.is_file():
-                with path.open("rb") as stream:
-                    files[str(path.relative_to(directory))] = hashlib.file_digest(stream, "sha256").hexdigest()
-                    os.fsync(stream.fileno())
+        files = {str(path.relative_to(directory)): _sha256(path, sync=True)
+                 for path in sorted(directory.rglob("*")) if path.is_file()}
         _save(directory / "backup.json", {"operations": database, "state": "complete", "files": files})
-    return database
+
+
+def _ensure_backup(paths, backup, transition, configuration):
+    if backup.exists() and not (backup / "backup.json").exists():
+        # Nothing has changed yet: keep the interrupted copy and make a fresh one.
+        backup.rename(backup.with_name(backup.name + ".incomplete-" + uuid.uuid4().hex))
+    if not backup.exists():
+        _backup(paths, backup, transition, configuration)
+        return
+    saved = _read(backup / "backup.json")
+    if saved.get("state") != "complete":
+        raise DomainError("invalid_backup", "Inspect the incomplete extension backup before resuming")
+    if _sha256(backup / "operations.sqlite3") != saved["operations"]["sha256"]:
+        raise DomainError("invalid_backup", "Extension backup checksum changed")
+    for name, expected in saved["files"].items():
+        file = backup / name
+        if Path(name).is_absolute() or ".." in Path(name).parts or file.is_symlink():
+            raise DomainError("invalid_backup", "Extension backup file changed")
+        if _sha256(file) != expected:
+            raise DomainError("invalid_backup", "Extension backup file checksum changed")
+
+
+def _plan(paths, config, export_root, request):
+    """The first journal state of a new addition."""
+    current = _read(config / "extensions.json")
+    previous = installed_selection(current)
+    target = {"extensions": [*current["extensions"], request["entry"]]}
+    selected = installed_selection(target)
+    if not set(previous.ids) < set(selected.ids) or len(selected.ids) != len(previous.ids) + 1:
+        raise DomainError("invalid_installation", "Install can only add one absent connector")
+    schema = storage.prepare_extension_storage(paths, previous=previous, selected=selected)
+    plan = managed_plan.prepare(paths, export_root, selected.ids, install_extensions=True)
+    if not plan["complete"] or plan["conflicts"]:
+        raise DomainError("import_conflict",
+                          "Managed instructions have unresolved conflicts: " + json.dumps(plan["conflicts"]),
+                          details={"conflicts": plan["conflicts"]})
+    identity = canonical_hash({"request": request, "before": current, "schema": schema["plan_digest"],
+                               "managed": plan["plan_digest"]})
+    backups = require_private_directory(paths.instance_root / "extension-backups", create=True)
+    return {"format": 1, "phase": "prepared", "id": identity, "request": request, "before": current, "after": target,
+            "schema": schema, "managed": managed_plan.public_plan(plan), "backup": str(backups / identity)}
 
 
 def install(paths, export_root, entry, *, bundle_sha256, resume=False):
-    """Add one trusted installed factory to an existing stopped instance.
-
-    Existing entries and their configs are immutable here. No uninstall, upgrade,
-    grant change, provider connection or native session start is performed.
-    """
+    """Add one installed factory to a stopped instance; existing entries and their configs stay as they are."""
     if not re.fullmatch(r"[0-9a-f]{64}", bundle_sha256):
         raise DomainError("invalid_installation", "A verified local bundle SHA-256 is required")
     if not isinstance(entry, dict) or set(entry) != {"factory", "config"}:
         raise DomainError("invalid_installation", "One explicit factory and config are required")
     export_root = Path(export_root).resolve(strict=True)
     config = require_private_directory(paths.instance_root / "config")
-    for directory in (paths.instance_root, config, *config.parents):
-        if directory.is_symlink():
-            raise DomainError("invalid_installation", "Extension installation paths cannot cross a symlink")
-    journal_path = config / JOURNAL
+    if any(directory.is_symlink() for directory in (paths.instance_root, config, *config.parents)):
+        raise DomainError("invalid_installation", "Extension installation paths cannot cross a symlink")
+    journal = config / JOURNAL
     owner = InstanceOwnership(paths).acquire()
     try:
-        existing = _read(journal_path) if journal_path.exists() else None
+        existing = _read(journal) if journal.exists() else None
         request = {"entry": entry, "bundle_sha256": bundle_sha256, "export_root": str(export_root)}
         if existing and existing.get("phase") != "complete":
             if not resume or existing.get("request") != request:
@@ -109,84 +147,49 @@ def install(paths, export_root, entry, *, bundle_sha256, resume=False):
         else:
             if resume:
                 raise DomainError("invalid_installation", "There is no matching interrupted installation")
-            current = _read(config / "extensions.json")
-            previous = installed_selection(current)
-            target = {"extensions": [*current["extensions"], entry]}
-            selected = installed_selection(target)
-            if not set(previous.ids) < set(selected.ids) or len(selected.ids) != len(previous.ids) + 1:
-                raise DomainError("invalid_installation", "Install can only add one absent connector")
-            schema = storage.prepare_extension_storage(paths, previous=previous, selected=selected)
-            plan = managed_plan.prepare(paths, export_root, selected.ids, install_extensions=True)
-            if not plan["complete"] or plan["conflicts"]:
-                raise DomainError("import_conflict", "Managed instructions have unresolved conflicts: " + json.dumps(plan["conflicts"]), details={"conflicts": plan["conflicts"]})
-            identity = canonical_hash({"request": request, "before": current, "schema": schema["plan_digest"], "managed": plan["plan_digest"]})
-            backups = require_private_directory(paths.instance_root / "extension-backups", create=True)
-            state = {"format": 1, "phase": "prepared", "id": identity, "request": request,
-                     "before": current, "after": target, "schema": schema,
-                     "managed": managed_plan.public_plan(plan), "backup": str(backups / identity)}
-            _save(journal_path, state)
+            state = _plan(paths, config, export_root, request)
+            _save(journal, state)
         if (state.get("format") != 1 or state.get("phase") not in PHASES
                 or state.get("after") != {"extensions": [*state["before"]["extensions"], entry]}):
             raise DomainError("operation_conflict", "Extension installation journal is inconsistent")
         previous, selected = installed_selection(state["before"]), installed_selection(state["after"])
-        observed_config = _read(config / "extensions.json")
-        accepted = (state["before"], state["after"]) if state["phase"] == "managed-applied" else (
-            state["after"],) if state["phase"] == "complete" else (state["before"],)
-        if observed_config not in accepted:
+        accepted = {"managed-applied": (state["before"], state["after"]), "complete": (state["after"],)}
+        if _read(config / "extensions.json") not in accepted.get(state["phase"], (state["before"],)):
             raise DomainError("operation_conflict", "Extension configuration changed during installation")
-        transition = storage.extension_transition(previous, selected, tables=storage._recorded_tables(paths, untouched=True))
+        transition = storage.extension_transition(previous, selected,
+                                                  tables=storage._recorded_tables(paths, untouched=True))
         storage._validated_plan(paths, state["schema"], transition)
         managed_plan.validate_plan(paths, state["managed"])
         backup = Path(state["backup"])
-        expected_backup = paths.instance_root / "extension-backups" / state["id"]
-        if backup != expected_backup:
+        if backup != paths.instance_root / "extension-backups" / state["id"]:
             raise DomainError("operation_conflict", "Extension backup path changed")
+
+        def reached(phase):
+            state["phase"] = phase
+            _save(journal, state)
+            _fault_hook(phase)
+
         if state["phase"] == "complete":
             open_installation(paths, selected.ids)
             storage.Database(paths.database, assembly=transition.target).validate_snapshot(paths.database)
             return state["result"]
         if state["phase"] == "prepared":
-            if backup.exists() and not (backup / "backup.json").exists():
-                # No mutation has begun. Retain the interrupted copy, then make a fresh verified backup.
-                backup.rename(backup.with_name(backup.name + ".incomplete-" + uuid.uuid4().hex))
-            if backup.exists():
-                # A completed backup is immutable evidence; a partial copy is never mistaken for one.
-                saved_backup = _read(backup / "backup.json")
-                if saved_backup.get("state") != "complete":
-                    raise DomainError("invalid_backup", "Inspect the incomplete extension backup before resuming")
-                with (backup / "operations.sqlite3").open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != saved_backup["operations"]["sha256"]:
-                        raise DomainError("invalid_backup", "Extension backup checksum changed")
-                for relative, expected in saved_backup["files"].items():
-                    file = backup / relative
-                    if Path(relative).is_absolute() or ".." in Path(relative).parts or file.is_symlink():
-                        raise DomainError("invalid_backup", "Extension backup file changed")
-                    with file.open("rb") as stream:
-                        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
-                            raise DomainError("invalid_backup", "Extension backup file checksum changed")
-            else:
-                _backup(paths, backup, transition, state["before"])
-            state["phase"] = "backed-up"
-            _save(journal_path, state)
-            _fault_hook("backed-up")
+            _ensure_backup(paths, backup, transition, state["before"])
+            reached("backed-up")
         if state["phase"] == "backed-up":
             owner.verify()
-            schema_backup = backup / "schema-before.sqlite3"
-            if schema_backup.exists():
-                # A failed DDL transaction can already have a verified backup. Never replace it.
-                schema_backup = backup / ("schema-before-" + uuid.uuid4().hex + ".sqlite3")
-            state["storage_result"] = storage.apply_extension_storage(paths, state["schema"], previous=previous,
-                selected=selected, backup=schema_backup, ownership=owner)
-            state["phase"] = "schema-applied"
-            _save(journal_path, state)
-            _fault_hook("schema-applied")
+            before = backup / "schema-before.sqlite3"
+            if before.exists():  # a failed DDL transaction may have left a verified backup: never replace it
+                before = backup / ("schema-before-" + uuid.uuid4().hex + ".sqlite3")
+            state["storage_result"] = storage.apply_extension_storage(
+                paths, state["schema"], previous=previous, selected=selected, backup=before, ownership=owner)
+            reached("schema-applied")
         if state["phase"] == "schema-applied":
             owner.verify()
             state["managed_result"] = managed_update.apply(paths, state["managed"], attribution={
-                "actor_id": "local-extension-installer", "actor_kind": "human", "reason": "Install local optional connector"})
-            state["phase"] = "managed-applied"
-            _save(journal_path, state)
-            _fault_hook("managed-applied")
+                "actor_id": "local-extension-installer", "actor_kind": "human",
+                "reason": "Install local optional connector"})
+            reached("managed-applied")
         if state["phase"] == "managed-applied":
             owner.verify()
             open_installation(paths, selected.ids)
@@ -197,7 +200,7 @@ def install(paths, export_root, entry, *, bundle_sha256, resume=False):
                                "bundle_sha256": bundle_sha256, "schema": state["schema"]["target"]}
             state["phase"] = "complete"
             _save(backup / JOURNAL, state)
-            _save(journal_path, state)
+            _save(journal, state)
         return state["result"]
     finally:
         owner.release()
@@ -205,8 +208,8 @@ def install(paths, export_root, entry, *, bundle_sha256, resume=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prepared-root", type=Path, required=True)
-    parser.add_argument("--instance-root", type=Path, required=True)
+    for option in ("--prepared-root", "--instance-root"):
+        parser.add_argument(option, type=Path, required=True)
     parser.add_argument("--factory", required=True)
     parser.add_argument("--config", type=Path, help="Private JSON object for this connector (default {})")
     parser.add_argument("--bundle-sha256", required=True)
@@ -214,9 +217,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     from .initialize import load_prepared
     _, _, components = load_prepared(args.prepared_root)
-    paths = InstancePaths(args.instance_root, components)
-    result = install(paths, args.prepared_root / "src", {"factory": args.factory,
-        "config": _read(args.config) if args.config else {}}, bundle_sha256=args.bundle_sha256, resume=args.resume)
+    result = install(InstancePaths(args.instance_root, components), args.prepared_root / "src",
+                     {"factory": args.factory, "config": _read(args.config) if args.config else {}},
+                     bundle_sha256=args.bundle_sha256, resume=args.resume)
     print(json.dumps(result, sort_keys=True))
     return 0
 

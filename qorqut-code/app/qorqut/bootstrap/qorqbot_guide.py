@@ -1,12 +1,4 @@
-"""The Qorqbot guide: what an agent tells the owner about using Qorqbot.
-
-Preparation writes it into every prepared agent's skill folders (``.claude/skills/`` and ``.agents/skills/``), and
-agents discover it when the owner needs product help. It is core-generated, not a managed role skill: an update that
-changes it needs no managed-instruction adoption (``native_update_check``).
-"""
-
 SKILL_NAME = "qorqut-qorqbot-guide"
-SKILL_DIRECTORIES = (".claude/skills/" + SKILL_NAME, ".agents/skills/" + SKILL_NAME)
 
 SKILL = """---
 name: qorqut-qorqbot-guide
@@ -221,5 +213,5 @@ the walkthrough again**, or in the Mac app with **Help > Show Walkthrough**.
 
 
 def skill_files() -> dict:
-    """Generated files, keyed by workspace-relative path."""
-    return {directory + "/SKILL.md": SKILL.encode("utf-8") for directory in SKILL_DIRECTORIES}
+    """The generated files by workspace-relative path."""
+    return {f"{root}/skills/{SKILL_NAME}/SKILL.md": SKILL.encode("utf-8") for root in (".claude", ".agents")}

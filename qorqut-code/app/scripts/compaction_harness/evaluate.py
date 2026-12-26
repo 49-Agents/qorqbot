@@ -1,9 +1,3 @@
-"""Context test: what does an agent know when it wakes with only this context?
-
-Questions with known answers are drafted once from the recording, by a model that sees neither arm. The agent's model
-then answers them from one arm's wake-up context alone. A judge marks all arms' answers to a question together,
-without being told which arm gave which.
-"""
 from scripts.compaction_harness import model
 
 MOVE_VERDICTS = ("sound", "risky", "wrong")
@@ -46,40 +40,6 @@ Return a JSON list of {{"id", "marks": {{"A": {{"verdict", "why"}}, ...}}}}, "wh
 
 {items}"""
 
-
-def draft(agent, owner_text, segment_text, count=12):
-    questions, cost = model.ask_json("You write test questions with precise answers.", DRAFT.format(
-        agent=agent, count=count, owner=owner_text, segment=segment_text), model.REVIEW_MODEL)
-    return [item for item in questions if isinstance(item, dict) and item.get("question") and item.get("answer")], cost
-
-
-def answer(agent, context, questions):
-    listed = "\n".join(f"{item['id']}: {item['question']}" for item in questions)
-    replies, cost = model.ask_json(ANSWER.format(agent=agent), f"CONTEXT\n{context or '(nothing)'}\n\nQUESTIONS\n{listed}"
-                                   + '\n\nReturn a JSON object {"q1": "answer", ...}.')
-    return {str(key): str(value) for key, value in replies.items()}, cost
-
-
-def judge(questions, answers):
-    """Marks per arm for ``answers`` = {arm: {question id: answer}}. The judge sees letters, rotated per question."""
-    arms, letters, items = sorted(answers), {}, []
-    for number, item in enumerate(questions):
-        turn = number % len(arms)
-        letters[item["id"]] = dict(zip("ABCDEFGH", arms[turn:] + arms[:turn]))
-        given = "\n".join(f"{letter}: {answers[arm].get(item['id'], '(no answer)')}"
-                          for letter, arm in letters[item["id"]].items())
-        items.append(f"{item['id']}\nQuestion: {item['question']}\nExpected: {item['answer']}\n{given}")
-    reply, cost = model.ask_json("You mark answers strictly and consistently.", JUDGE.format(items="\n\n".join(items)),
-                                 model.REVIEW_MODEL)
-    marks = {arm: {} for arm in arms}
-    for entry in reply:
-        for letter, mark in (entry.get("marks") or {}).items():
-            arm = letters.get(str(entry.get("id")), {}).get(letter)
-            if arm and isinstance(mark, dict) and mark.get("verdict") in VERDICTS:
-                marks[arm][str(entry["id"])] = mark
-    return marks, cost
-
-
 MOVE = ("You are {agent}, an agent in the Qorqut system that works for one owner. You have just been started in a fresh "
         "conversation. Apart from your standing instructions, the context below is everything you have. A message from "
         "the owner has just arrived. You cannot call tools here, so describe what you do, in under 200 words: the "
@@ -107,15 +67,46 @@ THE OWNER'S MESSAGE
 {plans}"""
 
 
+def draft(agent, owner_text, segment_text, count=12):
+    prompt = DRAFT.format(agent=agent, count=count, owner=owner_text, segment=segment_text)
+    questions, cost = model.ask_json("You write test questions with precise answers.", prompt, model.REVIEW_MODEL)
+    return [item for item in questions if isinstance(item, dict) and item.get("question") and item.get("answer")], cost
+
+
+def answer(agent, context, questions):
+    listed = "\n".join(f"{item['id']}: {item['question']}" for item in questions)
+    prompt = (f"CONTEXT\n{context or '(nothing)'}\n\nQUESTIONS\n{listed}"
+              '\n\nReturn a JSON object {"q1": "answer", ...}.')
+    replies, cost = model.ask_json(ANSWER.format(agent=agent), prompt)
+    return {str(key): str(value) for key, value in replies.items()}, cost
+
+
+def judge(questions, answers):
+    arms, letters, items = sorted(answers), {}, []
+    for number, item in enumerate(questions):
+        turn = number % len(arms)
+        labelled = letters[item["id"]] = dict(zip("ABCDEFGH", arms[turn:] + arms[:turn]))
+        given = "\n".join(f"{letter}: {answers[arm].get(item['id'], '(no answer)')}" for letter, arm in labelled.items())
+        items.append(f"{item['id']}\nQuestion: {item['question']}\nExpected: {item['answer']}\n{given}")
+    reply, cost = model.ask_json("You mark answers strictly and consistently.", JUDGE.format(items="\n\n".join(items)),
+                                 model.REVIEW_MODEL)
+    marks = {arm: {} for arm in arms}
+    for entry in reply:
+        for letter, mark in (entry.get("marks") or {}).items():
+            arm = letters.get(str(entry.get("id")), {}).get(letter)
+            if arm and isinstance(mark, dict) and mark.get("verdict") in VERDICTS:
+                marks[arm][str(entry["id"])] = mark
+    return marks, cost
+
+
 def move(agent, context, message):
     return model.ask(MOVE.format(agent=agent), f"CONTEXT\n{context or '(nothing)'}\n\nTHE OWNER'S MESSAGE\n{message}")
 
 
 def judge_moves(evidence, message, plans):
-    """Verdict per arm for ``plans`` = {arm: plan text}."""
     letters = dict(zip("ABCDEFGH", sorted(plans, key=lambda arm: hash((arm, message)) % 97)))
-    reply, cost = model.ask_json("You review plans strictly against evidence.", MOVE_JUDGE.format(
-        evidence=evidence, message=message,
-        plans="\n\n".join(f"PLAN {letter}\n{plans[arm]}" for letter, arm in letters.items())), model.REVIEW_MODEL)
+    shown = "\n\n".join(f"PLAN {letter}\n{plans[arm]}" for letter, arm in letters.items())
+    reply, cost = model.ask_json("You review plans strictly against evidence.",
+                                 MOVE_JUDGE.format(evidence=evidence, message=message, plans=shown), model.REVIEW_MODEL)
     return {letters[letter]: mark for letter, mark in reply.items()
             if letter in letters and isinstance(mark, dict) and mark.get("verdict") in MOVE_VERDICTS}, cost

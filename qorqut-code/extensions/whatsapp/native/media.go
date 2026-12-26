@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,19 +20,11 @@ import (
 	"go.mau.fi/whatsmeow"
 )
 
-// Media files are opened only on request: nothing is downloaded when a message arrives. To open one later, the index
-// keeps, for each ordinary image, audio, video or document message, where WhatsApp stores the file, its media key and its
-// hashes. These details are private to this process: no read action returns them, nothing logs them, and the only thing
-// that leaves is the decrypted file on the read socket's /media route. A message that extract marks view-once or
-// ephemeral never gets a row.
 const (
-	maxMediaBytes = 25 * 1024 * 1024
-	// The encrypted file is a little larger than the file: up to 16 bytes of padding and a 10 byte check value.
-	maxEncryptedMediaBytes = maxMediaBytes + 64
-	mediaTimeout           = 60 * time.Second
+	maxMediaBytes = 25 << 20
+	mediaTimeout  = 60 * time.Second
 )
 
-// mediaKinds names the message kinds that carry a file, with the WhatsApp key type each one is encrypted under.
 var mediaKinds = map[string]whatsmeow.MediaType{
 	"image":    whatsmeow.MediaImage,
 	"audio":    whatsmeow.MediaAudio,
@@ -38,19 +32,24 @@ var mediaKinds = map[string]whatsmeow.MediaType{
 	"document": whatsmeow.MediaDocument,
 }
 
+// mediaDetails locates and decrypts one message's file; no answer or log may carry its path, key or hashes.
 type mediaDetails struct {
-	Kind          string
-	MimeType      string
-	FileLength    int64
-	FileName      string
-	Voice         bool
-	Seconds       int64
-	MediaType     string
-	DirectPath    string
-	MediaKey      []byte
-	FileEncSHA256 []byte
-	FileSHA256    []byte
+	Kind, MimeType                      string
+	FileLength                          int64
+	FileName                            string
+	Voice                               bool
+	Seconds                             int64
+	MediaType, DirectPath               string
+	MediaKey, FileEncSHA256, FileSHA256 []byte
 }
+
+// fields matches mediaColumns.
+func (d *mediaDetails) fields() []any {
+	return []any{&d.Kind, &d.MimeType, &d.FileLength, &d.FileName, &d.Voice, &d.Seconds, &d.MediaType, &d.DirectPath,
+		&d.MediaKey, &d.FileEncSHA256, &d.FileSHA256}
+}
+
+const mediaColumns = "kind,mime_type,file_length,file_name,voice,seconds,media_type,direct_path,media_key,file_enc_sha256,file_sha256"
 
 var mimePattern = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*(; ?[a-z0-9_-]+=[a-z0-9._+-]+)*$`)
 
@@ -61,91 +60,73 @@ func cleanMimeType(value string) string {
 	return value
 }
 
-// cleanFileName keeps a sender-chosen file name only as text: no control characters, valid UTF-8, at most 255 bytes.
+func isControlRune(r rune) bool { return r < 0x20 || r == 0x7f }
+
 func cleanFileName(value string) string {
 	if !utf8.ValidString(value) {
 		return ""
 	}
 	value = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if isControlRune(r) {
 			return -1
 		}
 		return r
 	}, value)
-	for len(value) > 255 {
-		_, size := utf8.DecodeLastRuneInString(value)
-		value = value[:len(value)-size]
+	end := len(value)
+	if end > 255 {
+		for end = 255; !utf8.RuneStart(value[end]); end-- {
+		}
 	}
-	return value
+	return value[:end]
 }
 
-// newMediaDetails returns what is needed to open one message's file, or nil when the message does not carry all of it
-// (such a message is later reported as opened before files could be opened).
 func newMediaDetails(kind string, file whatsmeow.DownloadableMessage, mime string, length uint64, name string, voice bool, seconds uint32) *mediaDetails {
 	mediaType, ok := mediaKinds[kind]
 	if !ok || file.GetDirectPath() == "" || len(file.GetMediaKey()) == 0 || len(file.GetFileEncSHA256()) == 0 || len(file.GetFileSHA256()) == 0 {
 		return nil
 	}
-	if length > math.MaxInt64 {
-		length = math.MaxInt64
-	}
-	return &mediaDetails{Kind: kind, MimeType: cleanMimeType(mime), FileLength: int64(length), FileName: cleanFileName(name), Voice: voice,
-		Seconds: int64(seconds), MediaType: string(mediaType), DirectPath: file.GetDirectPath(),
-		MediaKey:      append([]byte(nil), file.GetMediaKey()...),
-		FileEncSHA256: append([]byte(nil), file.GetFileEncSHA256()...),
-		FileSHA256:    append([]byte(nil), file.GetFileSHA256()...)}
+	return &mediaDetails{Kind: kind, MimeType: cleanMimeType(mime), FileLength: int64(min(length, math.MaxInt64)),
+		FileName: cleanFileName(name), Voice: voice, Seconds: int64(seconds), MediaType: string(mediaType),
+		DirectPath: file.GetDirectPath(), MediaKey: bytes.Clone(file.GetMediaKey()),
+		FileEncSHA256: bytes.Clone(file.GetFileEncSHA256()), FileSHA256: bytes.Clone(file.GetFileSHA256())}
 }
 
-// putMedia keeps the stored media row in step with the message row it belongs to. It runs in the same transaction as
-// put, after the message row is written. A message that is not active (deleted for everyone, or hidden because it is
-// view-once or ephemeral) has no row; an edit that carries no details leaves the earlier row in place.
+// putMedia runs in put's transaction. Only an active message keeps a row; an edit without details leaves it.
 func putMedia(ctx context.Context, tx *sql.Tx, m message) error {
 	var state string
-	if err := tx.QueryRowContext(ctx, "SELECT state FROM messages WHERE chat_id=? AND id=?", m.ChatID, m.ID).Scan(&state); err != nil {
-		return err
+	err := tx.QueryRowContext(ctx, "SELECT state FROM messages WHERE chat_id=? AND id=?", m.ChatID, m.ID).Scan(&state)
+	switch {
+	case err != nil:
+	case state != "active":
+		_, err = tx.ExecContext(ctx, "DELETE FROM media WHERE chat_id=? AND message_id=?", m.ChatID, m.ID)
+	case m.media != nil:
+		_, err = tx.ExecContext(ctx, "INSERT INTO media(chat_id,message_id,"+mediaColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(chat_id,message_id) DO UPDATE SET kind=excluded.kind,mime_type=excluded.mime_type,file_length=excluded.file_length,
+ file_name=excluded.file_name,voice=excluded.voice,seconds=excluded.seconds,media_type=excluded.media_type,
+ direct_path=excluded.direct_path,media_key=excluded.media_key,file_enc_sha256=excluded.file_enc_sha256,file_sha256=excluded.file_sha256`,
+			append([]any{m.ChatID, m.ID}, m.media.fields()...)...)
 	}
-	if state != "active" {
-		_, err := tx.ExecContext(ctx, "DELETE FROM media WHERE chat_id=? AND message_id=?", m.ChatID, m.ID)
-		return err
-	}
-	d := m.media
-	if d == nil {
-		return nil
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO media
- (chat_id,message_id,kind,mime_type,file_length,file_name,voice,seconds,media_type,direct_path,media_key,file_enc_sha256,file_sha256)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET
- kind=excluded.kind,mime_type=excluded.mime_type,file_length=excluded.file_length,file_name=excluded.file_name,
- voice=excluded.voice,seconds=excluded.seconds,media_type=excluded.media_type,direct_path=excluded.direct_path,
- media_key=excluded.media_key,file_enc_sha256=excluded.file_enc_sha256,file_sha256=excluded.file_sha256`,
-		m.ChatID, m.ID, d.Kind, d.MimeType, d.FileLength, d.FileName, d.Voice, d.Seconds, d.MediaType, d.DirectPath,
-		d.MediaKey, d.FileEncSHA256, d.FileSHA256)
 	return err
 }
 
-// mediaOf returns the stored kind and state of one message and its media details when it has any.
-func (s *index) mediaOf(ctx context.Context, chat, id string) (found bool, kind, state string, d *mediaDetails, err error) {
+func (s *index) mediaOf(ctx context.Context, chat string, id string) (found bool, kind string, state string, d *mediaDetails, err error) {
 	err = s.db.QueryRowContext(ctx, "SELECT kind,state FROM messages WHERE chat_id=? AND id=?", chat, id).Scan(&kind, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", nil, nil
 	}
-	if err != nil {
-		return false, "", "", nil, err
-	}
-	row := &mediaDetails{}
-	err = s.db.QueryRowContext(ctx, `SELECT kind,mime_type,file_length,file_name,voice,seconds,media_type,direct_path,media_key,
- file_enc_sha256,file_sha256 FROM media WHERE chat_id=? AND message_id=?`, chat, id).Scan(&row.Kind, &row.MimeType, &row.FileLength,
-		&row.FileName, &row.Voice, &row.Seconds, &row.MediaType, &row.DirectPath, &row.MediaKey, &row.FileEncSHA256, &row.FileSHA256)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, kind, state, nil, nil
+	if err == nil {
+		d = &mediaDetails{}
+		err = s.db.QueryRowContext(ctx, "SELECT "+mediaColumns+" FROM media WHERE chat_id=? AND message_id=?", chat, id).Scan(d.fields()...)
+		if errors.Is(err, sql.ErrNoRows) {
+			d, err = nil, nil
+		}
 	}
 	if err != nil {
 		return false, "", "", nil, err
 	}
-	return true, kind, state, row, nil
+	return true, kind, state, d, nil
 }
 
-// mediaDownloader is the part of the WhatsApp client that opens a stored file; tests replace it.
 type mediaDownloader interface {
 	IsConnected() bool
 	IsLoggedIn() bool
@@ -153,8 +134,6 @@ type mediaDownloader interface {
 		mediaType whatsmeow.MediaType, mmsType string, allowNoHash bool) ([]byte, error)
 }
 
-// Reasons /media gives for not returning a file. The body is always {"reason": ...}; no answer carries upstream text,
-// keys, paths or the chat.
 var mediaRefusals = map[string]int{
 	"invalid":     http.StatusBadRequest,
 	"not_found":   http.StatusNotFound,
@@ -168,20 +147,18 @@ var mediaRefusals = map[string]int{
 
 func refuseMedia(w http.ResponseWriter, reason string) {
 	w.Header().Set("Content-Type", "application/json")
-	// A HEAD answer has no body, so the reason is also a header.
-	w.Header().Set("X-WhatsApp-Reason", reason)
+	w.Header().Set("X-WhatsApp-Reason", reason) // a HEAD answer has no body
 	w.WriteHeader(mediaRefusals[reason])
 	json.NewEncoder(w).Encode(map[string]string{"reason": reason})
 }
 
-// mediaTarget makes every check that needs only the index: the message exists, is an ordinary and active media message,
-// has stored details and is not over the limit. A chat the owner hid or made send-only answers exactly like an unknown
-// chat. It returns the details, or the reason the file cannot be opened.
 func (r *receiver) mediaTarget(ctx context.Context, chat, id string) (*mediaDetails, string) {
+	// Hidden and send-only chats answer like unknown ones.
 	if r.mode(ctx, chat) != modeVisible {
 		return nil, "not_found"
 	}
 	found, kind, state, d, err := r.index.mediaOf(ctx, chat, id)
+	mediaType, isMedia := mediaKinds[kind]
 	switch {
 	case err != nil:
 		return nil, "unavailable"
@@ -189,9 +166,6 @@ func (r *receiver) mediaTarget(ctx context.Context, chat, id string) (*mediaDeta
 		return nil, "not_found"
 	case state == "omitted" || kind == "ephemeral_or_view_once":
 		return nil, "hidden"
-	}
-	mediaType, isMedia := mediaKinds[kind]
-	switch {
 	case state != "active" || !isMedia:
 		return nil, "no_media"
 	case d == nil || d.Kind != kind || d.MediaType != string(mediaType):
@@ -202,13 +176,8 @@ func (r *receiver) mediaTarget(ctx context.Context, chat, id string) (*mediaDeta
 	return d, ""
 }
 
-// setMediaHeaders describes the file: its type, its kind and, when there is one, its file name and voice-note flag.
 func setMediaHeaders(h http.Header, d *mediaDetails) {
-	if d.MimeType != "" {
-		h.Set("Content-Type", d.MimeType)
-	} else {
-		h.Set("Content-Type", "application/octet-stream")
-	}
+	h.Set("Content-Type", cmp.Or(d.MimeType, "application/octet-stream"))
 	h.Set("X-WhatsApp-Kind", d.Kind)
 	if d.FileName != "" {
 		h.Set("X-WhatsApp-File-Name", url.PathEscape(d.FileName))
@@ -218,15 +187,26 @@ func setMediaHeaders(h http.Header, d *mediaDetails) {
 	}
 }
 
-// serveMedia answers /media?chat_id=&id= on the read socket. GET returns the decrypted file of one message. HEAD makes
-// the same index checks and describes the file, with Content-Length the indexed file length when it is known, without
-// contacting WhatsApp or downloading: the host asks first, so it can reuse a file it already saved.
+func (r *receiver) download(ctx context.Context, d *mediaDetails) ([]byte, string) {
+	data, err := r.media.DownloadMediaWithPath(ctx, d.DirectPath, d.FileEncSHA256, d.FileSHA256, d.MediaKey, whatsmeow.MediaType(d.MediaType), "", false)
+	switch {
+	case errors.Is(err, errMediaTooLarge), err == nil && len(data) > maxMediaBytes:
+		return nil, "too_large"
+	case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404),
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
+		return nil, "gone"
+	case err != nil:
+		return nil, "unavailable"
+	}
+	return data, ""
+}
+
 func (r *receiver) serveMedia(w http.ResponseWriter, req *http.Request) {
-	// A download can outlast the server's ordinary write limit.
+	// A download may outlast the server's write limit.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(mediaTimeout + 20*time.Second))
 	q := req.URL.Query()
 	for key, values := range q {
-		if (key != "chat_id" && key != "id") || len(values) != 1 {
+		if key != "chat_id" && key != "id" || len(values) != 1 {
 			refuseMedia(w, "invalid")
 			return
 		}
@@ -239,49 +219,35 @@ func (r *receiver) serveMedia(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(req.Context(), mediaTimeout)
 	defer cancel()
 	d, reason := r.mediaTarget(ctx, chat, id)
+	head := req.Method == http.MethodHead
+	var data []byte
+	if reason == "" && !head {
+		if !isOnline(r.media) || !r.mediaMu.TryLock() {
+			reason = "unavailable"
+		} else {
+			defer r.mediaMu.Unlock() // held until the file is written out
+			data, reason = r.download(ctx, d)
+		}
+	}
 	if reason != "" {
 		refuseMedia(w, reason)
 		return
 	}
-	if req.Method == http.MethodHead {
-		setMediaHeaders(w.Header(), d)
-		if d.FileLength > 0 {
-			w.Header().Set("Content-Length", strconv.FormatInt(d.FileLength, 10))
-		}
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if r.media == nil || !r.media.IsConnected() || !r.media.IsLoggedIn() || !r.mediaMu.TryLock() {
-		refuseMedia(w, "unavailable")
-		return
-	}
-	defer r.mediaMu.Unlock()
-	data, err := r.media.DownloadMediaWithPath(ctx, d.DirectPath, d.FileEncSHA256, d.FileSHA256, d.MediaKey, whatsmeow.MediaType(d.MediaType), "", false)
-	switch {
-	case errors.Is(err, errMediaTooLarge):
-		refuseMedia(w, "too_large")
-		return
-	case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
-		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
-		refuseMedia(w, "gone")
-		return
-	case err != nil:
-		refuseMedia(w, "unavailable")
-		return
-	case len(data) > maxMediaBytes:
-		refuseMedia(w, "too_large")
-		return
-	}
 	setMediaHeaders(w.Header(), d)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	length := int64(len(data))
+	if head {
+		length = d.FileLength
+	}
+	if !head || length > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	}
 	w.WriteHeader(http.StatusOK)
 	w.Write(data)
 }
 
 var errMediaTooLarge = errors.New("media is larger than the download limit")
 
-// cappedTransport stops a media download that is larger than the limit, however large the sender claimed the file to
-// be: the whatsmeow download reads a whole answer into memory.
+// cappedTransport bounds downloads: whatsmeow reads a whole answer into memory, whatever size was claimed.
 type cappedTransport struct {
 	base  http.RoundTripper
 	limit int64
@@ -289,14 +255,14 @@ type cappedTransport struct {
 
 func (t cappedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	res, err := t.base.RoundTrip(req)
-	if err != nil {
+	switch {
+	case err != nil:
 		return nil, err
-	}
-	if res.ContentLength > t.limit {
+	case res.ContentLength > t.limit:
 		res.Body.Close()
 		return nil, errMediaTooLarge
 	}
-	res.Body = &cappedBody{ReadCloser: res.Body, left: t.limit}
+	res.Body = &cappedBody{res.Body, t.limit}
 	return res, nil
 }
 
@@ -307,13 +273,13 @@ type cappedBody struct {
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.left -= int64(n)
-	if b.left < 0 {
-		return n, errMediaTooLarge
+	if b.left -= int64(n); b.left < 0 {
+		err = errMediaTooLarge
 	}
 	return n, err
 }
 
 func cappedMediaClient() *http.Client {
-	return &http.Client{Transport: cappedTransport{base: http.DefaultTransport.(*http.Transport).Clone(), limit: maxEncryptedMediaBytes}}
+	// Encryption adds up to 16 bytes of padding and a 10 byte check value.
+	return &http.Client{Transport: cappedTransport{base: http.DefaultTransport.(*http.Transport).Clone(), limit: maxMediaBytes + 64}}
 }

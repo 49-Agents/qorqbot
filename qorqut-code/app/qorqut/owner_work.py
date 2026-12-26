@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 OPEN_TASKS = {'parent_id': None, 'snooze_filter': 'all', 'include_closed': False, 'limit': 100}
 SCRIPTS = {'kind': 'script'}
-# What is read of one scope today: the pages of the Tasks screen (AGWORK_MAX_PAGES), and those of ``Compatibility.collection``.
+# What is read of one scope today: the pages of the Tasks screen (readTasks in js/agent-work.js), and those of ``Compatibility.collection``.
 MOST_TASKS, MOST_SCRIPTS = 1000, 20000
 
 # Every table the rows and their access checks read, but ``change_sequences``, which moves with much else: ``version`` takes the

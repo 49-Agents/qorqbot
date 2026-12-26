@@ -1,11 +1,3 @@
-"""The HTTP requests this extension makes to treg, and nothing else.
-
-Reading the public catalog carries no key and nothing about the owner or the agent. A call and the account reads carry
-the owner's key in ``X-Treg-Token``. Redirects are never followed, so the key cannot be sent to another address. Every
-answer is read up to a fixed size."""
-
-from __future__ import annotations
-
 from dataclasses import dataclass
 import json
 from urllib.error import HTTPError
@@ -20,7 +12,7 @@ CATALOG_TIMEOUT = 10
 ACCOUNT_TIMEOUT = 15
 CALL_TIMEOUT = 100
 CATALOG_LIMIT = 4 * 1024 * 1024
-# The largest answer seen is DataForSEO's 9.9 MB list of places for the United States, which 8 MiB cut.
+# An answer can be close to 10 MB.
 CALL_LIMIT = 16 * 1024 * 1024
 CEILING_HEADER = "X-Treg-Route-Max-Cost"
 
@@ -41,23 +33,26 @@ class Answer:
     truncated: bool = False
 
     @property
-    def ok(self) -> bool:
+    def ok(self):
         return 200 <= self.status < 300
 
 
-def _unreachable():
-    return DomainError("operation_unavailable", "treg could not be reached. Try again in a moment.")
+def _compact(value):
+    return json.dumps(value, separators=(",", ":"))
 
 
-def send(method, path, *, query=None, body=None, headers=None, timeout=CATALOG_TIMEOUT, limit=CATALOG_LIMIT) -> Answer:
-    """One request to treg. A 4xx or 5xx is an Answer, not an exception; only a failed connection raises."""
-    url = BASE + path + ("?" + query if query else "")
-    data = None
+def _unavailable(message):
+    return DomainError("operation_unavailable", message + " Try again in a moment.")
+
+
+def send(method, path, *, query=None, body=None, headers=None, timeout=CATALOG_TIMEOUT, limit=CATALOG_LIMIT):
+    """A 4xx or 5xx is an Answer; only a failed connection raises."""
     sent = {"Accept": "application/json", "User-Agent": AGENT, **(headers or {})}
+    data = None
     if body is not None:
-        data = json.dumps(body, separators=(",", ":")).encode()
+        data = _compact(body).encode()
         sent["Content-Type"] = "application/json"
-    request = Request(url, data=data, headers=sent, method=method)
+    request = Request(BASE + path + ("?" + query if query else ""), data=data, headers=sent, method=method)
     try:
         try:
             response = _OPENER.open(request, timeout=timeout)
@@ -65,93 +60,94 @@ def send(method, path, *, query=None, body=None, headers=None, timeout=CATALOG_T
             response = error
         with response:
             raw = response.read(limit + 1)
-            status, received = response.status, {name.lower(): value for name, value in response.headers.items()}
+            status = response.status
+            received = {name.lower(): value for name, value in response.headers.items()}
     except (OSError, ValueError):
-        raise _unreachable() from None
+        raise _unavailable("treg could not be reached.") from None
     truncated = len(raw) > limit
-    text = raw[:limit].decode("utf-8", "replace")
-    parsed = text
+    parsed = raw[:limit].decode("utf-8", "replace")
     if not truncated:
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(parsed)
         except ValueError:
             pass
     return Answer(status, received, parsed, truncated)
 
 
-def query_string(params) -> str:
-    """A flat query string: a list repeats its key, true/false are spelled the way the wire spells them, a nested
-    object travels as JSON and an absent value is left out."""
+def query_string(params):
     pairs = []
     for name, value in (params or {}).items():
         for item in value if isinstance(value, list) else [value]:
-            if item is None:
-                continue
-            if isinstance(item, bool):
-                item = "true" if item else "false"
-            elif isinstance(item, (dict, list)):
-                item = json.dumps(item, separators=(",", ":"))
-            pairs.append((name, str(item)))
+            if isinstance(item, (bool, dict, list)):
+                item = _compact(item)
+            if item is not None:
+                pairs.append((name, str(item)))
     return urlencode(pairs)
 
 
 class TregClient:
-    """treg's catalog, call and account requests. ``send`` is replaceable in tests."""
-
     def __init__(self, send=send):
         self.send = send
 
-    # -- public catalog: no key -------------------------------------------------------------------------------------
-    def search(self, query, limit):
-        answer = self.send("GET", "/catalog/search", query=urlencode({"q": query, "limit": limit}))
-        if not answer.ok or not isinstance(answer.body, dict) or not isinstance(answer.body.get("results"), list):
-            raise DomainError("operation_unavailable", "treg's tool list could not be read. Try again in a moment.")
+    def _catalog(self, answer, part, kind):
+        if not (answer.ok and isinstance(answer.body, dict) and isinstance(answer.body.get(part), kind)):
+            raise _unavailable("treg's tool list could not be read.")
         return answer.body
 
+    def search(self, query, limit):
+        answer = self.send("GET", "/catalog/search", query=urlencode({"q": query, "limit": limit}))
+        return self._catalog(answer, "results", list)
+
     def tool(self, tool_id):
-        """The catalog entry of one tool, or None when treg has no tool with that id."""
         answer = self.send("GET", "/catalog/endpoints/" + quote(tool_id, safe=""))
         if answer.status == 404:
             return None
-        entry = answer.body.get("endpoint") if answer.ok and isinstance(answer.body, dict) else None
-        if not isinstance(entry, dict) or entry.get("id") != tool_id or not isinstance(entry.get("kind"), str):
-            raise DomainError("operation_unavailable", "treg's tool list could not be read. Try again in a moment.")
-        return answer.body
+        body = self._catalog(answer, "endpoint", dict)
+        entry = body["endpoint"]
+        if entry.get("id") != tool_id or not isinstance(entry.get("kind"), str):
+            raise _unavailable("treg's tool list could not be read.")
+        return body
 
-    # -- with the owner's key ---------------------------------------------------------------------------------------
-    def call(self, tool_id, method, params, *, key, ceiling_usd) -> Answer:
-        headers = {"X-Treg-Token": key, CEILING_HEADER: f"{ceiling_usd:.6f}".rstrip("0").rstrip(".")}
-        path = "/call/" + quote(tool_id, safe="")
+    def call(self, tool_id, method, params, *, key, ceiling_usd):
+        options = {"headers": {"X-Treg-Token": key, CEILING_HEADER: f"{ceiling_usd:.6f}".rstrip("0").rstrip(".")},
+                   "timeout": CALL_TIMEOUT, "limit": CALL_LIMIT}
         if method == "GET":
-            return self.send("GET", path, query=query_string(params), headers=headers, timeout=CALL_TIMEOUT, limit=CALL_LIMIT)
-        return self.send(method, path, body={} if params is None else params, headers=headers, timeout=CALL_TIMEOUT,
-                         limit=CALL_LIMIT)
+            options["query"] = query_string(params)
+        else:
+            options["body"] = {} if params is None else params
+        return self.send(method, "/call/" + quote(tool_id, safe=""), **options)
+
+    def _read(self, path, headers):
+        return self.send("GET", path, headers=headers, timeout=ACCOUNT_TIMEOUT)
+
+    def _signed_in(self, path, headers):
+        answer = self._read(path, headers)
+        if answer.status in (401, 403):
+            raise DomainError("invalid_key", "treg did not accept this key")
+        return answer
 
     def account(self, key):
-        """``{"org_id", "org"}`` of the team this key spends from. A refused key raises ``invalid_key``."""
         headers = {"X-Treg-Token": key}
-        me = self.send("GET", "/auth/me", headers=headers, timeout=ACCOUNT_TIMEOUT)
-        if me.status in (401, 403):
-            raise DomainError("invalid_key", "treg did not accept this key")
+        me = self._signed_in("/auth/me", headers)
         if me.ok and isinstance(me.body, dict) and me.body.get("org_id") is not None:
             return {"org_id": me.body["org_id"], "org": me.body.get("org")}
-        # A personal key names no team; treg lists the teams and marks the active one.
-        teams = self.send("GET", "/orgs", headers=headers, timeout=ACCOUNT_TIMEOUT)
-        if teams.status in (401, 403):
-            raise DomainError("invalid_key", "treg did not accept this key")
-        listed = [team for team in teams.body if isinstance(team, dict)] if teams.ok and isinstance(teams.body, list) else []
-        active = [team for team in listed if team.get("active")]
-        chosen = active[0] if active else (listed[0] if len(listed) == 1 else None)
-        if chosen is None or chosen.get("org_id") is None:
+        # A personal key names no team: take the active one, or the only one.
+        teams = self._signed_in("/orgs", headers)
+        listed = teams.body if teams.ok and isinstance(teams.body, list) else []
+        listed = [team for team in listed if isinstance(team, dict)]
+        active = [team for team in listed if team.get("active")] or (listed if len(listed) == 1 else [])
+        if not active or active[0].get("org_id") is None:
             raise DomainError("invalid_key", "This treg key does not name one team. Create a team key at treg and use that.")
-        return {"org_id": chosen["org_id"], "org": chosen.get("slug")}
+        return {"org_id": active[0]["org_id"], "org": active[0].get("slug")}
 
     def balance(self, key):
         account = self.account(key)
-        answer = self.send("GET", f"/orgs/{quote(str(account['org_id']), safe='')}/balance",
-                           headers={"X-Treg-Token": key, **({"X-Treg-Org": str(account["org"])} if account["org"] else {})},
-                           timeout=ACCOUNT_TIMEOUT)
+        headers = {"X-Treg-Token": key}
+        if account["org"]:
+            headers["X-Treg-Org"] = str(account["org"])
+        answer = self._read(f"/orgs/{quote(str(account['org_id']), safe='')}/balance", headers)
         if not answer.ok or not isinstance(answer.body, dict):
-            raise DomainError("operation_unavailable", "treg did not report the balance. Try again in a moment.")
+            raise _unavailable("treg did not report the balance.")
         micro = answer.body.get("balance_micro")
-        return {"balance_usd": round(micro / 1_000_000, 6) if isinstance(micro, (int, float)) and not isinstance(micro, bool) else None}
+        known = isinstance(micro, (int, float)) and not isinstance(micro, bool)
+        return {"balance_usd": round(micro / 1_000_000, 6) if known else None}

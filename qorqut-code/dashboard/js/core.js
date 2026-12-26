@@ -1,14 +1,15 @@
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const embeddedAgentPane = new URLSearchParams(location.search).has('agent-pane-embed');
-const ls = (k, v) => { try {
-  // Embedded page navigation must not replace the surrounding app's last route.
-  if (embeddedAgentPane && ['workspace-route', 'global-tab', 'tab', 'context-tab', 'tasks', 'tview'].includes(k)) k = 'agent-pane:' + k;
-  return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v);
-} catch (e) { return null; } };
+const ls = (k, v) => {
+  try {
+    // An embedded page must not replace the surrounding app's last route.
+    if (embeddedAgentPane && ['workspace-route', 'global-tab', 'tab', 'context-tab', 'tasks', 'tview'].includes(k)) k = 'agent-pane:' + k;
+    return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v);
+  } catch (_) { return null; }
+};
 const COLORS = { red: "#b5482b", amber: "#c8912a", green: "#4d6b53", teal: "#3f7f7a", blue: "#3d5a80", plum: "#7a4f7a", ink: "#f5f0e8" };
-// 24 lucide-style icons an agent can pick, keyed by kebab-case lucide name; each value is the
-// inner markup for a 24x24 stroke viewBox (paths/shapes only, no outer <svg>)
+// lucide-style icons an agent can pick; inner markup of a 24x24 stroke viewBox. Key order is the picker's order.
 const AICONS = {
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   mail: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
@@ -49,9 +50,6 @@ const AICONS = {
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
 };
 const aicon = (name, colorHex, sizePx) => `<svg class="ai" width="${sizePx}" height="${sizePx}" viewBox="0 0 24 24" fill="none" stroke="${colorHex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${AICONS[name]}</svg>`;
-// Qorqbot's original mascot geometry, reused from its dark SVG. Its face is white for every user,
-// with black eyes and mustache; role colors are presentation only and saved agent identity and
-// icon settings are untouched.
 const QORQBOT_AGENT_COLORS = {ordubashy:'#ffffff', 'learning-applier':'#9063c8'};
 const TINY_SPIRIT_PALETTE = ['#448bc6', '#4b9b75', '#ba7253', '#8e70b6', '#529697'];
 const TINY_SPIRIT_BODIES = [
@@ -65,33 +63,28 @@ function qorqbotSeedHash(key) {
   return hash;
 }
 function qorqbotAgentColor(m) {
-  const role=m?.role?.id || m?.role_id || m?.kind;
-  if(QORQBOT_AGENT_COLORS[role])return QORQBOT_AGENT_COLORS[role];
-  if(m?.seed == null && role!=='session' && role!=='global-worker')return null;
-  const key=m?.seed ?? m?.agent_id ?? m?.id ?? m?.principal_id ?? m?.display_name ?? m?.name ?? 'worker';
-  return TINY_SPIRIT_PALETTE[qorqbotSeedHash(key)%TINY_SPIRIT_PALETTE.length];
+  const role = m?.role?.id || m?.role_id || m?.kind, fixed = QORQBOT_AGENT_COLORS[role];
+  if (fixed) return fixed;
+  if (m?.seed == null && role !== 'session' && role !== 'global-worker') return null;
+  const key = m?.seed ?? m?.agent_id ?? m?.id ?? m?.principal_id ?? m?.display_name ?? m?.name ?? 'worker';
+  return TINY_SPIRIT_PALETTE[qorqbotSeedHash(key) % TINY_SPIRIT_PALETTE.length];
 }
-// The round silhouette and classic mustache, in the original face's coordinate space.
-const QORQBOT_BODIES = {
-  round: 'M31 86 C31 60 52 37 79 37 C106 36 129 59 130 86 C131 113 109 136 81 136 C54 137 31 115 31 86 Z'
-};
-const QORQBOT_MUSTACHES = {
-  classic: 'M91 101 C86 96 82 97 75 101 C64 107 54 103 53 90 C46 108 58 120 73 115 C82 113 88 108 91 105 C95 108 101 113 109 114 C123 117 134 106 127 89 C126 102 117 106 107 101 C100 97 96 96 91 101 Z'
-};
+const QORQBOT_BODIES = { round: 'M31 86 C31 60 52 37 79 37 C106 36 129 59 130 86 C131 113 109 136 81 136 C54 137 31 115 31 86 Z' };
+const QORQBOT_MUSTACHES = { classic: 'M91 101 C86 96 82 97 75 101 C64 107 54 103 53 90 C46 108 58 120 73 115 C82 113 88 108 91 105 C95 108 101 113 109 114 C123 117 134 106 127 89 C126 102 117 106 107 101 C100 97 96 96 91 101 Z' };
 function qorqbotAgentVariant(m) {
-  const role=m?.role?.id || m?.role_id || m?.kind;
-  if(role==='ordubashy')return {body:'round',mustache:'classic',eyeOffset:-10,featureColor:'#000'};
-  if(role==='learning-applier')return {body:'brain',mustache:'classic'};
-  return {body:'round',mustache:'classic'};
+  const role = m?.role?.id || m?.role_id || m?.kind, mustache = 'classic';
+  if (role === 'ordubashy') return {body: 'round', mustache, eyeOffset: -10, featureColor: '#000'};
+  return {body: role === 'learning-applier' ? 'brain' : 'round', mustache};
 }
-function qorqbotLearningGlyph(color,size) {
+function qorqbotLearningGlyph(color, size) {
+  const lens = x => `<g class="qorqbot-eye"><ellipse cx="${x}" cy="85" rx="4" ry="7"/></g>`;
   return `<svg class="ai qorqbot-agent" width="${size}" height="${size}" viewBox="25 30 110 112" aria-hidden="true" focusable="false">
     <path class="qorqbot-brain" fill="${color}" d="M80 45 C66 32 47 39 44 55 C27 56 24 76 35 87 C25 105 40 125 58 123 C67 136 82 134 86 124 C103 134 122 120 121 105 C138 94 132 73 119 67 C119 47 99 34 80 45 Z"/>
     <g fill="none" stroke="#dac4f4" stroke-opacity=".65" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M80 45 C74 53 82 60 78 66"/>
     </g>
     <g transform="rotate(-7 81 89)">
-      <g fill="#fff"><g class="qorqbot-eye"><ellipse cx="61" cy="85" rx="4" ry="7"/></g><g class="qorqbot-eye"><ellipse cx="103" cy="85" rx="4" ry="7"/></g></g>
+      <g fill="#fff">${lens(61)}${lens(103)}</g>
       <g class="qorqbot-glasses" fill="none" stroke="#30233f" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
         <rect x="44" y="72" width="34" height="28" rx="10"/><rect x="86" y="72" width="34" height="28" rx="10"/>
         <path d="M78 82 Q82 78 86 82 M37 77 L44 79 M120 79 L127 76"/>
@@ -99,9 +92,7 @@ function qorqbotLearningGlyph(color,size) {
     </g>
   </svg>`;
 }
-// The Watcher is Ordubashy's relative: a tall white ellipse with one of his eyes and his mustache, upright and centred.
-// The view box is wider than the other faces', so it is drawn a little smaller at the same size. The eye sits in the
-// shared blink group, so it blinks like every other face.
+// A wider view box than the other faces, so it draws a little smaller at the same size.
 function qorqbotWatcherGlyph(size) {
   return `<svg class="ai qorqbot-agent qorqbot-watcher" width="${size}" height="${size}" viewBox="15.5 20.5 129 131" aria-hidden="true" focusable="false">
     <ellipse cx="80" cy="86" rx="36" ry="51" fill="#fff"/>
@@ -111,115 +102,101 @@ function qorqbotWatcherGlyph(size) {
     </g>
   </svg>`;
 }
-function qorqbotAgentGlyph(color,size,variant={body:'round',mustache:'classic'}) {
-  if(variant.body==='brain')return qorqbotLearningGlyph(color,size);
+function qorqbotAgentGlyph(color, size, variant = {body: 'round', mustache: 'classic'}) {
+  const body = variant.body, mustache = variant.mustache;
+  if (body === 'brain') return qorqbotLearningGlyph(color, size);
+  const eye = (place, d) => `<g transform="translate(${place}) rotate(-12)"><g class="qorqbot-eye"><path d="${d}"/></g></g>`;
   return `<svg class="ai qorqbot-agent" width="${size}" height="${size}" viewBox="25 30 110 112" aria-hidden="true" focusable="false">
-    <path fill="${color}" d="${QORQBOT_BODIES[variant.body] || QORQBOT_BODIES.round}"/>
-    <g transform="${variant.body==='round' ? '' : 'translate(79 85) scale(.84) translate(-100 -79)'}">
+    <path fill="${color}" d="${QORQBOT_BODIES[body] || QORQBOT_BODIES.round}"/>
+    <g transform="${body === 'round' ? '' : 'translate(79 85) scale(.84) translate(-100 -79)'}">
     <g fill="#000" transform="translate(${variant.eyeOffset || 0} 0) rotate(-22 80 86)">
-      <g transform="translate(90 73) rotate(-12)"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g>
-      <g transform="translate(116.5 72) rotate(-12)"><g class="qorqbot-eye"><path d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g></g>
+      ${eye('90 73', 'M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z')}
+      ${eye('116.5 72', 'M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z')}
     </g>
-    <g fill="#000" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(${variant.mustache==='classic' ? .65 : .58}) translate(-91 -103)" d="${QORQBOT_MUSTACHES[variant.mustache] || QORQBOT_MUSTACHES.classic}"/></g>
+    <g fill="#000" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(${mustache === 'classic' ? .65 : .58}) translate(-91 -103)" d="${QORQBOT_MUSTACHES[mustache] || QORQBOT_MUSTACHES.classic}"/></g>
     </g>
   </svg>`;
 }
 function tinySpiritGlyph(meta, size = 18) {
   const color = qorqbotAgentColor(meta) || '#448bc6';
-  const key = meta?.seed ?? meta?.agent_id ?? meta?.id ?? '';
-  const body = TINY_SPIRIT_BODIES[qorqbotSeedHash(key) % TINY_SPIRIT_BODIES.length];
+  const body = TINY_SPIRIT_BODIES[qorqbotSeedHash(meta?.seed ?? meta?.agent_id ?? meta?.id) % TINY_SPIRIT_BODIES.length];
   const px = Number(size) || 18;
-  return `<svg class="ai qorqbot-agent qorqbot-spirit" width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">` +
-      `<g fill="${color}">${body}</g><g fill="#fff">` +
-      `<g class="qorqbot-eye"><ellipse cx="8.5" cy="12" rx="1.4" ry="2.6"/></g>` +
-      `<g class="qorqbot-eye"><ellipse cx="15.5" cy="12" rx="1.4" ry="2.6"/></g>` +
-      `</g></svg>`;
+  const eye = x => `<g class="qorqbot-eye"><ellipse cx="${x}" cy="12" rx="1.4" ry="2.6"/></g>`;
+  return `<svg class="ai qorqbot-agent qorqbot-spirit" width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">`
+    + `<g fill="${color}">${body}</g><g fill="#fff">${eye(8.5)}${eye(15.5)}</g></svg>`;
 }
 const agentRole = m => m?.role?.id || m?.role_id || m?.kind;
 const primaryAgent = m => ['ordubashy', 'learning-applier'].includes(agentRole(m));
 const agentGlyph = (m, size, seed) => {
-  // Profile presentation is authoritative; callers may carry only an ID or stale activity metadata.
+  // The saved profile wins over what the caller carries, which may be only an id or stale activity data.
   const saved = globalAgentProfile(m?.agent_id || m?.principal_id);
   m = {...m, ...m?.presentation, ...saved, ...(seed != null ? {seed} : null)};
-  const roleId = agentRole(m);
-  if (roleId === 'watcher') return qorqbotWatcherGlyph(size);
-  if (roleId === 'session' || roleId === 'global-worker' || (m?.seed != null && !QORQBOT_AGENT_COLORS[roleId])) {
-    return tinySpiritGlyph(m, size);
-  }
-  const mascotColor=qorqbotAgentColor(m);
-  if(mascotColor)return qorqbotAgentGlyph(mascotColor,size,qorqbotAgentVariant(m));
-  const icon = m?.icon || null;
-  return aicon(AICONS[icon] ? icon : 'bot', 'currentColor', size);
+  const role = agentRole(m), mascot = QORQBOT_AGENT_COLORS[role];
+  if (role === 'watcher') return qorqbotWatcherGlyph(size);
+  if (role === 'session' || role === 'global-worker' || (m.seed != null && !mascot)) return tinySpiritGlyph(m, size);
+  if (mascot) return qorqbotAgentGlyph(mascot, size, qorqbotAgentVariant(m));
+  return aicon(AICONS[m.icon || null] ? m.icon : 'bot', 'currentColor', size);
 };
 
-// Shared Global profiles also identify creators of project tasks. Cache the
-// directory, not names: different scopes may have agents with the same name.
+// Global profiles by id, also naming the creators of project tasks: names alone repeat across scopes.
 let globalAgentProfiles = [];
 let globalAgentProfilesRequest;
 function loadGlobalAgentProfiles() {
-  if (!globalAgentProfilesRequest) globalAgentProfilesRequest = uiReads.read('agent-roster', () => api('/root/agents')).then(response => {
-    const agents = coreData(response).agents;
+  globalAgentProfilesRequest ||= uiReads.read('agent-roster', () => api('/root/agents')).then(response => {
+    const {agents} = coreData(response);
     if (!Array.isArray(agents)) throw new Error('Global agent profiles unavailable');
-    globalAgentProfiles = agents;
-    return agents;
+    return globalAgentProfiles = agents;
   }).finally(() => { globalAgentProfilesRequest = null; });
   return globalAgentProfilesRequest;
 }
 function globalAgentProfile(id) {
-  if (!id) return null;
-  const agent = globalAgentProfiles.find(a => a.agent_id === id || a.principal_id === id);
+  const agent = id && globalAgentProfiles.find(a => a.agent_id === id || a.principal_id === id);
   return agent ? {...agent, ...agent.presentation} : null;
 }
 
-// An embedded pane keeps its route without history entries: stepping Back through them would reload the
-// framed app shell, which the server refuses to frame. Everywhere else this is a plain hash navigation.
+// An embedded pane adds no history entries: stepping back through them would reload the framed app shell.
 function routeTo(hash) {
   const target = hash.startsWith('#') ? hash : '#' + hash;
   if (!embeddedAgentPane) { location.hash = target; return; }
   if (location.hash === target) return;
   history.replaceState(null, '', location.pathname + location.search + target);
   window.dispatchEvent(new HashChangeEvent('hashchange'));
-  if (target.startsWith('#/global/context/')) agentWorkspaceReportParent({route: target.slice('#/global/context/'.length)});
+  const context = '#/global/context/';
+  if (target.startsWith(context)) agentWorkspaceReportParent({route: target.slice(context.length)});
 }
 
-// lazy: the render functions live in later script files
+// lazy: renderers come from scripts loaded after this one.
 function identityAvatar(kind, name, meta = {}, label = name, tooltip = false) {
-  const content = kind === 'agent' ? agentGlyph(meta, 14) : kind === 'person' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>' : esc(kind === 'founder' ? 'A' : kind === 'project' ? String(name || '·').charAt(0).toUpperCase() : '?');
+  const content = kind === 'agent' ? agentGlyph(meta, 14)
+    : kind === 'person' ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>'
+    : esc(kind === 'founder' ? 'A' : kind === 'project' ? String(name || '·').charAt(0).toUpperCase() : '?');
   return `<span class="identity-avatar identity-${kind}" role="img" ${tooltip ? `title="${esc(label || name)}"` : ''} aria-label="${esc(label || name || 'Unknown identity')}">${content}</span>`;
 }
 
-// Task/signoff scope identity: names for projects, one globe for Global.
+// Task/signoff scope identity: a project's name, or one globe for Global.
 function taskProjectLabel(name, global = false) {
   if (global) return '<span class="identity-avatar identity-global" role="img" aria-label="Global" title="Global"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg></span>';
-  const full = String(name || 'Unknown project'), chars = Array.from(full);
+  const full = String(name || 'Unknown project'), chars = [...full];
   const text = chars.length > 15 ? chars.slice(0, 14).join('') + '…' : full;
   return `<span class="project-label identity-project" title="${esc(full)}">${esc(text)}</span>`;
 }
 
-// Navigation glyphs shared by Tasks, Tables and the global page icons.
 const NAV_PROGRESS_ICON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6m-5 3h4M9 15c0-2-3-3-3-7a6 6 0 0 1 12 0c0 4-3 5-3 7H9Z"/></svg>';
 const NAV_SETTINGS_ICON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>';
 
-// A project opens on its Tasks; a saved tab that is not listed here falls back to Tasks.
 const TABS = { tasks: c => renderProjectTasks(c), context: c => renderContext(c),
-  progress: c => renderProjectProgress(c),
-  settings: c => renderSettings(c) };
+  progress: c => renderProjectProgress(c), settings: c => renderSettings(c) };
 let tab0 = ls("tab");
 const contextTab0 = {tables: "_tables"}[tab0];
 if (contextTab0) tab0 = "context";
 const state = { scope: "project", globalTab: "agents", project: null, projects: [], tab: TABS[tab0] ? tab0 : "tasks", ctx: contextTab0 || null };
-// Per-URL {etag, body} cache for GET reads (Stage 2 PR4): a matching
-// If-None-Match lets the server return 304 without redoing the read, so an
-// unchanged pane costs a small header round trip instead of a full body.
-// LRU-bounded (200 entries) and cleared on project switch (selectProject /
-// selectGlobal) -- a slot for a project the tab just left is never worth
-// keeping over room for the one it is entering.
+// url -> {etag, body} of GET reads, LRU; emptied on a change of project or scope.
 const ETAG_CACHE_MAX = 200;
 const etagCache = new Map();
-// Simultaneous ordinary GETs share the wire response, never mutable JSON.
-// Caller-specific options (especially cancellation) retain their own request.
+// Concurrent GETs without options share one wire response, never the parsed JSON.
 const apiReadFlights = new Map();
 let apiReadGeneration = 0;
+// Re-inserting keeps the Map in use order.
 function etagCacheTouch(key, entry) {
   etagCache.delete(key);
   etagCache.set(key, entry);
@@ -254,64 +231,63 @@ const API_READS = /\/operations\/\w+_(list|get|search|types|view|history|overvie
 // other write may change anything, but the size of a terminal is no data.
 const API_WRITES = [[/\/operations\/tasks_\w+$/, ['tasks', 'signoffs', 'timeline']], [/\/operations\/timeline_\w+$/, ['timeline']],
   [/\/operations\/schedules_\w+$/, ['jobs_routines', 'schedules']], [/\/agents\/[^/]+\/chat\/read$/, ['attention']]];
-// Cached bodies are served again on later hits; clone so repeat callers never share
-// mutable state with each other or with the object sitting in the cache.
-const cloneJson = x => (typeof structuredClone === "function" ? structuredClone(x) : JSON.parse(JSON.stringify(x)));
+const cloneJson = x => typeof structuredClone === "function" ? structuredClone(x) : JSON.parse(JSON.stringify(x));
 // A read may find its answer among the parts of the page's start (js/start.js), by its path or by the name of the `part`.
 const api = async (p, opt = {}, part = null) => {
   const url = "/api" + p;
-  const method = (opt.method || "GET").toUpperCase();
-  const cached = method === "GET" ? etagCache.get(url) : null;
+  const method = (opt.method || "GET").toUpperCase(), isGet = method === "GET";
+  const cached = isGet ? etagCache.get(url) : null;
   const generation = apiReadGeneration;
-  const writes = method !== "GET" && !API_READS.test(url) && !/\/resize$/.test(url), changes = writes ? API_WRITES.find(([name]) => name.test(url))?.[1] : null;
+  // A read older than clearEtagCache stores nothing.
+  const remember = entry => { if (generation === apiReadGeneration) etagCacheTouch(url, entry); };
+  const writes = !isGet && !API_READS.test(url) && !/\/resize$/.test(url), changes = writes ? API_WRITES.find(([name]) => name.test(url))?.[1] : null;
   if (writes) dataChanged(changes);
-  const requestOptions = cached ? { ...opt, headers: { ...(opt.headers || {}), "If-None-Match": cached.etag } } : opt;
+  const request = cached ? {...opt, headers: {...opt.headers, "If-None-Match": cached.etag}} : opt;
   const ask = async () => {
-    if (method !== 'GET' || Object.keys(opt).length) return fetch(url, requestOptions);
+    if (!isGet || Object.keys(opt).length) return fetch(url, request);
     let flight = apiReadFlights.get(url);
     if (!flight) {
-      flight = fetch(url, requestOptions);
-      apiReadFlights.set(url, flight);
+      apiReadFlights.set(url, flight = fetch(url, request));
       const clear = () => { if (apiReadFlights.get(url) === flight) apiReadFlights.delete(url); };
       flight.then(clear, clear);
     }
     return (await flight).clone();
   };
-  const plain = method === 'GET' && Object.keys(opt).every(name => name === 'signal' || name === 'cache');
+  const plain = isGet && Object.keys(opt).every(name => name === 'signal' || name === 'cache');
   let r;
   try {
     r = await ((part || plain) && typeof pageStart !== 'undefined' ? pageStart.read(part || p, ask) : ask());
     if (plain) opt.signal?.throwIfAborted();   // it may have waited for a part, which knows no signal
   } catch (error) {
-    if (error?.name !== 'TypeError') throw error;   // A caller's own abort or timeout keeps its meaning.
-    throw failureError('network_unavailable');
+    // Other errors are the caller's own abort or timeout.
+    throw error?.name === 'TypeError' ? failureError('network_unavailable') : error;
   } finally { if (writes) dataChanged(changes); }
   let body;
   if (cached && r.status === 304) {
-    if (generation === apiReadGeneration) etagCacheTouch(url, cached);
+    remember(cached);
+    // A copy: callers may mutate what they get.
     body = cloneJson(cached.body);
   } else {
     try { body = await r.json(); }
-    catch (error) {
-      if (error?.name !== 'SyntaxError') throw error;
-      throw failureError('invalid_response', r.status);
-    }
-    const etag = method === "GET" && r.ok && r.headers.get("etag");
-    if (etag && generation === apiReadGeneration) etagCacheTouch(url, { etag, body });
+    catch (error) { throw error?.name === 'SyntaxError' ? failureError('invalid_response', r.status) : error; }
+    const etag = isGet && r.ok && r.headers.get("etag");
+    if (etag) remember({etag, body});
   }
-  // Legacy views consume error text; core adapters still need the structured failure.
+  // `error` becomes the owner's sentence; the structured failure stays readable as `coreError`.
   if (body && typeof body === "object") {
-    Object.defineProperty(body, "httpStatus", { value: r.status, enumerable: false });
-    if (body.status === "error" && body.error && typeof body.error === "object") {
-      Object.defineProperty(body, "coreError", { value: body.error, enumerable: false });
-      body.error = explainFailure(body.error.code, body.error.message, r.status, body.error.details);
+    Object.defineProperty(body, "httpStatus", {value: r.status, enumerable: false});
+    const failure = body.error;
+    if (body.status === "error" && failure && typeof failure === "object") {
+      Object.defineProperty(body, "coreError", {value: failure, enumerable: false});
+      body.error = explainFailure(failure.code, failure.message, r.status, failure.details);
     }
   }
   return body;
 };
-// Whatever `options` holds goes to fetch as it is (a decision asks for keepalive, so closing the tab right after a click still delivers it).
+// `options` goes to fetch as it is (keepalive, signal).
 const post = (p, body, options = {}, part = null) => api(p, {...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, part);
-// ---- failure wording: what happened and what to do next, in the owner's language
+
+// ---- failure wording
 const FAILURE_RESTART = "If it keeps happening, restart Qorqbot.";
 const FAILURE_EXPLANATIONS = {
   network_unavailable: "Qorqbot isn't responding. Make sure it's still running on this computer, then try again.",
@@ -329,20 +305,21 @@ const FAILURE_EXPLANATIONS = {
 const FAILURE_CHANGED = "This changed after you opened it, possibly because an agent updated it. Refresh to see the latest version, then try again.";
 const FAILURE_INTERNAL = `Something went wrong inside Qorqbot, so this may not have finished. Refresh to check, then try again. ${FAILURE_RESTART}`;
 const FAILURE_UNKNOWN = `Qorqbot couldn't finish this. Refresh the page and try again. ${FAILURE_RESTART}`;
-// Server messages are written for many readers. Only those free of internal vocabulary reach the owner unchanged.
+// Server messages with internal vocabulary never reach the owner.
 const FAILURE_TECHNICAL = /\b[a-z]+_[a-z_]+\b|[a-z]+=|[\/\\][\w.-]+[\/\\]|traceback|exception|endpoint|principal|idempotency|schema|operator|operational|runtime|payload|failed to fetch/i;
-// A change refused while Qorqbot is paused. The server says when nothing was done for it (`nothing_done`); without that the
-// result is unknown, and the general text stays.
+// Refused while paused, and the server says nothing was done; otherwise the result is unknown.
 const refusedInPause = (code, details) => code === 'maintenance' && details?.nothing_done === true && pauseText(details.pause) !== null;
 function pauseText(pause) {
-  const part = `a part of it${pause?.part ? ` (${pause.part})` : ''}`;
-  if (!pause?.reason) return FAILURE_EXPLANATIONS.maintenance;
-  if (pause.reason === 'waiting') return `Qorqbot is paused because ${part} did not stop for a backup. Try again in a few minutes. If it stays like this, restart Qorqbot.`;
-  if (pause.reason === 'unwritable') return 'Qorqbot has been paused since the last backup. It could not write to its database. The disk may be full. Free some space. Changes open again by themselves.';
-  if (pause.reason === 'not_started') return `Qorqbot is paused because ${part} did not start again after a backup. Restart Qorqbot.`;
-  if (pause.reason === 'replaced') return 'Qorqbot is paused because its database file was replaced. Nothing was changed. Your latest changes may be lost. Copy what you can still read before you restart Qorqbot.';
-  if (pause.reason === 'closed') return 'Qorqbot has been paused since the last backup. Nothing was changed. Restart Qorqbot.';
-  return null;
+  const reason = pause?.reason, part = `a part of it${pause?.part ? ` (${pause.part})` : ''}`;
+  if (!reason) return FAILURE_EXPLANATIONS.maintenance;
+  const texts = {
+    waiting: `Qorqbot is paused because ${part} did not stop for a backup. Try again in a few minutes. If it stays like this, restart Qorqbot.`,
+    unwritable: 'Qorqbot has been paused since the last backup. It could not write to its database. The disk may be full. Free some space. Changes open again by themselves.',
+    not_started: `Qorqbot is paused because ${part} did not start again after a backup. Restart Qorqbot.`,
+    replaced: 'Qorqbot is paused because its database file was replaced. Nothing was changed. Your latest changes may be lost. Copy what you can still read before you restart Qorqbot.',
+    closed: 'Qorqbot has been paused since the last backup. Nothing was changed. Restart Qorqbot.',
+  };
+  return Object.hasOwn(texts, reason) ? texts[reason] : null;
 }
 function explainFailure(code, message, httpStatus, details) {
   const text = typeof message === "string" ? message.trim() : "";
@@ -355,90 +332,77 @@ function explainFailure(code, message, httpStatus, details) {
   return FAILURE_EXPLANATIONS[code] || FAILURE_UNKNOWN;
 }
 function failureError(code, httpStatus) {
-  const error = new Error(explainFailure(code, "", httpStatus));
-  error.code = code; error.details = {}; error.httpStatus = httpStatus;
-  return error;
+  return Object.assign(new Error(explainFailure(code, "", httpStatus)), {code, details: {}, httpStatus});
 }
 function newRequestId() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  // HTTP/Tailscale origins expose getRandomValues but not randomUUID.
+  // Plain HTTP origins (Tailscale) have getRandomValues only; this is a version 4 UUID.
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 15) | 64;
   bytes[8] = (bytes[8] & 63) | 128;
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  const hex = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
 }
 function coreData(result) {
-  if (!result || !["ok", "accepted"].includes(result.status) || result.error || !result.data) {
-    const source = result && (result.coreError || result.error);
-    const code = (source && source.code) || (typeof source === "string" && source ? "" : "invalid_response");
-    const error = new Error(explainFailure(code, typeof source === "string" ? source : source && source.message, result && result.httpStatus, source && source.details));
-    error.code = code || "invalid_response";
-    // The server's own sentence, before the vocabulary filter above: a few refusals are written for the owner by name (agent, client).
-    error.serverMessage = source && typeof source.message === "string" ? source.message.trim() : "";
-    error.details = (source && source.details) || {};
-    error.httpStatus = result && result.httpStatus;
-    throw error;
+  if (result && ["ok", "accepted"].includes(result.status) && !result.error && result.data) {
+    if (result.data.operational_timezone && typeof sjConfigure === 'function') sjConfigure(result.data);
+    return result.data;
   }
-  if (result.data.operational_timezone && typeof sjConfigure === 'function') sjConfigure(result.data);
-  return result.data;
+  const source = result?.coreError || result?.error, httpStatus = result && result.httpStatus;
+  const plain = typeof source === "string";
+  const code = source?.code || (plain && source ? "" : "invalid_response");
+  const error = new Error(explainFailure(code, plain ? source : source?.message, httpStatus, source?.details));
+  // serverMessage is unfiltered: some refusals name an agent or client and are written for the owner.
+  const serverMessage = typeof source?.message === "string" ? source.message.trim() : "";
+  Object.assign(error, {code: code || "invalid_response", serverMessage, details: source?.details || {}, httpStatus});
+  throw error;
 }
-// A read that fails because the caller lost access (or the source is gone) is terminal: cached content for it must not stay
-// visible. Everything else (network, 5xx, malformed response) is transient and keeps the last successful content.
+// A read that fails for lost access or a gone source must not leave cached content visible; other failures are transient.
 const accessLost = error => [401, 403].includes(error?.httpStatus) || ['forbidden', 'policy_denied', 'invalid_principal'].includes(error?.code);
 const sourceGone = error => error?.httpStatus === 404 || error?.code === 'not_found';
-// Feedback for a failed request: what could not be done, why, and what to do next. `load` picks the read wording.
 function uiFailure(error, {load = false} = {}) {
   const code = String(error?.code || '');
   if (code === 'signoff_required') return error.message;
   const reason = explainFailure(code, error?.message, error?.httpStatus, error?.details);
   if (reason === FAILURE_CHANGED) return reason;
-  const unconfirmed = !code || code === 'invalid_response' || code === 'network_unavailable' || (error?.httpStatus >= 500 && !refusedInPause(code, error.details));
+  const unconfirmed = ['', 'invalid_response', 'network_unavailable'].includes(code) || (error?.httpStatus >= 500 && !refusedInPause(code, error.details));
   return `${load ? "Couldn't load this." : unconfirmed ? "Couldn't confirm this." : "Couldn't save this."} ${reason}`;
 }
-// One shared owner-session read for every view that needs the caller's identity.
-// Until it lands, views assume the installation owner: the safe default, since
-// that keeps the owner's private channel and the read-only agent discussion.
+// One shared owner-session read. Until it lands, views assume the installation owner (the safe default).
 state.session = null;
 let sessionRequest = null;
 function loadSession(force = false) {
   if (!force && state.session) return Promise.resolve(state.session);
-  if (!sessionRequest) sessionRequest = api("/session")
-    .then(body => { state.session = coreData(body); if (typeof ownerTimezoneAdopt === 'function') ownerTimezoneAdopt(state.session); return state.session; })
+  sessionRequest ||= api("/session")
+    .then(body => {
+      state.session = coreData(body);
+      if (typeof ownerTimezoneAdopt === 'function') ownerTimezoneAdopt(state.session);
+      return state.session;
+    })
     .catch(() => null)
     .finally(() => { sessionRequest = null; });
   return sessionRequest;
 }
 const evUrl = p => "/api" + p;
-// ---------------------------------------------------------------- notifications
-// The corner cards: bottom-right, newest at the bottom, up to NOTE_MAX on screen, the rest wait in order. Each card goes after
-// NOTE_MS, including its exit animation; hover and focus never extend that. Its close button, or a click on it, takes it away early.
-// There are two kinds: an update card, `notify({text, update: true, sub?, icon?, actions?})`, and an urgent note, `urgent: true`
-// (a time-critical reminder, js/reminders.js). Any other note is dropped here, so no caller needs its own pop-up style.
-// The result of something the owner just did is not a note: js/feedback.js `say` shows it.
-// `actions` is a list of `{label, run}` shown as a Signoff action row under the text (the last one primary); a note with
-// actions stays until it is handled or closed. A `run` that rejects keeps the note and says why.
+// Corner cards, at most NOTE_MAX at once, each gone after NOTE_MS including its exit. Only two kinds are shown:
+// {update: true, text, sub?, icon?: trusted markup, actions?: [{label, run}]} and {urgent: true, ...}; results of the owner's own
+// actions go to say() instead. A note with actions stays; a rejected `run` keeps it. Reminders pass sub "Time-critical · due now".
 const NOTE_MAX = 3, NOTE_MS = 10000, NOTE_EXIT_MS = 260;
 const _notes = { queue: [], live: 0 };
 function notify(n) {
-  if (!n || !n.text || (n.update !== true && n.urgent !== true)) return;
+  if (!n?.text || (n.update !== true && n.urgent !== true)) return;
   _notes.queue.push(n);
   notePump();
 }
-// Every note is the same card: an icon, a bold heading and one grey line under it.
 // Text is escaped; the icons are fixed markup.
 const NOTE_BELL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg>';
 const NOTE_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>';
 function noteCardHTML(icon, heading, line) {
   return `<span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name" title="${esc(heading)}">${esc(heading)}</span>${line ? `<span class="reply-preview">${esc(line)}</span>` : ""}</span>`;
 }
-// A reminder: a bell, the reminder's text and one grey line ("Time-critical · due now"); the accessible label keeps the full text.
 const reminderToastHTML = n => noteCardHTML(NOTE_BELL, n.text, n.sub || "Reminder");
-// An update card: its text as the heading and `sub` under it. `icon` is trusted fixed markup.
 const plainToastHTML = n => noteCardHTML(n.icon || NOTE_INFO, n.text, n.sub || "");
-// The action row of a note: the same Signoff buttons as a chat card, on their own line under the text.
 const toastActionsHTML = actions => `<div class="toast-actions sg-body sg-chat"><div class="sg"><div class="sg-actions">${actions.map((a, i) => `<button type="button" class="${i === actions.length - 1 ? "sg-approve sg-primary-action" : "sg-reject"}" data-note-action="${i}">${esc(a.label)}</button>`).join("")}</div></div></div>`;
-// The close button on the right of every note; it only closes the note and never opens or changes anything.
 const TOAST_X = `<button type="button" class="toast-x" aria-label="Close notification"><svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg></button>`;
 const noteFailed = (error, fallback) => { if (typeof say === "function") say(error?.message || fallback, {error: true}); };
 function notePump() {
@@ -446,69 +410,80 @@ function notePump() {
   while (_notes.live < NOTE_MAX && _notes.queue.length) {
     const n = _notes.queue.shift(); _notes.live++;
     const el = document.createElement("div");
-    const actions = Array.isArray(n.actions) ? n.actions.filter(a => a && a.label && typeof a.run === "function") : [];
-    el.className = "toast in has-x reply-toast" + (n.reminder ? " reminder-toast" : " plain-toast") + (actions.length ? " has-actions" : "");
-    if (n.reminder) { el.setAttribute("aria-label", `Reminder: ${n.text}`); }
-    el.innerHTML = n.reminder ? reminderToastHTML(n) : plainToastHTML(n);
+    const actions = Array.isArray(n.actions) ? n.actions.filter(a => a?.label && typeof a.run === "function") : [];
+    el.className = `toast in has-x reply-toast ${n.reminder ? "reminder-toast" : "plain-toast"}${actions.length ? " has-actions" : ""}`;
+    if (n.reminder) el.setAttribute("aria-label", `Reminder: ${n.text}`);
+    el.innerHTML = (n.reminder ? reminderToastHTML : plainToastHTML)(n);
     el.innerHTML += TOAST_X + (actions.length ? toastActionsHTML(actions) : "");
     box.appendChild(el);
     requestAnimationFrame(() => requestAnimationFrame(() => el.classList.remove("in")));
-    let t, gone = false, dismissing = false;
-    const go = () => { if (gone) return; gone = true; clearTimeout(t); el.classList.add("out"); setTimeout(() => { el.remove(); _notes.live--; notePump(); }, NOTE_EXIT_MS); };
-    const activate=()=>{if(gone||acting)return;go();if(n.onClick)Promise.resolve().then(()=>n.onClick()).catch(error=>noteFailed(error,"Could not open this."));};
-    let acting = false;
-    const act = (index, button) => {
-      if (acting || gone) return; acting = true;
-      const buttons = [...(el.querySelectorAll?.("[data-note-action]") || [])]; buttons.forEach(b => { b.disabled = true; });
-      Promise.resolve().then(() => actions[index].run()).then(result => { if (result !== false) go(); })
-        .catch(error => noteFailed(error, "That did not work."))
-        .finally(() => { acting = false; buttons.forEach(b => { b.disabled = false; }); });
+    let timer, gone = false, acting = false, dismissing = false;
+    const go = () => {
+      if (gone) return;
+      gone = true; clearTimeout(timer); el.classList.add("out");
+      setTimeout(() => { el.remove(); _notes.live--; notePump(); }, NOTE_EXIT_MS);
+    };
+    const attempt = (work, fallback) => Promise.resolve().then(work).catch(error => noteFailed(error, fallback));
+    const activate = () => {
+      if (gone || acting) return;
+      go();
+      if (n.onClick) attempt(() => n.onClick(), "Could not open this.");
+    };
+    const act = async index => {
+      if (acting || gone) return;
+      acting = true;
+      const row = [...(el.querySelectorAll?.("[data-note-action]") || [])];
+      row.forEach(b => { b.disabled = true; });
+      await attempt(async () => { if (await actions[index].run() !== false) go(); }, "That did not work.");
+      acting = false;
+      row.forEach(b => { b.disabled = false; });
     };
     el.addEventListener("click", event => {
       if (event?.target?.closest?.(".toast-x")) { event.stopPropagation(); go(); return; }
       const button = event?.target?.closest?.("[data-note-action]");
-      if (button) { event.stopPropagation?.(); act(Number(button.dataset.noteAction), button); return; }
-      activate();
+      if (!button) return activate();
+      event.stopPropagation?.();
+      act(Number(button.dataset.noteAction));
     });
-    if (n.reminder && n.onDismiss) el.addEventListener("contextmenu", event => {
-      event.preventDefault(); if (gone || dismissing) return;
+    if (n.reminder && n.onDismiss) el.addEventListener("contextmenu", async event => {
+      event.preventDefault();
+      if (gone || dismissing) return;
       dismissing = true;
-      Promise.resolve().then(() => n.onDismiss()).then(go).catch(error => noteFailed(error, "Could not dismiss the reminder."))
-        .finally(() => { dismissing = false; });
+      await attempt(async () => { await n.onDismiss(); go(); }, "Could not dismiss the reminder.");
+      dismissing = false;
     });
-    if(n.onClick){el.tabIndex=0;el.setAttribute('role','button');el.addEventListener('keydown',event=>{if(event.target===el&&['Enter',' '].includes(event.key)){event.preventDefault();activate();}});}
-    if (!actions.length) t = setTimeout(go, NOTE_MS - NOTE_EXIT_MS);
+    if (n.onClick) {
+      el.tabIndex = 0;
+      el.setAttribute('role', 'button');
+      el.addEventListener('keydown', event => {
+        if (event.target === el && ['Enter', ' '].includes(event.key)) { event.preventDefault(); activate(); }
+      });
+    }
+    if (!actions.length) timer = setTimeout(go, NOTE_MS - NOTE_EXIT_MS);
   }
 }
 
 // ---------------------------------------------------------------- byte formatting
-// 204800 -> "200 KB" | 18874368 -> "18 MB" | 900 -> "900 B"
 function fmtBytes(n) {
   n = Number(n) || 0;
   if (n < 1024) return `${n} B`;
-  const f = x => (x < 10 ? x.toFixed(1).replace(/\.0$/, "") : String(Math.round(x)));
-  if (n < 1048576) return `${f(n / 1024)} KB`;
-  if (n < 1073741824) return `${f(n / 1048576)} MB`;
-  return `${f(n / 1073741824)} GB`;
+  const [value, unit] = n < 1048576 ? [n / 1024, 'KB'] : n < 1073741824 ? [n / 1048576, 'MB'] : [n / 1073741824, 'GB'];
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : Math.round(value)} ${unit}`;
 }
-// ---------------------------------------------------------------- modal
-// the upload glyph: the tasks panel's Uploads tab icon, and the leading icon on every upload button
 const ICO_UPLOAD = `<svg class="ico-upload" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>`;
 const SVG_X = `<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>`;
 const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2 4.8 8.5 9.5 3.5"/></svg>`;
 
 let _modal = null;
-// beforeClose (optional, async) can refuse a user-initiated close (X, Escape, backdrop); isDirty (optional) marks a dialog whose
-// unsaved work a replacing dialog must not discard, so the new one stacks above it instead.
+// beforeClose (may be async) can refuse a close by X, Escape or backdrop. A dialog opened while any open one reports isDirty()
+// stacks on top instead of replacing, so unsaved work is never discarded. title and body are trusted HTML.
 function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClose, stack = false, beforeClose, isDirty } = {}) {
-  // A replacing dialog stacks (rather than disposing anything) whenever any dialog in the open chain holds unsaved work, so a clean
-  // child can never authorize discarding a dirty ancestor.
-  const chainDirty = () => { for (let m = _modal; m; m = m.parent) if (m.el?.isConnected && m.isDirty?.()) return true; return false; };
-  const parent = stack || chainDirty() ? _modal : null;
+  const dirty = m => !!m && (!!(m.el?.isConnected && m.isDirty?.()) || dirty(m.parent));
+  const parent = stack || dirty(_modal) ? _modal : null;
   const returnFocus = document.activeElement;
   if (!parent) while (_modal) _modal.close();
-  const parentOverlay = parent?.el.closest('.overlay');
-  if (parentOverlay) {parentOverlay.inert = true;parent.el.setAttribute('aria-hidden','true');}
+  const below = parent?.el.closest('.overlay');
+  if (below) { below.inert = true; parent.el.setAttribute('aria-hidden', 'true'); }
   const ov = document.createElement("div");
   ov.className = "overlay";
   ov.innerHTML = `<div class="modal" style="width:${Number(width) || 520}px" role="dialog" aria-modal="true">
@@ -517,179 +492,191 @@ function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClo
     ${actions.length ? `<div class="mfoot"></div>` : ""}
   </div>`;
   const el = ov.firstElementChild;
-  let closed = false;
+  let closed = false, asking = false;
   const close = () => {
-    if (closed) return; closed = true;
+    if (closed) return;
+    closed = true;
     document.removeEventListener("keydown", onKey, true);
     ov.remove();
-    if (_modal && _modal.el === el) _modal = parent?.el.isConnected ? parent : null;
-    if (parentOverlay) {parentOverlay.inert = false;parent.el.removeAttribute('aria-hidden');}
-    // A Global task editor mounted inside this dialog tears down its record surface and conversation with it.
+    if (_modal?.el === el) _modal = parent?.el.isConnected ? parent : null;
+    if (below) { below.inert = false; parent.el.removeAttribute('aria-hidden'); }
     for (const node of el.querySelectorAll('*')) node._globalTasks?.dispose?.();
-    if (returnFocus && returnFocus !== document.body && returnFocus.isConnected && !returnFocus.closest?.('.overlay[inert]')) { try { returnFocus.focus({ preventScroll: true }); } catch (e) {} }
+    if (returnFocus && returnFocus !== document.body && returnFocus.isConnected && !returnFocus.closest?.('.overlay[inert]')) {
+      try { returnFocus.focus({ preventScroll: true }); } catch (_) {}
+    }
     onClose?.();
   };
-  // an open dropdown owns Escape (both listeners sit on document capture, so stopPropagation alone does not help)
-  let asking = false;
   const requestClose = async () => {
     if (!beforeClose) return close();
     if (asking) return;
     asking = true;
     try { if (await beforeClose()) close(); } finally { asking = false; }
   };
+  // An open dropdown owns Escape; both listen on document capture.
   const onKey = e => { if (e.key === "Escape" && !_menu && _modal?.el === el) { e.stopPropagation(); requestClose(); } };
   const foot = el.querySelector(".mfoot");
-  actions.forEach(a => {
+  for (const action of actions) {
     const b = document.createElement("button");
     b.type = "button";
-    // `quiet` draws a secondary choice (such as "Not now") as an outline next to the filled primary action.
-    b.className = a.primary ? "primary" : a.quiet ? "quiet" : "ghost";
-    if (a.icon) { b.innerHTML = a.icon; b.append(a.label || ""); } else { b.textContent = a.label || ""; }
-    b.onclick = () => { try { a.onClick && a.onClick(close, el); } catch (err) { console.error(err); } };
+    b.className = action.primary ? "primary" : action.quiet ? "quiet" : "ghost";
+    if (action.icon) { b.innerHTML = action.icon; b.append(action.label || ""); }
+    else b.textContent = action.label || "";
+    b.onclick = () => { try { action.onClick && action.onClick(close, el); } catch (err) { console.error(err); } };
     foot.appendChild(b);
-  });
+  }
   el.querySelector(".mx").onclick = requestClose;
   ov.onmousedown = e => { if (e.target === ov) requestClose(); };
   document.addEventListener("keydown", onKey, true);
   document.body.appendChild(ov);
   _modal = { el, close, isDirty, parent };
-  const f = el.querySelector("input, textarea, select, .selbtn");
-  if (f) try { f.focus(); } catch (e) {}
+  try { el.querySelector("input, textarea, select, .selbtn")?.focus(); } catch (_) {}
   if (onOpen) try { onOpen(el); } catch (e) { console.error(e); }
   return { el, close };
 }
 
-// ---------------------------------------------------------------- dropdown
 let _menu = null, _menuSequence = 0;
+// items: strings or {value, label, html (trusted), disabled}; one menu is open at a time.
 function dropdown(anchorEl, items, onPick, current, options = {}) {
-  if (_menu) _menu.close();
-  const list = (items || []).map(it => (typeof it === "string" ? { value: it, label: it } : it));
+  _menu?.close();
+  const list = (items || []).map(it => typeof it === "string" ? { value: it, label: it } : it);
   const m = document.createElement("div");
   m.id = `app-menu-${++_menuSequence}`;
   m.setAttribute("role", "listbox");
   m.className = "menu" + (options.className ? " " + options.className : "");
   if (options.width) m.style.width = options.width + "px";
+  const check = options.noCheck ? "" : `<span class="ck">${SVG_CHECK}</span>`;
   m.innerHTML = list.map((it, i) => `<div class="mi ${it.value === current ? "on" : ""}" data-i="${i}" id="${m.id}-${i}" role="option" aria-selected="${it.value === current}" aria-disabled="${!!it.disabled}">
-    ${options.noCheck ? "" : `<span class="ck">${SVG_CHECK}</span>`}<span class="lb">${it.html != null ? it.html : esc(it.label != null ? it.label : it.value)}</span></div>`).join("")
+    ${check}<span class="lb">${it.html ?? esc(it.label ?? it.value)}</span></div>`).join("")
     || `<div class="mi" style="opacity:.5;cursor:default">nothing</div>`;
   document.body.appendChild(m);
-  if (anchorEl && anchorEl.classList) anchorEl.classList.add("open");
+  anchorEl?.classList?.add("open");
 
   const r = anchorEl ? anchorEl.getBoundingClientRect() : { left: 20, right: 200, top: 20, bottom: 20, width: 180 };
   m.style.minWidth = Math.min(Math.max(r.width, 160), window.innerWidth - 24) + "px";
   const h = m.offsetHeight, w = m.offsetWidth;
-  let top = r.bottom + 6;
+  let top = r.bottom + 6, left = r.left;
   if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 6);
-  let left = r.left;
   if (left + w > window.innerWidth - 12) left = Math.max(12, window.innerWidth - w - 12);
-  m.style.top = top + "px"; m.style.left = left + "px";
+  Object.assign(m.style, {top: top + "px", left: left + "px"});
 
-  let hi = Math.max(0, list.findIndex(it => it.value === current));
+  let hi = Math.max(0, list.findIndex(it => it.value === current)), typed = '', typedAt = 0, closed = false;
   const rows = [...m.querySelectorAll(".mi[data-i]")];
-  if (anchorEl) anchorEl.setAttribute('aria-controls',m.id);
+  anchorEl?.setAttribute('aria-controls', m.id);
   const paint = () => {
-    rows.forEach((el, i) => el.classList.toggle("hi", i === hi));
-    if (anchorEl && rows[hi]) anchorEl.setAttribute('aria-activedescendant',rows[hi].id);
+    rows.forEach((row, i) => row.classList.toggle("hi", i === hi));
+    if (anchorEl && rows[hi]) anchorEl.setAttribute('aria-activedescendant', rows[hi].id);
   };
+  const move = i => { hi = i; paint(); rows[hi].scrollIntoView({ block: "nearest" }); };
   paint();
 
-  let closed = false;
   const close = () => {
-    if (closed) return; closed = true;
+    if (closed) return;
+    closed = true;
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("mousedown", onDown, true);
-    window.removeEventListener("resize", close); window.removeEventListener("scroll", onScroll, true);
-    if (anchorEl && anchorEl.classList) anchorEl.classList.remove("open");
-    m.remove(); if (_menu && _menu.el === m) _menu = null;
-    if (anchorEl) { anchorEl.removeAttribute('aria-controls'); anchorEl.removeAttribute('aria-activedescendant'); }
+    window.removeEventListener("resize", close);
+    window.removeEventListener("scroll", onScroll, true);
+    anchorEl?.classList?.remove("open");
+    m.remove();
+    if (_menu?.el === m) _menu = null;
+    anchorEl?.removeAttribute('aria-controls');
+    anchorEl?.removeAttribute('aria-activedescendant');
     if (options.onClose) options.onClose();
   };
-  const pick = i => { const it = list[i]; if (!it || it.disabled) return; close(); if (it && onPick) onPick(it.value, it); };
-  const nextEnabled = (index, direction) => {
-    for (let n=0;n<rows.length;n++) { index=(index+direction+rows.length)%rows.length; if (!list[index].disabled) return index; }
-    return Math.max(0,index);
+  const pick = i => { const it = list[i]; if (!it || it.disabled) return; close(); if (onPick) onPick(it.value, it); };
+  const nextEnabled = step => {
+    let index = hi;
+    for (let n = 0; n < rows.length; n++) {
+      index = (index + step + rows.length) % rows.length;
+      if (!list[index].disabled) return index;
+    }
+    return Math.max(0, index);
   };
-  let typed = '', typedAt = 0;
   const onKey = e => {
-    if (options.allowTyping && e.key.length === 1) return;
-    if (!rows.length) { if (['Escape','Tab'].includes(e.key)) close(); return; }
-    if (e.key === "Tab") { close(); return; }
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
-    else if (e.key === "ArrowDown") { e.preventDefault(); e.stopPropagation(); hi = nextEnabled(hi, 1); paint(); rows[hi].scrollIntoView({ block: "nearest" }); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); hi = nextEnabled(hi, -1); paint(); rows[hi].scrollIntoView({ block: "nearest" }); }
-    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); pick(hi); }
-    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault(); e.stopPropagation();
-      typed = (Date.now()-typedAt<700 ? typed : '') + e.key.toLowerCase(); typedAt=Date.now();
-      const match=list.findIndex(it=>!it.disabled && String(it.label ?? it.value).toLowerCase().startsWith(typed));
-      if(match>=0){hi=match;paint();rows[hi].scrollIntoView({block:'nearest'});}
+    const {key} = e, single = key.length === 1;
+    if (options.allowTyping && single) return;
+    if (!rows.length) { if (key === 'Escape' || key === 'Tab') close(); return; }
+    if (key === "Tab") return close();
+    const arrow = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+    const choose = key === "Enter" || key === " ";
+    const typing = single && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (!(key === "Escape" || arrow || choose || typing)) return;
+    e.preventDefault(); e.stopPropagation();
+    if (key === "Escape") close();
+    else if (arrow) move(nextEnabled(arrow));
+    else if (choose) pick(hi);
+    else {
+      // type-ahead, restarting after 700 ms of silence
+      typed = (Date.now() - typedAt < 700 ? typed : '') + key.toLowerCase();
+      typedAt = Date.now();
+      const match = list.findIndex(it => !it.disabled && String(it.label ?? it.value).toLowerCase().startsWith(typed));
+      if (match >= 0) move(match);
     }
   };
   const onScroll = e => { if (!m.contains(e.target)) close(); };
-  const onDown = e => { if (!m.contains(e.target) && e.target !== anchorEl && !(anchorEl && anchorEl.contains(e.target))) close(); };
-  rows.forEach((el, i) => { el.onclick = () => pick(i); el.onmouseenter = () => { if (!list[i].disabled) { hi = i; paint(); } }; });
+  const onDown = e => { if (!m.contains(e.target) && e.target !== anchorEl && !anchorEl?.contains(e.target)) close(); };
+  rows.forEach((row, i) => {
+    row.onclick = () => pick(i);
+    row.onmouseenter = () => { if (!list[i].disabled) { hi = i; paint(); } };
+  });
   document.addEventListener("keydown", onKey, true);
+  // Deferred so the press that opened the menu does not close it.
   setTimeout(() => { if (!closed) document.addEventListener("mousedown", onDown, true); }, 0);
-  window.addEventListener("resize", close); window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", close);
+  window.addEventListener("scroll", onScroll, true);
   _menu = { el: m, close };
   return { el: m, close };
 }
 
-// ---------------------------------------------------------------- tooltip
 let _tipEl = null, _tipT = null;
-function _tipHide() { clearTimeout(_tipT); if (_tipEl) { _tipEl.remove(); _tipEl = null; } }
+function _tipHide() { clearTimeout(_tipT); _tipEl?.remove(); _tipEl = null; }
+// The control whose hint stays silent (icon bars of embedded and navigation areas), else null.
 function _tipQuietControl(el) {
   const control = el?.closest?.('button,[role="button"],[role="tab"],a[aria-label],input[type="button"],input[type="submit"]');
-  // Table cell hints describe data, not an interface control. Prose and other
-  // non-control hints retain their existing behavior inside embedded screens.
   if (!control || control.classList.contains('data-cell')) return null;
   const quiet = control.closest('.agpad,[role="navigation"],[role="tablist"],.ttabs')
     || document.body?.classList.contains('agent-pane-embedded');
   return quiet && !_tipNames(control) ? control : null;
 }
-// Tabs and the Focus strip are icons, so a pointer resting on one is told its name. A touch screen has no pointer to rest.
 function _tipNames(control) {
   return !!control.closest?.('[role="tab"],.ttab,.attention-queue') && matchMedia('(hover: hover)').matches;
 }
+// htmlOrFn: trusted HTML or (el) => HTML; calling again replaces it.
 function tip(el, htmlOrFn) {
   if (!el) return;
   el._tipHtml = htmlOrFn;
   if (el._tipBound) return el;
   el._tipBound = true;
+  const place = () => {
+    if (!el.isConnected || !el.getClientRects().length) return;
+    const src = el._tipHtml;
+    let html;
+    try { html = typeof src === "function" ? src(el) : src; } catch (_) {}
+    if (html == null || html === "") return;
+    _tipHide();
+    const t = document.createElement("div");
+    t.className = "tip"; t.setAttribute("role", "tooltip"); t.innerHTML = html;
+    document.body.appendChild(t); _tipEl = t;
+    const r = el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight, gap = 8;
+    const beside = r.left > window.innerWidth * 0.6 && !_tipNames(el);
+    let left = beside ? r.left - w - gap : r.left, top = beside ? r.top : r.bottom + gap;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - gap);
+    left = Math.min(Math.max(8, left), window.innerWidth - w - 8);
+    top = Math.min(Math.max(8, top), window.innerHeight - h - 8);
+    Object.assign(t.style, {left: left + "px", top: top + "px"});
+  };
   const show = () => {
-    if (_tipQuietControl(el)) { _tipHide(); return; }
+    if (_tipQuietControl(el)) return _tipHide();
     clearTimeout(_tipT);
-    _tipT = setTimeout(() => {
-      // A control hidden by the click that was on it has no place to point at.
-      if (!el.isConnected || !el.getClientRects().length) return;
-      const src = el._tipHtml;
-      let html; try { html = typeof src === "function" ? src(el) : src; } catch (e) { html = ""; }
-      if (html == null || html === "") return;
-      _tipHide();
-      const t = document.createElement("div");
-      t.className = "tip"; t.setAttribute("role", "tooltip"); t.innerHTML = html;
-      document.body.appendChild(t); _tipEl = t;
-      const r = el.getBoundingClientRect(), w = t.offsetWidth, h = t.offsetHeight, gap = 8;
-      let left, top;
-      if (r.left > window.innerWidth * 0.6 && !_tipNames(el)) { left = r.left - w - gap; top = r.top; }
-      else { left = r.left; top = r.bottom + gap; }
-      if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - gap);
-      left = Math.min(Math.max(8, left), window.innerWidth - w - 8);
-      top = Math.min(Math.max(8, top), window.innerHeight - h - 8);
-      t.style.left = left + "px"; t.style.top = top + "px";
-    }, 120);
+    _tipT = setTimeout(() => place(), 120);
   };
   el._tipShow = show;
   el.addEventListener("mouseenter", show);
-  // A click focuses too; the name is for focus that came from the keyboard.
   el.addEventListener("focusin", () => { if (el.contains(document.activeElement) && document.activeElement.matches(":focus-visible")) show(); });
-  el.addEventListener("focusout", _tipHide);
-  el.addEventListener("mouseleave", _tipHide);
-  el.addEventListener("mousedown", _tipHide);
+  for (const type of ["focusout", "mouseleave", "mousedown"]) el.addEventListener(type, _tipHide);
   return el;
 }
 
-// ---------------------------------------------------------------- projects
 let workspaceNavigation = 0;
 async function loadProject({ preserveNavigation = false } = {}) {
   // Both reads start at once. The project read is awaited second, so its failure is held until then.
@@ -698,10 +685,11 @@ async function loadProject({ preserveNavigation = false } = {}) {
   await session;
   try {
     const projects = await read;
-    if (!Array.isArray(projects)) throw new Error(projects && projects.error || "Could not load projects.");
+    if (!Array.isArray(projects)) throw new Error(projects?.error || "Could not load projects.");
     state.projects = projects;
+    const find = slug => projects.find(b => b.slug === slug);
     if (preserveNavigation) {
-      if (state.project && !projects.some(b => b.slug === state.project)) await selectGlobal();
+      if (state.project && !find(state.project)) await selectGlobal();
       return;
     }
     // A link to an agent wins over the page saved from the last visit.
@@ -712,7 +700,7 @@ async function loadProject({ preserveNavigation = false } = {}) {
       location.hash = destination;
       selectGlobal(destination.split("/")[2]);
     } else if (!state.project) {
-      const project = state.projects.find(b => b.slug === destination.slice(1));
+      const project = find(destination.slice(1));
       if (project) selectProject(project.slug);
       else selectGlobal('agents');
     }
@@ -722,16 +710,16 @@ async function loadProject({ preserveNavigation = false } = {}) {
   }
 }
 async function selectProject(slug) {
-  // An embedded pane never changes the surrounding app's scope; the pane's Project management view takes the project.
   if (embeddedAgentPane) return window.parent.agentWorkspaceEscape?.({project: slug});
   if (typeof agentWorkspaceCanLeave === 'function' && !await agentWorkspaceCanLeave(_agpad)) return;
-  if(!await ntFlush())return;
-  const b = state.projects.find(x => x.slug === slug); if (!b) return;
+  if (!await ntFlush()) return;
+  if (!state.projects.some(x => x.slug === slug)) return;
   workspaceNavigation++;
-  // A project link that carries an agent parameter drops it and opens the project Tasks.
-  if(location.hash==='#'+slug && new URLSearchParams(location.search).has('agent')){
-    const url=new URL(location.href);url.searchParams.delete('agent');history.replaceState(null,'',url);
-    state.tab='tasks';
+  if (location.hash === '#' + slug && new URLSearchParams(location.search).has('agent')) {
+    const url = new URL(location.href);
+    url.searchParams.delete('agent');
+    history.replaceState(null, '', url);
+    state.tab = 'tasks';
   }
   state.scope = "project";
   state.project = slug;
@@ -745,42 +733,37 @@ const WORKSPACE_ORDER_KEY = 'workspace-project-order:v1';
 const workspaceProjectId = b => b.id || b.project_id || b.slug;
 function workspaceProjects() {
   let order;
-  try { order = JSON.parse(localStorage.getItem(WORKSPACE_ORDER_KEY) || '[]'); } catch (_) { order = []; }
-  if (!Array.isArray(order)) order = [];
-  const rank = new Map(order.map((id, i) => [id, i]));
-  return [...state.projects].sort((a, b) => (rank.get(workspaceProjectId(a)) ?? Infinity) - (rank.get(workspaceProjectId(b)) ?? Infinity));
+  try { order = JSON.parse(localStorage.getItem(WORKSPACE_ORDER_KEY) || '[]'); } catch (_) {}
+  const ranks = new Map((Array.isArray(order) ? order : []).map((id, i) => [id, i]));
+  const rank = b => ranks.get(workspaceProjectId(b)) ?? Infinity;
+  return [...state.projects].sort((a, b) => rank(a) - rank(b));
 }
-// Subprojects: a project names its parent (parent_id); lists nest each subproject under its parent, in the saved order.
 const workspaceProjectParent = b => b.parent_id && (state.projects || []).some(x => workspaceProjectId(x) === b.parent_id) ? b.parent_id : null;
-// [{project, depth}] in tree order: each project followed by its own subprojects, at any depth.
+// [{project, depth}] in tree order.
 function workspaceProjectTree(projects = workspaceProjects()) {
   const rows = [], seen = new Set();
   const visit = (parent, depth) => {
     for (const b of projects) {
-      if (workspaceProjectParent(b) !== parent || seen.has(workspaceProjectId(b)) || depth > 50) continue;
-      seen.add(workspaceProjectId(b));
+      const id = workspaceProjectId(b);
+      if (workspaceProjectParent(b) !== parent || seen.has(id) || depth > 50) continue;
+      seen.add(id);
       rows.push({project: b, depth});
-      visit(workspaceProjectId(b), depth + 1);
+      visit(id, depth + 1);
     }
   };
   visit(null, 0);
-  // A project whose parent could not be placed (a loop in damaged data) still shows, at the top level.
-  for (const b of projects) if (!seen.has(workspaceProjectId(b))) rows.push({project: b, depth: 0});
-  return rows;
+  return rows.concat(projects.filter(b => !seen.has(workspaceProjectId(b))).map(b => ({project: b, depth: 0})));
 }
-// The project's path from its root project, for pickers: "49 › Z".
 function workspaceProjectPath(b) {
   const names = [], seen = new Set();
-  for (let at = b; at && !seen.has(workspaceProjectId(at)) && names.length <= 50; ) {
+  for (let at = b; at && !seen.has(workspaceProjectId(at)) && names.length <= 50;) {
     seen.add(workspaceProjectId(at));
     names.unshift(at.name || at.slug);
     const parent = workspaceProjectParent(at);
-    at = parent ? state.projects.find(x => workspaceProjectId(x) === parent) : null;
+    at = parent && state.projects.find(x => workspaceProjectId(x) === parent);
   }
   return names.join(' › ');
 }
-// A picker's label for a project: its path for a subproject ("49 › Z"), else its name. A project not in the
-// directory keeps the name it came with.
 function workspaceProjectLabel(project) {
   const known = (state.projects || []).find(b => workspaceProjectId(b) === (project.id || project.project_id) || b.slug === project.slug);
   return known ? workspaceProjectPath(known) : project.name || project.slug;
@@ -788,16 +771,15 @@ function workspaceProjectLabel(project) {
 async function goTab(name) {
   if (typeof agentWorkspaceCanLeave === 'function' && !await agentWorkspaceCanLeave(_agpad)) return;
   if (state.scope === "global") return;
-  const contextPage = name === "tables" ? "_tables" : null;
-  if (contextPage) name = "context";
-  if (!Object.hasOwn(TABS, name)) return;
-  if (state.tab === name && !contextPage) return;
-  if (contextPage) state.ctx = contextPage;
+  const tables = name === "tables";
+  if (tables) name = "context";
+  if (!Object.hasOwn(TABS, name) || (state.tab === name && !tables)) return;
+  if (tables) state.ctx = "_tables";
   state.tab = name; ls("tab", state.tab);
   await renderTab();
 }
 
-// Only explicitly page-owned reads use this signal; writes and persistent drawer reads keep their lifecycle.
+// Page-owned reads only: leaving the page aborts them. Writes and drawer reads do not use this signal.
 let pageReads = new AbortController();
 const pageRead = (path, options = {}) => api(path, {...options, signal: options.signal || pageReads.signal});
 const pageReadPost = (path, body, signal = pageReads.signal) => post(path, body, {signal});
@@ -811,6 +793,5 @@ function renderTab() {
   if (typeof teardownTerm === "function") teardownTerm();
   if (typeof agentWorkspaceRenderEmbedded === 'function' && agentWorkspaceRenderEmbedded(c)) return;
   if (state.scope === "global") return renderGlobal(c);
-  if (!state.project) return;
-  return (TABS[state.tab] || TABS.tasks)(c);
+  if (state.project) return (TABS[state.tab] || TABS.tasks)(c);
 }

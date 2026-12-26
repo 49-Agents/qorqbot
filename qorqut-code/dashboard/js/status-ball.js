@@ -1,11 +1,10 @@
-// The status ball of a "-" line, used by the Journal's editor (js/lines-editor.js).
-// Only the rules and the markup live here; each editor keeps and saves its own states. Colours: css/status-ball.css.
-const NT_STATUS_ORDER = ["todo", "white", "in_progress", "done"];   // the left-click cycle
-const NT_STATUS_LABEL = { todo: "Open", white: "White", in_progress: "In progress", done: "Done", blocked: "Blocked", cancelled: "Cancelled" };
-const ntNextStatus = cur => { const i = NT_STATUS_ORDER.indexOf(cur); return i === -1 ? "todo" : NT_STATUS_ORDER[(i + 1) % NT_STATUS_ORDER.length]; };
-const ntToggleBlockedStatus = cur => cur === "blocked" ? "todo" : "blocked";   // the right-click toggle
-const ntStatusClosed = status => status === "done" || status === "cancelled";  // a closed line is struck through
+const NT_STATUS_ORDER = ["todo", "white", "in_progress", "done"];   // left-click cycle
+const NT_STATUS_LABEL = {todo: "Open", white: "White", in_progress: "In progress", done: "Done", blocked: "Blocked", cancelled: "Cancelled"};
+const ntNextStatus = cur => NT_STATUS_ORDER[(NT_STATUS_ORDER.indexOf(cur) + 1) % NT_STATUS_ORDER.length];
+const ntToggleBlockedStatus = cur => cur === "blocked" ? "todo" : "blocked";
+const ntStatusClosed = status => ["done", "cancelled"].includes(status);
 const ntIsTaskLine = raw => /^[ \t]*-/.test(raw || "");
-const ntBallAttr = value => String(value).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const ntBallAttr = value => String(value).replace(/[&<>"]/g, c => c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;");
 const ntBallLabel = status => `Status: ${NT_STATUS_LABEL[status] || status}. Click to change.`;
-const ntBallHtml = (status, i) => `<button type="button" class="ntball ntb-${ntBallAttr(status)}" data-i="${i}" aria-label="${ntBallAttr(ntBallLabel(status))}"><span class="ntdot"></span></button>`;
+const ntBallHtml = (status, i) =>
+  `<button type="button" class="ntball ntb-${ntBallAttr(status)}" data-i="${i}" aria-label="${ntBallAttr(ntBallLabel(status))}"><span class="ntdot"></span></button>`;

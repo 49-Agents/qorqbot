@@ -1,613 +1,690 @@
-// Full-page, relationship-first renderer for the Global Context route only.
-// The ordinary Context Map renderer remains the renderer for other graph views.
+// `graph` is only copied as Mermaid; what is shown comes from the model in opts.knowledgeGraph.
 function contextGlobalKnowledgeGraph(el, graph, opts) {
-  const model = opts.knowledgeGraph;
-  const abort = new AbortController();
-  const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: abort.signal });
+  const model = opts.knowledgeGraph, byId = model.byId, listeners = new AbortController();
+  const listen = (target, type, handler, options) => target.addEventListener(type, handler, {...options, signal: listeners.signal});
   let saved = {};
-  try { saved = JSON.parse(ls(opts.storageKey) || "{}") || {}; } catch (_) { /* invalid local view */ }
+  try { saved = JSON.parse(ls(opts.storageKey) || "{}") || {}; } catch (_) { /* a damaged saved view is ignored */ }
   const state = model.stateFrom(saved.state);
-  const byId = model.byId;
   let selected = byId.has(saved.selected) ? saved.selected : state.selectedId;
   state.selectedId = selected;
   const kinds = [...new Set(model.knowledge.map(node => node.kind))].sort();
-  let shownKinds = new Set(Array.isArray(state.shownKinds) ? state.shownKinds : kinds);
-  let width = 0, height = 0, frame = 0, saveTimer = 0, destroyed = false;
-  let nodes = [], renderedIds = new Set(), edges = [], visibleState = { objectIds: [], relationshipIds: [], includedOwners: [], overflowOwners: [], suspendedOwners: [] };
-  let searchMatches = [], searchOffset = 0, limitMessage = "", projectionNotice = "";
-  let suppressPointerClick = false, suppressPointerClickTimer = 0;
-  const clearPointerClickSuppression = () => { suppressPointerClick = false; clearTimeout(suppressPointerClickTimer); suppressPointerClickTimer = 0; };
-  const swallowSuppressedPointerClick = event => {
-    if (!suppressPointerClick || event.detail === 0) return false;
-    event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.(); clearPointerClickSuppression(); return true;
-  };
-  const camera = { k: 1, x: 0, y: 0 }, minZoom = .04, maxZoom = 4;
-  const labelFor = node => model.resultLabel(node);
-  const pageCapacityFor = (canvasWidth, canvasHeight) => canvasWidth < 480 || canvasHeight < 360 ? 4 : canvasWidth < 900 ? 8 : 12;
-  const neighborhoodLimitFor = (canvasWidth, canvasHeight) => canvasWidth < 480 || canvasHeight < 360 ? 16 : canvasWidth < 900 ? 32 : 48;
+  const shownKinds = new Set(Array.isArray(state.shownKinds) ? state.shownKinds : kinds);
 
-  let kindHtml = "";
-  kinds.forEach(kind => { kindHtml += '<label><input type="checkbox" data-kind="' + esc(kind) + '" ' + (shownKinds.has(kind) ? "checked" : "") + "><span>" + esc(globalContextGraphKindLabel(kind)) + "</span></label>"; });
+  const MIN_ZOOM = .04, MAX_ZOOM = 4, camera = {k: 1, x: 0, y: 0};   // screen = world * k + (x, y)
+  const clampZoom = k => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, k));
+  let width = 0, height = 0, frame = 0, saveTimer = 0, destroyed = false;
+  let nodes = [], edges = [], rendered = new Set();   // rendered: ids of the drawn nodes
+  let view = {objectIds: [], relationshipIds: [], includedOwners: [], overflowOwners: [], suspendedOwners: []};
+  let matches = [], offset = 0, limitMessage = "", projectionNotice = "";
+
+  const sizeTier = (w, h) => w < 480 || h < 360 ? 0 : w < 900 ? 1 : 2;
+  const canvasLimit = () => [16, 32, 48][sizeTier(width, height)];
+  const visible = from => model.visible(from, {shownKinds, maxOrdinaryNodes: canvasLimit()});
+  const page = ownerId => model.page(state, ownerId, shownKinds);
+  const copyState = () => JSON.parse(JSON.stringify(state));
+  const labelFor = node => model.resultLabel(node);
+  const kindName = globalContextGraphKindLabel;
+  const pointFor = node => ({x: Number(node.x) || 0, y: Number(node.y) || 0});
+  const btn = (attrs, content) => `<button type="button" ${attrs}>${content}</button>`;
+
+  const kindBoxes = kinds.map(kind => `<label><input type="checkbox" data-kind="${esc(kind)}" ${shownKinds.has(kind) ? "checked" : ""}><span>${esc(kindName(kind))}</span></label>`).join("");
   el.innerHTML = '<div class="ctxgraph global-context-knowledge-graph" aria-label="Global context graph">' +
-    '<div class="ctxgraph-bar"><span class="ctxgraph-caption">Context graph <small>' + esc(opts.caption) + '</small></span>' +
+    `<div class="ctxgraph-bar"><span class="ctxgraph-caption">Context graph <small>${esc(opts.caption)}</small></span>` +
     '<div class="ctxgraph-search"><input type="search" aria-label="Search loaded graph records" placeholder="Search loaded records…" autocomplete="off" aria-expanded="false" aria-controls="global-context-graph-results">' +
     '<div class="ctxgraph-results" id="global-context-graph-results" role="listbox" aria-label="Loaded graph search results" hidden></div></div>' +
-    '<button type="button" data-action="back" class="ctxgraph-back" aria-label="Back to previous focus" title="Back to previous focus" disabled>← Back</button>' +
-    '<button type="button" data-action="copy" class="ctxgraph-copy" title="Copy the recorded context graph as Mermaid" aria-label="Copy recorded context graph as Mermaid">' + SVG_MAPCOPY + '</button></div>' +
-    '<div class="ctxgraph-types" role="group" aria-label="Filter visible connection kinds">' + kindHtml + '</div>' +
+    btn('data-action="back" class="ctxgraph-back" aria-label="Back to previous focus" title="Back to previous focus" disabled', "← Back") +
+    btn('data-action="copy" class="ctxgraph-copy" title="Copy the recorded context graph as Mermaid" aria-label="Copy recorded context graph as Mermaid"', SVG_MAPCOPY) + "</div>" +
+    `<div class="ctxgraph-types" role="group" aria-label="Filter visible connection kinds">${kindBoxes}</div>` +
     '<div class="ctxgraph-neighborhood" role="group" aria-label="Connection paging">' +
     '<label for="global-context-page-owner">Connections of</label><select id="global-context-page-owner" data-page-owner aria-label="Choose connections to page"></select>' +
     '<span class="ctxgraph-page-range" data-page-range aria-live="polite"></span>' +
-    '<button type="button" data-page="-1" class="ctxgraph-control" aria-label="Previous connection page">‹</button>' +
-    '<button type="button" data-page="1" class="ctxgraph-control" aria-label="Next connection page">›</button></div>' +
+    btn('data-page="-1" class="ctxgraph-control" aria-label="Previous connection page"', "‹") +
+    btn('data-page="1" class="ctxgraph-control" aria-label="Next connection page"', "›") + "</div>" +
     '<div class="ctxgraph-canvas" tabindex="0" role="group" aria-label="Global context relationship graph. Drag nodes or the background to move the view; use plus, minus, arrow keys and Fit to navigate.">' +
     '<svg class="ctxgraph-network" role="group" aria-label="Recorded relationship lines; use Tab to select a visible connection"><g class="ctxgraph-edges"></g></svg><div class="ctxgraph-nodes"></div>' +
     '<div class="ctxgraph-empty-state" role="status" aria-live="polite" hidden></div>' +
-    '<div class="ctxgraph-zoom"><button type="button" data-action="out" aria-label="Zoom out">−</button><output aria-label="Zoom level">100%</output><button type="button" data-action="in" aria-label="Zoom in">+</button><button type="button" data-action="fit" title="Fit visible connections" aria-label="Fit visible connections">' + SVG_MAPFIT + '</button></div>' +
+    `<div class="ctxgraph-zoom">${btn('data-action="out" aria-label="Zoom out"', "−")}<output aria-label="Zoom level">100%</output>` +
+    btn('data-action="in" aria-label="Zoom in"', "+") + btn('data-action="fit" title="Fit visible connections" aria-label="Fit visible connections"', SVG_MAPFIT) + "</div>" +
     '<div class="ctxgraph-reader" aria-label="Selected canonical record" aria-live="polite" hidden></div></div>' +
     '<div class="ctxgraph-footer"><div class="ctxgraph-legend"><span><i class="ctxgraph-node-key"></i>Node</span><span><i class="ctxgraph-endpoint-key"></i>Endpoint not loaded</span><span><i class="ctxgraph-relationship-key"></i>Recorded relationship</span></div>' +
     '<span class="ctxgraph-count" aria-live="polite"></span></div><div class="ctxgraph-sr" role="status" aria-live="polite"></div></div>';
 
-  const root = el.querySelector(".ctxgraph"), canvas = root.querySelector(".ctxgraph-canvas"), svg = root.querySelector(".ctxgraph-network");
-  const layer = root.querySelector(".ctxgraph-nodes"), edgeLayer = root.querySelector(".ctxgraph-edges");
-  const reader = root.querySelector(".ctxgraph-reader"), search = root.querySelector(".ctxgraph-search input");
-  const results = root.querySelector(".ctxgraph-results"), status = root.querySelector(".ctxgraph-sr");
-  const countStatus = root.querySelector(".ctxgraph-count"), pageOwner = root.querySelector("[data-page-owner]"), pageRange = root.querySelector("[data-page-range]");
-  const emptyState = root.querySelector(".ctxgraph-empty-state");
+  const root = el.querySelector(".ctxgraph"), $ = selector => root.querySelector(selector);
+  const canvas = $(".ctxgraph-canvas"), svg = $(".ctxgraph-network"), layer = $(".ctxgraph-nodes"), edgeLayer = $(".ctxgraph-edges");
+  const reader = $(".ctxgraph-reader"), search = $(".ctxgraph-search input"), results = $(".ctxgraph-results"), status = $(".ctxgraph-sr");
+  const countStatus = $(".ctxgraph-count"), pageOwner = $("[data-page-owner]"), pageRange = $("[data-page-range]"), emptyState = $(".ctxgraph-empty-state");
+  const byData = (name, id) => layer.querySelector(`[data-${name}="${CSS.escape(id)}"]`);
 
   const save = () => {
     if (!opts.storageKey || !width || !height) return;
-    const centerX = (width / 2 - camera.x) / camera.k, centerY = (height / 2 - camera.y) / camera.k;
-    state.selectedId = selected; state.shownKinds = [...shownKinds];
-    try { ls(opts.storageKey, JSON.stringify({ state, selected, camera: { k: camera.k, cx: centerX, cy: centerY } })); }
-    catch (_) { /* private mode or quota: the graph remains interactive */ }
+    state.selectedId = selected;
+    state.shownKinds = [...shownKinds];
+    const centred = {k: camera.k, cx: (width / 2 - camera.x) / camera.k, cy: (height / 2 - camera.y) / camera.k};
+    try { ls(opts.storageKey, JSON.stringify({state, selected, camera: centred})); } catch (_) { /* private mode or full storage */ }
   };
   const persist = () => { clearTimeout(saveTimer); saveTimer = setTimeout(save, 250); };
   const schedule = () => { if (!destroyed && !frame) frame = requestAnimationFrame(() => { frame = 0; if (!destroyed) draw(); }); };
-  const page = ownerId => model.page(state, ownerId, shownKinds);
-  const canvasLimit = () => neighborhoodLimitFor(width, height);
-  const pointFor = node => ({ x: Number(node.x) || 0, y: Number(node.y) || 0 });
 
-  function layout(visible) {
-    const visibleObjects = visible.objectIds.map(id => byId.get(id));
-    const visibleObjectIds = new Set(visible.objectIds);
-    // A visible relationship has every endpoint among the visible objects: two of them, or the one node of a self relationship.
-    const visibleRelations = visible.relationshipIds.map(id => byId.get(id));
-    const adjacency = new Map(visibleObjects.map(node => [node.id, new Set()]));
-    visibleRelations.forEach(({ item: { endpoints } }) => {
-      endpoints.forEach(id => endpoints.forEach(other => { if (other !== id) adjacency.get(id).add(other); }));
-    });
-    const focusId = state.focusId;
-    const distance = new Map(), queue = [];
-    if (focusId && visibleObjectIds.has(focusId)) { distance.set(focusId, 0); queue.push(focusId); }
-    while (queue.length) {
-      const id = queue.shift();
-      [...adjacency.get(id)].sort().forEach(other => {
-        if (distance.has(other)) return;
-        distance.set(other, distance.get(id) + 1); queue.push(other);
-      });
+  // Focus at the origin, the rest on rings by link distance. Known positions are kept; new nodes take the widest gap.
+  function layout(objects, relations) {
+    const focusId = state.focusId, previous = state.positions, ids = new Set(view.objectIds);
+    const distance = new Map(ids.has(focusId) ? [[focusId, 0]] : []);
+    // a Map also iterates the entries added on the way, which makes this a breadth-first walk
+    for (const [id, steps] of distance) {
+      for (const other of model.neighborSets.get(id)) if (ids.has(other) && !distance.has(other)) distance.set(other, steps + 1);
     }
-    visibleObjects.forEach(node => { if (!distance.has(node.id)) distance.set(node.id, 1); });
-    const previous = state.positions;
-    const positions = new Map();
-    if (focusId && visibleObjectIds.has(focusId)) positions.set(focusId, { x: 0, y: 0 });
-    const groups = new Map();
-    visibleObjects.filter(node => node.id !== focusId).forEach(node => {
+    const rings = new Map(), positions = new Map(ids.has(focusId) ? [[focusId, {x: 0, y: 0}]] : []);
+    for (const node of objects) {
+      if (node.id === focusId) continue;
       const ring = distance.get(node.id) || 1;
-      if (!groups.has(ring)) groups.set(ring, []);
-      groups.get(ring).push(node);
-    });
-    const pageSize = state.pageSize || 12;
-    const baseRadius = pageSize === 4 ? 180 : pageSize === 8 ? 265 : 390;
-    for (const [ring, members] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
-      members.sort((a, b) => a.id.localeCompare(b.id));
-      const radius = baseRadius + Math.max(0, ring - 1) * 250;
-      const locked = members.filter(node => Number.isFinite(previous[node.id]?.x) && Number.isFinite(previous[node.id]?.y));
-      locked.forEach(node => positions.set(node.id, { x: previous[node.id].x, y: previous[node.id].y }));
-      const fresh = members.filter(node => !positions.has(node.id));
-      if (!fresh.length) continue;
-      const seed = (ctxGraphHash(focusId) % 360) * Math.PI / 180 + (ring - 1) * .31;
-      const slots = Math.max(12, members.length + fresh.length);
-      const occupied = locked.map(node => Math.atan2(previous[node.id].y, previous[node.id].x));
-      const chosen = [];
-      fresh.forEach(node => {
-        let best = null;
-        for (let index = 0; index < slots; index++) {
-          const angle = seed + index * Math.PI * 2 / slots;
-          const gap = [...occupied, ...chosen].reduce((min, prior) => {
-            const d = Math.abs(((angle - prior + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-            return Math.min(min, d);
-          }, Math.PI * 2);
-          if (!best || gap > best.gap) best = { angle, gap };
-        }
-        chosen.push(best.angle);
-        positions.set(node.id, { x: Math.cos(best.angle) * radius, y: Math.sin(best.angle) * radius });
-      });
+      if (!rings.has(ring)) rings.set(ring, []);
+      rings.get(ring).push(node);
     }
-    visibleObjects.forEach(node => { const position = positions.get(node.id); node.x = position.x; node.y = position.y; });
-    const visibleEdges = [], pairGroups = new Map(), selfSlots = new Map();
-    visibleRelations.forEach(rel => {
-      const endpoints = rel.item.endpoints;
-      if (!rel.selfLoop) {
-        const key = endpoints.slice().sort().join("\u0000");
-        if (!pairGroups.has(key)) pairGroups.set(key, []);
-        pairGroups.get(key).push(rel);
-      } else {
-        // A self relationship sits beside its one node; parallel self relationships step apart.
-        const at = positions.get(endpoints[0]), slot = selfSlots.get(endpoints[0]) || 0;
-        selfSlots.set(endpoints[0], slot + 1);
-        rel.x = at.x + 46 + slot * 24; rel.y = at.y - 46 - slot * 12;
+    const base = {4: 180, 8: 265}[state.pageSize] || 390;
+    const kept = node => Number.isFinite(previous[node.id]?.x) && Number.isFinite(previous[node.id]?.y);
+    for (const [ring, members] of [...rings].sort(([a], [b]) => a - b)) {
+      members.sort((a, b) => a.id.localeCompare(b.id));
+      const locked = members.filter(kept), added = members.filter(node => !kept(node)), radius = base + (ring - 1) * 250;
+      for (const {id} of locked) positions.set(id, {x: previous[id].x, y: previous[id].y});
+      if (!added.length) continue;
+      const seed = (ctxGraphHash(focusId) % 360) * Math.PI / 180 + (ring - 1) * .31;
+      const slots = Math.max(12, members.length + added.length);
+      const taken = locked.map(({id}) => Math.atan2(previous[id].y, previous[id].x));
+      for (const node of added) {
+        let best, widest = -1;
+        for (let slot = 0; slot < slots; slot++) {
+          const angle = seed + slot * Math.PI * 2 / slots;
+          const gap = Math.min(Math.PI * 2, ...taken.map(other => Math.abs(((angle - other + Math.PI * 3) % (Math.PI * 2)) - Math.PI)));
+          if (gap > widest) { best = angle; widest = gap; }
+        }
+        taken.push(best);
+        positions.set(node.id, {x: Math.cos(best) * radius, y: Math.sin(best) * radius});
       }
-    });
-    pairGroups.forEach(group => {
-      group.sort((a, b) => a.id.localeCompare(b.id));
-      group.forEach((rel, index) => { rel.offset = (index - (group.length - 1) / 2) * 20; });
-    });
-    const nextPositions = { ...previous };
-    visibleObjects.forEach(node => { if (node.id !== focusId) nextPositions[node.id] = pointFor(node); });
-    state.positions = nextPositions;
-    visibleRelations.forEach(rel => {
-      const [source, target] = rel.item.endpoints;
-      visibleEdges.push(rel.selfLoop ? { id: rel.id + ":" + source, relationshipId: rel.id, source: rel.id, target: source, direct: false }
-        : { id: rel.id + ":line", relationshipId: rel.id, source, target, offset: rel.offset, direct: true });
-    });
-    return { nodes: [...visibleObjects, ...visibleRelations.filter(rel => rel.selfLoop)], visibleEdges };
+    }
+    for (const node of objects) Object.assign(node, positions.get(node.id));
+    state.positions = {...previous, ...Object.fromEntries(objects.filter(node => node.id !== focusId).map(node => [node.id, pointFor(node)]))};
+    // A self relationship is a node beside its one end; parallel lines between a pair bend apart.
+    const pairs = new Map(), loops = new Map();
+    for (const rel of relations) {
+      const ends = rel.item.endpoints;
+      if (rel.selfLoop) {
+        const at = positions.get(ends[0]), slot = loops.get(ends[0]) || 0;
+        loops.set(ends[0], slot + 1);
+        rel.x = at.x + 46 + slot * 24;
+        rel.y = at.y - 46 - slot * 12;
+      } else {
+        const key = [...ends].sort().join("\0");
+        if (!pairs.has(key)) pairs.set(key, []);
+        pairs.get(key).push(rel);
+      }
+    }
+    for (const group of pairs.values()) {
+      group.sort((a, b) => a.id.localeCompare(b.id)).forEach((rel, index) => { rel.offset = (index - (group.length - 1) / 2) * 20; });
+    }
   }
 
+  const make = (tag, properties, decorative) => {
+    const element = Object.assign(document.createElement(tag), properties);
+    if (decorative) element.setAttribute("aria-hidden", "true");
+    return element;
+  };
   function makeEntry(node) {
-    const entry = document.createElement("div");
-    entry.className = "ctxgraph-node-entry";
+    const entry = make("div", {className: "ctxgraph-node-entry"});
     entry.dataset.nodeEntry = node.id;
-    const button = document.createElement("button");
-    button.type = "button"; button.className = "ctxgraph-node " + String(node.kind).replace(/[^a-zA-Z0-9_-]/g, "-");
-    button.dataset.node = node.id; button.setAttribute("aria-pressed", String(selected === node.id));
-    button.setAttribute("aria-label", labelFor(node) + ", " + globalContextGraphKindLabel(node.kind));
+    const button = make("button", {type: "button", className: "ctxgraph-node " + String(node.kind).replace(/[^a-zA-Z0-9_-]/g, "-")});
+    button.dataset.node = node.id;
+    button.setAttribute("aria-pressed", String(selected === node.id));
+    button.setAttribute("aria-label", `${labelFor(node)}, ${kindName(node.kind)}`);
     button.title = node.label;
-    const dot = document.createElement("span"); dot.className = "ctxgraph-dot"; dot.setAttribute("aria-hidden", "true"); button.append(dot);
+    button.append(make("span", {className: "ctxgraph-dot"}, true));
     entry.append(button);
-    const label = document.createElement("span"); label.className = "ctxgraph-node-label";
-    label.textContent = node.label; label.setAttribute("aria-hidden", "true");
-    entry.append(label); entry._label = label;
+    entry._label = make("span", {className: "ctxgraph-node-label", textContent: node.label}, true);
+    entry.append(entry._label);
     return entry;
   }
 
   function paintPageControls() {
-    const choices = [...new Set([state.focusId, ...visibleState.includedOwners].filter(id => model.knowledgeIds.has(id)))];
-    pageOwner.replaceChildren(...choices.map(id => {
-      const option = document.createElement("option"); option.value = id; option.textContent = byId.get(id).label; return option;
-    }));
-    const activeOwner = choices.includes(state.pageOwner) ? state.pageOwner : state.focusId;
-    pageOwner.value = activeOwner || "";
-    const info = activeOwner ? page(activeOwner) : { start: 0, end: 0, total: 0, previous: false, next: false };
-    pageRange.textContent = info.total ? (info.start + 1) + "–" + info.end + " of " + info.total : "No recorded connections";
-    const previousButton = root.querySelector('[data-page="-1"]'), nextButton = root.querySelector('[data-page="1"]');
-    previousButton.disabled = !info.previous; nextButton.disabled = !info.next;
-    const backButton = root.querySelector('[data-action="back"]'); backButton.disabled = !state.history.length;
+    const choices = [...new Set([state.focusId, ...view.includedOwners])].filter(id => model.knowledgeIds.has(id));
+    pageOwner.replaceChildren(...choices.map(id => Object.assign(document.createElement("option"), {value: id, textContent: byId.get(id).label})));
+    const owner = choices.includes(state.pageOwner) ? state.pageOwner : state.focusId;
+    pageOwner.value = owner || "";
+    const info = owner ? page(owner) : {total: 0};
+    pageRange.textContent = info.total ? `${info.start + 1}–${info.end} of ${info.total}` : "No recorded connections";
+    $('[data-page="-1"]').disabled = !info.previous;
+    $('[data-page="1"]').disabled = !info.next;
+    $('[data-action="back"]').disabled = !state.history.length;
   }
 
   function updateCount() {
-    const objectCount = visibleState.objectIds.length, relationCount = visibleState.relationshipIds.length;
-    countStatus.textContent = model.countLabel(objectCount, relationCount);
-    const overflow = visibleState.overflowOwners.length, suspended = visibleState.suspendedOwners.length;
-    let automaticCapacityMessage = "";
-    if (suspended && overflow) automaticCapacityMessage = suspended + " expanded neighborhood" + (suspended === 1 ? " is" : "s are") +
-      " temporarily hidden, and part of the current page is outside the visible-node limit. Use a larger view or change pages to explore.";
-    else if (suspended) automaticCapacityMessage = suspended + " expanded neighborhood" + (suspended === 1 ? " is" : "s are") +
-      " temporarily hidden at this size. Focus an object to explore it, or use a larger view.";
-    else if (overflow) automaticCapacityMessage = overflow + " expanded neighborhood" + (overflow === 1 ? " is" : "s are") +
-      " held outside the visible-node limit at this size. Focus an object, change pages, or collapse a neighborhood to explore it.";
-    const capacityMessage = projectionNotice || automaticCapacityMessage;
-    status.textContent = capacityMessage;
-    const focus = byId.get(state.focusId), allNeighbors = focus ? model.neighbors(focus.id) : [], shownNeighbors = focus ? model.neighbors(focus.id, shownKinds) : [];
-    const noFilteredFocusConnections = !!focus && allNeighbors.length > 0 && shownNeighbors.length === 0;
-    const isolatedFocus = !!focus && allNeighbors.length === 0;
-    const visibleNotice = capacityMessage || (noFilteredFocusConnections
-      ? "No connections under the active filters for " + focus.label + ". Change the filters or search all stored records."
-      : isolatedFocus ? "No stored eligible connections for " + focus.label + ". Search or browse the complete stored inventory." : "");
-    emptyState.hidden = !!visibleState.objectIds.length && !visibleNotice;
-    emptyState.dataset.placement = visibleNotice ? "notice" : "empty";
-    if (!visibleState.objectIds.length) emptyState.textContent = model.knowledge.length
-      ? "No eligible objects are available in this view. Search all stored records to open any canonical object or relationship."
-      : "No knowledge objects are available in the default graph. Search all stored records to open canonical sources and relationships.";
-    else if (visibleNotice) emptyState.textContent = visibleNotice;
-  }
-
-  function makeRenderedEdges(sourceEdges) {
-    edgeLayer.replaceChildren();
-    return sourceEdges.map(edge => {
-      const rel = byId.get(edge.relationshipId), attributes = { class: "ctxgraph-edge " + (edge.direct ? "recorded-line" : "membership"),
-        "data-edge": edge.id, "data-relationship": edge.relationshipId };
-      if (edge.direct) Object.assign(attributes, { tabindex: "0", role: "button",
-        "aria-label": "Recorded relationship " + rel.label + ". Select to read its canonical endpoints." });
-      const path = svgEl("path", attributes);
-      edgeLayer.append(path); return { ...edge, el: path };
-    });
+    const shown = view.objectIds.length, overflow = view.overflowOwners.length, suspended = view.suspendedOwners.length;
+    countStatus.textContent = model.countLabel(shown, view.relationshipIds.length);
+    const areas = n => `${n} expanded neighborhood${n === 1 ? " is" : "s are"}`;
+    let notice = projectionNotice || (
+      suspended && overflow ? `${areas(suspended)} temporarily hidden, and part of the current page is outside the visible-node limit. Use a larger view or change pages to explore.`
+      : suspended ? `${areas(suspended)} temporarily hidden at this size. Focus an object to explore it, or use a larger view.`
+      : overflow ? `${areas(overflow)} held outside the visible-node limit at this size. Focus an object, change pages, or collapse a neighborhood to explore it.`
+      : "");
+    status.textContent = notice;
+    const focus = byId.get(state.focusId);
+    if (!notice && focus) {
+      if (!model.neighbors(focus.id).length) notice = `No stored eligible connections for ${focus.label}. Search or browse the complete stored inventory.`;
+      else if (!model.neighbors(focus.id, shownKinds).length) notice = `No connections under the active filters for ${focus.label}. Change the filters or search all stored records.`;
+    }
+    emptyState.hidden = Boolean(shown) && !notice;
+    emptyState.dataset.placement = notice ? "notice" : "empty";
+    if (!shown) {
+      emptyState.textContent = model.knowledge.length
+        ? "No eligible objects are available in this view. Search all stored records to open any canonical object or relationship."
+        : "No knowledge objects are available in the default graph. Search all stored records to open canonical sources and relationships.";
+    } else if (notice) emptyState.textContent = notice;
   }
 
   function rebuild() {
     if (!width || !height) return;
-    visibleState = model.visible(state, { shownKinds, maxOrdinaryNodes: canvasLimit() });
-    const placement = layout(visibleState);
-    nodes = placement.nodes;
-    renderedIds = new Set(nodes.map(node => node.id));
+    view = visible(state);
+    const objects = view.objectIds.map(id => byId.get(id)), relations = view.relationshipIds.map(id => byId.get(id));
+    layout(objects, relations);
+    nodes = [...objects, ...relations.filter(rel => rel.selfLoop)];
+    rendered = new Set(nodes.map(node => node.id));
     layer.replaceChildren(...nodes.map(makeEntry));
-    edges = makeRenderedEdges(placement.visibleEdges);
-    paintPageControls(); updateCount(); draw();
+    edgeLayer.replaceChildren();
+    edges = relations.map(rel => {
+      const [first, second] = rel.item.endpoints, direct = !rel.selfLoop;
+      const path = svgEl("path", {class: `ctxgraph-edge ${direct ? "recorded-line" : "membership"}`,
+        "data-edge": `${rel.id}:${direct ? "line" : first}`, "data-relationship": rel.id,
+        ...(direct && {tabindex: "0", role: "button", "aria-label": `Recorded relationship ${rel.label}. Select to read its canonical endpoints.`})});
+      edgeLayer.append(path);
+      return {rel, direct, path, source: direct ? first : rel.id, target: direct ? second : first};
+    });
+    paintPageControls();
+    updateCount();
+    draw();
   }
 
+  // Focus, then selection, then best connected get first pick of a label side; the lowest penalty wins.
   function placeLabels() {
-    const canvasBox = canvas.getBoundingClientRect(), prior = [];
-    const rows = nodes.map(node => ({ node, entry: layer.querySelector('[data-node-entry="' + CSS.escape(node.id) + '"]') }))
-      .filter(row => row.entry?._label);
+    const bounds = canvas.getBoundingClientRect(), placed = [];
+    const rank = node => node.id === state.focusId ? 2 : node.id === selected ? 1 : 0;
     const degree = node => model.neighborSets.get(node.id)?.size || node.item.endpoints?.length || 0;
-    rows.sort((a, b) => (a.node.id === state.focusId ? -1 : b.node.id === state.focusId ? 1 :
-      selected === a.node.id ? -1 : selected === b.node.id ? 1 : degree(b.node) - degree(a.node) || a.node.id.localeCompare(b.node.id)));
+    const overlaps = (a, b) => a.left < b.right + 3 && a.right > b.left - 3 && a.top < b.bottom + 3 && a.bottom > b.top - 3;
+    const rows = nodes.map(node => ({node, entry: byData("node-entry", node.id)})).filter(row => row.entry?._label)
+      .sort(({node: a}, {node: b}) => rank(b) - rank(a) || degree(b) - degree(a) || a.id.localeCompare(b.id));
     const reserved = [...layer.querySelectorAll(".ctxgraph-node"), ...root.querySelectorAll(".ctxgraph-zoom button")]
-      .map(element => ({ entry: element.closest(".ctxgraph-node-entry"), box: element.getBoundingClientRect() }));
-    if (!reader.hidden) reserved.push({ entry: null, box: reader.getBoundingClientRect() });
-    const intersects = (a, b) => a.left < b.right + 3 && a.right > b.left - 3 && a.top < b.bottom + 3 && a.bottom > b.top - 3;
-    for (const { node, entry } of rows) {
+      .map(element => ({entry: element.closest(".ctxgraph-node-entry"), box: element.getBoundingClientRect()}));
+    if (!reader.hidden) reserved.push({entry: null, box: reader.getBoundingClientRect()});
+    for (const {node, entry} of rows) {
       const label = entry._label;
       label.style.visibility = "visible";
       if (node.kind === "relationship" && selected !== node.id && !entry.matches(":hover") && !entry.querySelector("button:focus")) {
-        label.style.visibility = "hidden"; continue;
+        label.style.visibility = "hidden";
+        continue;
       }
-      const directions = node.id === state.focusId ? ["top", "bottom", "right", "left"] : ["right", "left", "top", "bottom", "top-right", "bottom-right", "top-left", "bottom-left"];
-      let best = null;
-      directions.forEach(side => {
+      let best, lowest = Infinity;
+      for (const side of node.id === state.focusId ? ["top", "bottom", "right", "left"]
+        : ["right", "left", "top", "bottom", "top-right", "bottom-right", "top-left", "bottom-left"]) {
         label.dataset.side = side;
-        const box = label.getBoundingClientRect(); let score = 0;
-        if (box.left < canvasBox.left + 2 || box.right > canvasBox.right - 2 || box.top < canvasBox.top + 2 || box.bottom > canvasBox.bottom - 2) score += 50;
-        reserved.forEach(item => { if (item.entry !== entry && intersects(box, item.box)) score += 25; });
-        prior.forEach(boxOther => { if (intersects(box, boxOther)) score += 30; });
-        if (!best || score < best.score) best = { side, box, score };
-      });
-      label.dataset.side = best.side;
-      prior.push(label.getBoundingClientRect());
+        const box = label.getBoundingClientRect();
+        const outside = box.left < bounds.left + 2 || box.right > bounds.right - 2 || box.top < bounds.top + 2 || box.bottom > bounds.bottom - 2;
+        const score = (outside ? 50 : 0) + 25 * reserved.filter(item => item.entry !== entry && overlaps(box, item.box)).length
+          + 30 * placed.filter(other => overlaps(box, other)).length;
+        if (score < lowest) { best = side; lowest = score; }
+      }
+      label.dataset.side = best;
+      placed.push(label.getBoundingClientRect());
     }
   }
 
   function draw() {
     if (!width || !height) return;
-    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
-    nodes.forEach(node => {
-      node.sx = node.x * camera.k + camera.x; node.sy = node.y * camera.k + camera.y;
-      const entry = layer.querySelector('[data-node-entry="' + CSS.escape(node.id) + '"]');
-      if (!entry) return;
-      entry.style.left = node.sx + "px"; entry.style.top = node.sy + "px";
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    for (const node of nodes) {
+      node.sx = node.x * camera.k + camera.x;
+      node.sy = node.y * camera.k + camera.y;
+      const entry = byData("node-entry", node.id);
+      if (!entry) continue;
+      entry.style.left = `${node.sx}px`;
+      entry.style.top = `${node.sy}px`;
       const button = entry.querySelector("[data-node]");
-      button.classList.toggle("selected", selected === node.id); button.setAttribute("aria-pressed", String(selected === node.id));
-    });
-    edges.forEach(edge => {
-      const a = byId.get(edge.source), b = byId.get(edge.target), rel = byId.get(edge.relationshipId);
-      let d;
-      if (edge.direct) {
-        const dx = b.sx - a.sx, dy = b.sy - a.sy, length = Math.hypot(dx, dy) || 1;
-        const offset = edge.offset * camera.k, mx = (a.sx + b.sx) / 2 - dy / length * offset, my = (a.sy + b.sy) / 2 + dx / length * offset;
-        d = "M" + a.sx + " " + a.sy + " Q" + mx + " " + my + " " + b.sx + " " + b.sy;
-      } else d = "M" + rel.sx + " " + rel.sy + " L" + b.sx + " " + b.sy;
-      edge.el.setAttribute("d", d); edge.el.classList.toggle("hot", selected === rel.id || selected === a.id || selected === b.id);
-    });
+      button.classList.toggle("selected", selected === node.id);
+      button.setAttribute("aria-pressed", String(selected === node.id));
+    }
+    for (const {rel, direct, path, source, target} of edges) {
+      const a = byId.get(source), b = byId.get(target);
+      if (direct) {
+        const dx = b.sx - a.sx, dy = b.sy - a.sy, length = Math.hypot(dx, dy) || 1, bend = rel.offset * camera.k;
+        path.setAttribute("d", `M${a.sx} ${a.sy} Q${(a.sx + b.sx) / 2 - dy / length * bend} ${(a.sy + b.sy) / 2 + dx / length * bend} ${b.sx} ${b.sy}`);
+      } else path.setAttribute("d", `M${rel.sx} ${rel.sy} L${b.sx} ${b.sy}`);
+      path.classList.toggle("hot", selected === rel.id || selected === a.id || selected === b.id);
+    }
     placeLabels();
-    root.querySelector(".ctxgraph-zoom output").textContent = Math.round(camera.k * 100) + "%";
+    $(".ctxgraph-zoom output").textContent = `${Math.round(camera.k * 100)}%`;
   }
 
-  function relationListFor(node) {
-    return model.incident.get(node.id).map(id => byId.get(id))
+  const displayNote = text => `<p class="ctxgraph-display-note">${text}</p>`;
+  const limitNote = text => `<p class="ctxgraph-limit-note" role="status">${text}</p>`;
+  const summaryOf = item => item.summary ? `<p>${esc(item.summary)}</p>` : "";
+  const recordButton = (id, text) => btn(`class="quiet" data-select="${esc(id)}"`, esc(text));
+  const section = (title, body) => `<section class="ctxgraph-reader-section"><h4>${title}</h4>${body}</section>`;
+  const openButton = btn('class="ctxgraph-open" data-action="open"', "Open →");
+  const fillReader = (node, kind, noun, body, actions, rest = "") => {
+    reader.hidden = false;
+    reader.innerHTML = `<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">${kind}</div><h3>${esc(labelFor(node))}</h3></div>` +
+      btn(`data-action="clear" class="ctxgraph-reader-close" aria-label="Close ${noun} details"`, "×") +
+      `</div>${body}<div class="ctxgraph-reader-actions">${actions}</div>${rest}<div class="ctxgraph-reviews"></div>`;
+  };
+
+  function readObject(node) {
+    const {id, item} = node, inView = rendered.has(id), expanded = state.expanded.includes(id);
+    const linked = model.incident.get(id).map(rel => byId.get(rel))
       .sort((a, b) => String(a.label).localeCompare(String(b.label)) || a.id.localeCompare(b.id));
+    const cut = item.relationshipsTruncated || (Number.isSafeInteger(item.relationshipCount) && item.relationshipCount > linked.length);
+    const neighbors = model.neighbors(id, shownKinds).length;
+    const toggle = (expanded || inView) && neighbors && id !== state.focusId
+      ? btn(`class="ctxgraph-reader-action" data-action="${expanded ? "collapse" : "expand"}"`, `${expanded ? "Collapse" : "Expand"} connections · ${neighbors}`) : "";
+    fillReader(node, esc(kindName(node.kind)), "record",
+      (item.placeholder ? displayNote("More available. Open the record for details.") : "") +
+      (cut ? displayNote("More available. Open the record for the rest.") : "") + summaryOf(item) +
+      (inView ? "" : limitNote("This record is outside the current view. Use Focus here to open its connections.")) +
+      (limitMessage ? limitNote(esc(limitMessage)) : ""),
+      btn('class="ctxgraph-reader-action" data-action="focus"', "Focus here") + toggle + openButton +
+      `<span>${linked.length} relationship${linked.length === 1 ? "" : "s"}</span>`,
+      linked.length ? section("Relationships", linked.map(rel => `<div class="ctxgraph-related-record">${recordButton(rel.id, labelFor(rel))}</div>`).join(""))
+        : '<p class="ctxgraph-no-records">No relationships.</p>');
   }
-  function renderObjectReader(node) {
-    const item = node.item;
-    const connected = relationListFor(node);
-    const loadedAll = item.relationshipsTruncated || (Number.isSafeInteger(item.relationshipCount) && item.relationshipCount > connected.length);
-    const note = (item.placeholder ? '<p class="ctxgraph-display-note">More available. Open the record for details.</p>' : "") +
-      (loadedAll ? '<p class="ctxgraph-display-note">More available. Open the record for the rest.</p>' : "");
-    const summary = item.summary ? '<p>' + esc(item.summary) + '</p>' : "";
-    const neighbors = model.neighbors(node.id, shownKinds).length;
-    const isExpanded = state.expanded.includes(node.id);
-    const canChangeExpansion = isExpanded || renderedIds.has(node.id);
-    const expandButton = canChangeExpansion && neighbors && node.id !== state.focusId ? '<button type="button" class="ctxgraph-reader-action" data-action="' + (isExpanded ? "collapse" : "expand") + '">' +
-      (isExpanded ? "Collapse connections" : "Expand connections") + ' · ' + neighbors + '</button>' : "";
-    const outsideViewNote = !renderedIds.has(node.id)
-      ? '<p class="ctxgraph-limit-note" role="status">This record is outside the current view. Use Focus here to open its connections.</p>' : "";
-    const connectedHtml = connected.length ? '<section class="ctxgraph-reader-section"><h4>Relationships</h4>' + connected.map(rel =>
-      '<div class="ctxgraph-related-record"><button type="button" class="quiet" data-select="' + esc(rel.id) + '">' + esc(labelFor(rel)) + '</button></div>').join("") + '</section>' : '<p class="ctxgraph-no-records">No relationships.</p>';
-    reader.hidden = false;
-    reader.innerHTML = '<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">' + esc(globalContextGraphKindLabel(node.kind)) + '</div><h3>' + esc(labelFor(node)) + '</h3></div>' +
-      '<button type="button" data-action="clear" class="ctxgraph-reader-close" aria-label="Close record details">×</button></div>' + note + summary +
-      outsideViewNote + (limitMessage ? '<p class="ctxgraph-limit-note" role="status">' + esc(limitMessage) + '</p>' : "") +
-      '<div class="ctxgraph-reader-actions"><button type="button" class="ctxgraph-reader-action" data-action="focus">Focus here</button>' + expandButton + '<button type="button" class="ctxgraph-open" data-action="open">Open →</button>' +
-      '<span>' + connected.length + ' relationship' + (connected.length === 1 ? "" : "s") + '</span></div>' + connectedHtml + '<div class="ctxgraph-reviews"></div>';
+
+  function readRelationship(node) {
+    const {endpoints} = node.item, outside = endpoints.filter(id => !rendered.has(id)).length;
+    const rows = endpoints.map((id, index) => `<div class="ctxgraph-endpoint"><span>${index + 1}.</span>${recordButton(id, byId.get(id).label)}</div>`).join("");
+    fillReader(node, "Relationship", "relationship",
+      (node.selfLoop ? displayNote("Both ends are the same item.") : "") + summaryOf(node.item) +
+      section("Connects", rows + (outside ? `<small>${outside} endpoint${outside === 1 ? " is" : "s are"} outside the visible neighborhood.</small>` : "")),
+      openButton + `<span>${endpoints.length} end${endpoints.length === 1 ? "" : "s"}</span>`);
   }
-  function renderRelationshipReader(node) {
-    const item = node.item, endpoints = item.endpoints;
-    const endpointRows = endpoints.map((id, index) => '<div class="ctxgraph-endpoint"><span>' + (index + 1) + '.</span><button type="button" class="quiet" data-select="' + esc(id) + '">' +
-      esc(byId.get(id).label) + '</button></div>').join("");
-    const summary = item.summary ? '<p>' + esc(item.summary) + '</p>' : "";
-    const offCanvas = endpoints.filter(id => !renderedIds.has(id)).length;
-    reader.hidden = false;
-    reader.innerHTML = '<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">Relationship</div><h3>' + esc(labelFor(node)) + '</h3></div>' +
-      '<button type="button" data-action="clear" class="ctxgraph-reader-close" aria-label="Close relationship details">×</button></div>' +
-      (node.selfLoop ? '<p class="ctxgraph-display-note">Both ends are the same item.</p>' : "") + summary +
-      '<section class="ctxgraph-reader-section"><h4>Connects</h4>' + endpointRows +
-      (offCanvas ? '<small>' + offCanvas + ' endpoint' + (offCanvas === 1 ? " is" : "s are") + ' outside the visible neighborhood.</small>' : "") + '</section>' +
-      '<div class="ctxgraph-reader-actions"><button type="button" class="ctxgraph-open" data-action="open">Open →</button>' +
-      '<span>' + endpoints.length + ' end' + (endpoints.length === 1 ? "" : "s") + '</span></div><div class="ctxgraph-reviews"></div>';
-  }
+
   function showReader() {
-    if (!selected || !byId.has(selected)) { reader.hidden = true; reader.replaceChildren(); schedule(); return; }
-    const node = byId.get(selected);
-    if (node.kind === "relationship") renderRelationshipReader(node); else renderObjectReader(node);
+    const node = selected && byId.get(selected);
+    if (!node) {
+      reader.hidden = true;
+      reader.replaceChildren();
+      schedule();
+      return;
+    }
+    (node.kind === "relationship" ? readRelationship : readObject)(node);
     status.textContent = node.label;
     draw();
   }
 
-  function select(id, { reveal = false } = {}) {
+  // `reading`: false leaves a closed reader alone, which would otherwise ask for a frame.
+  const redraw = (reading = selected) => {
+    limitMessage = projectionNotice = "";
+    rebuild();
+    if (reading) showReader();
+  };
+  const commit = reading => {
+    redraw(reading);
+    persist();
+  };
+  // Takes over a draft state unless it would show more nodes than the canvas holds.
+  const adopt = (draft, refusal) => {
+    const next = visible(draft);
+    if (next.overflowOwners.length || next.objectIds.length > canvasLimit()) {
+      limitMessage = projectionNotice = refusal;
+      updateCount();
+      if (selected) showReader();
+    } else {
+      Object.assign(state, draft);
+      commit();
+    }
+  };
+
+  function select(id) {
     selected = byId.has(id) ? id : null;
-    state.selectedId = selected; limitMessage = ""; projectionNotice = "";
-    if (selected && reveal) model.reveal(state, selected, shownKinds);
-    rebuild(); showReader();
-    if (!selected) { status.textContent = "Record selection cleared"; canvas.focus({ preventScroll: true }); }
+    state.selectedId = selected;
+    if (selected) model.reveal(state, selected, shownKinds);
+    redraw(true);
+    if (!selected) {
+      status.textContent = "Record selection cleared";
+      canvas.focus({preventScroll: true});
+    }
     persist();
   }
 
   function centerOnFocus() {
     const node = byId.get(state.focusId);
     if (!node || !Number.isFinite(node.x)) return;
-    camera.x = width / 2 - node.x * camera.k; camera.y = height / 2 - node.y * camera.k; schedule();
+    camera.x = width / 2 - node.x * camera.k;
+    camera.y = height / 2 - node.y * camera.k;
+    schedule();
   }
+
+  function showFocus(id) {
+    selected = state.selectedId = id;
+    redraw(true);
+    centerOnFocus();
+    persist();
+  }
+
   function focusHere(id) {
     if (!model.setFocus(state, id)) return;
-    selected = id; state.selectedId = id; limitMessage = ""; projectionNotice = "";
-    rebuild(); showReader(); centerOnFocus(); persist();
-    requestAnimationFrame(() => layer.querySelector('[data-node="' + CSS.escape(id) + '"]')?.focus({ preventScroll: true }));
+    showFocus(id);
+    requestAnimationFrame(() => byData("node", id)?.focus({preventScroll: true}));
   }
+
   function backFocus() {
-    let prior = null;
-    while (state.history.length && !prior) { const candidate = state.history.pop(); if (model.knowledgeIds.has(candidate)) prior = candidate; }
+    let prior;
+    while (!prior && state.history.length) {
+      const id = state.history.pop();
+      if (model.knowledgeIds.has(id)) prior = id;
+    }
     if (!prior) return;
-    state.focusId = prior; state.pageOwner = prior; state.expanded = [prior]; state.pages[prior] = 0; state.positions = {};
-    selected = prior; state.selectedId = prior; limitMessage = ""; projectionNotice = ""; rebuild(); showReader(); centerOnFocus(); persist();
+    Object.assign(state, {focusId: prior, pageOwner: prior, expanded: [prior], positions: {}});
+    state.pages[prior] = 0;
+    showFocus(prior);
   }
-  function expandConnections() {
+
+  const collapse = () => {
+    state.expanded = state.expanded.filter(id => id !== selected);
+    if (state.pageOwner === selected) state.pageOwner = state.focusId;
+    commit(true);
+  };
+
+  function expand() {
     if (!selected || !model.knowledgeIds.has(selected)) return;
-    const neighbors = model.neighbors(selected, shownKinds);
-    if (!neighbors.length) { limitMessage = "No substantive recorded connections are available for this object."; showReader(); return; }
-    if (state.expanded.includes(selected)) {
-      if (selected === state.focusId) return;
-      state.expanded = state.expanded.filter(id => id !== selected);
-      if (state.pageOwner === selected) state.pageOwner = state.focusId;
-      limitMessage = ""; projectionNotice = ""; rebuild(); showReader(); persist(); return;
+    if (!model.neighbors(selected, shownKinds).length) {
+      limitMessage = "No substantive recorded connections are available for this object.";
+      showReader();
+    } else if (state.expanded.includes(selected)) {
+      if (selected !== state.focusId) collapse();
+    } else {
+      const draft = copyState();
+      draft.expanded.push(selected);
+      draft.pageOwner = selected;
+      draft.pages[selected] = Number(draft.pages[selected]) || 0;
+      adopt(draft, "This expansion would exceed the visible-node limit at this size. Use Focus here to explore its connections, or collapse another neighborhood.");
     }
-    const draft = JSON.parse(JSON.stringify(state));
-    draft.expanded.push(selected); draft.pageOwner = selected; draft.pages[selected] = Number(draft.pages[selected]) || 0;
-    const visible = model.visible(draft, { shownKinds, maxOrdinaryNodes: canvasLimit() });
-    if (visible.overflowOwners.length || visible.objectIds.length > canvasLimit()) {
-      limitMessage = "This expansion would exceed the visible-node limit at this size. Use Focus here to explore its connections, or collapse another neighborhood.";
-      projectionNotice = limitMessage; updateCount(); showReader(); return;
-    }
-    Object.assign(state, draft); limitMessage = ""; projectionNotice = ""; rebuild(); showReader(); persist();
+  }
+
+  function turnPage(step) {
+    const owner = pageOwner.value || state.focusId, info = page(owner), draft = copyState();
+    draft.pageOwner = owner;
+    model.setPage(draft, owner, info.start + step * info.pageSize, shownKinds);
+    adopt(draft, "That page would exceed the visible-node limit while other neighborhoods are expanded. Focus an object or collapse a neighborhood, then try again.");
   }
 
   function renderSearch() {
-    const end = Math.min(searchOffset + 12, searchMatches.length);
-    const buttons = searchMatches.slice(searchOffset, end).map(node => '<button type="button" role="option" aria-selected="false" data-select="' + esc(node.id) + '">' +
-      esc(labelFor(node)) + '<span>' + esc(globalContextGraphKindLabel(node.kind)) +
-      (node.kind === "relationship" ? ' · relationship' : "") + '</span></button>').join("");
-    const pager = searchMatches.length > 12 ? '<div class="ctxgraph-search-pager"><span>' + (searchOffset + 1) + "–" + end + " of " + searchMatches.length +
-      '</span><button type="button" class="ctxgraph-control" data-search-page="-1" ' + (searchOffset === 0 ? "disabled" : "") + ' aria-label="Previous search results">‹</button>' +
-      '<button type="button" class="ctxgraph-control" data-search-page="1" ' + (end >= searchMatches.length ? "disabled" : "") + ' aria-label="Next search results">›</button></div>' : "";
-    results.innerHTML = '<div class="ctxgraph-result-count">' + searchMatches.length + ' matching loaded records</div>' +
-      (buttons || '<div class="ctxgraph-result-count">No matching loaded records.</div>') + pager;
+    const total = matches.length, end = Math.min(offset + 12, total);
+    const options = matches.slice(offset, end).map(node => btn(`role="option" aria-selected="false" data-select="${esc(node.id)}"`,
+      `${esc(labelFor(node))}<span>${esc(kindName(node.kind))}${node.kind === "relationship" ? " · relationship" : ""}</span>`)).join("");
+    const turner = (step, off, name, arrow) => btn(`class="ctxgraph-control" data-search-page="${step}" ${off ? "disabled" : ""} aria-label="${name} search results"`, arrow);
+    results.innerHTML = `<div class="ctxgraph-result-count">${total} matching loaded records</div>` +
+      (options || '<div class="ctxgraph-result-count">No matching loaded records.</div>') +
+      (total > 12 ? `<div class="ctxgraph-search-pager"><span>${offset + 1}–${end} of ${total}</span>` +
+        `${turner(-1, offset === 0, "Previous", "‹")}${turner(1, end >= total, "Next", "›")}</div>` : "");
   }
-
-  root.querySelectorAll("[data-kind]").forEach(input => listen(input, "change", () => {
-    if (input.checked) shownKinds.add(input.dataset.kind); else shownKinds.delete(input.dataset.kind);
-    if (state.shownKinds) state.shownKinds = [...shownKinds];
-    limitMessage = ""; projectionNotice = "";
-    rebuild(); if (selected) showReader(); persist();
-  }));
-  listen(pageOwner, "change", () => {
-    state.pageOwner = model.knowledgeIds.has(pageOwner.value) ? pageOwner.value : state.focusId;
-    limitMessage = ""; projectionNotice = ""; paintPageControls(); updateCount(); persist();
-  });
-  listen(root, "click", event => {
-    if (swallowSuppressedPointerClick(event)) return;
-    const button = event.target.closest("button"); if (!button) return;
-    if (button.dataset.node) {
-      const id = button.dataset.node;
-      select(id, { reveal: true }); return;
-    }
-    if (button.dataset.select) { select(button.dataset.select, { reveal: true }); search.value = ""; results.hidden = true; search.setAttribute("aria-expanded", "false"); return; }
-    if (button.dataset.page) {
-      const owner = pageOwner.value || state.focusId, info = page(owner), nextStart = info.start + Number(button.dataset.page) * info.pageSize;
-      const draft = JSON.parse(JSON.stringify(state)); draft.pageOwner = owner; model.setPage(draft, owner, nextStart, shownKinds);
-      const preview = model.visible(draft, { shownKinds, maxOrdinaryNodes: canvasLimit() });
-      if (preview.overflowOwners.length || preview.objectIds.length > canvasLimit()) {
-        projectionNotice = "That page would exceed the visible-node limit while other neighborhoods are expanded. Focus an object or collapse a neighborhood, then try again.";
-        limitMessage = projectionNotice; updateCount(); if (selected) showReader(); return;
-      }
-      Object.assign(state, draft); limitMessage = ""; projectionNotice = ""; rebuild(); if (selected) showReader(); persist(); return;
-    }
-    if (button.dataset.searchPage) {
-      searchOffset = Math.max(0, Math.min(Math.floor((searchMatches.length - 1) / 12) * 12, searchOffset + Number(button.dataset.searchPage) * 12));
-      renderSearch(); results.querySelector("button[role=option]")?.focus({ preventScroll: true }); return;
-    }
-    if (button.dataset.action === "back") { backFocus(); return; }
-    if (button.dataset.action === "focus" && selected && model.knowledgeIds.has(selected)) { focusHere(selected); return; }
-    if (button.dataset.action === "expand") { expandConnections(); return; }
-    if (button.dataset.action === "collapse" && selected && selected !== state.focusId) {
-      state.expanded = state.expanded.filter(id => id !== selected); if (state.pageOwner === selected) state.pageOwner = state.focusId;
-      limitMessage = ""; projectionNotice = ""; rebuild(); showReader(); persist(); return;
-    }
-    if (button.dataset.action === "in") zoom(1.2);
-    else if (button.dataset.action === "out") zoom(1 / 1.2);
-    else if (button.dataset.action === "fit") fit();
-    else if (button.dataset.action === "clear") select(null);
-    else if (button.dataset.action === "open" && selected) opts.onOpen(byId.get(selected));
-    else if (button.dataset.action === "copy") {
-      const text = ctxGraphMermaid(graph);
-      copyFrom(button, text).then(copied => {
-        if (!copied && !destroyed) modal({ title: "Recorded context graph · Mermaid", body: "<pre>" + esc(text) + "</pre>", width: 620 });
-      });
-    }
-  });
-  listen(edgeLayer, "click", event => {
-    if (swallowSuppressedPointerClick(event)) return;
-    const edge = event.target.closest("path[data-relationship]");
-    if (edge) select(edge.dataset.relationship, { reveal: true });
-  });
-  listen(edgeLayer, "keydown", event => {
-    const edge = event.target.closest("path[data-relationship][role=button]");
-    if (edge && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); select(edge.dataset.relationship, { reveal: true }); }
-  });
-  listen(search, "input", () => {
-    const query = search.value.trim().toLocaleLowerCase();
-    searchMatches = query ? model.canonical.filter(node => model.searchText(node).includes(query)) : [];
-    searchOffset = 0; results.hidden = !query; search.setAttribute("aria-expanded", String(!!query));
-    if (query) { renderSearch(); status.textContent = searchMatches.length + " matching stored records"; }
-  });
-  listen(search, "keydown", event => {
-    if (event.key === "Escape") { search.value = ""; searchMatches = []; results.hidden = true; search.setAttribute("aria-expanded", "false"); }
-    else if (event.key === "Enter" && searchMatches.length) { event.preventDefault(); select(searchMatches[searchOffset].id, { reveal: true }); }
-    else if (event.key === "ArrowDown" && !results.hidden) { event.preventDefault(); results.querySelector("button[role=option]")?.focus(); }
-  });
-  listen(canvas, "keydown", event => {
-    const delta = { ArrowLeft: [-30, 0], ArrowRight: [30, 0], ArrowUp: [0, -30], ArrowDown: [0, 30] }[event.key];
-    if (delta) { event.preventDefault(); camera.x -= delta[0]; camera.y -= delta[1]; schedule(); persist(); }
-    else if (event.key === "+" || event.key === "=") { event.preventDefault(); zoom(1.2); }
-    else if (event.key === "-") { event.preventDefault(); zoom(1 / 1.2); }
-    else if (event.key === "0") { event.preventDefault(); fit(); }
-    else if (event.key === "Escape") select(null);
-  });
-  listen(root, "keydown", event => { if (event.key === "Tab") event.stopPropagation(); });
+  const firstResult = () => results.querySelector("button[role=option]");
+  const closeSearch = () => {
+    search.value = "";
+    results.hidden = true;
+    search.setAttribute("aria-expanded", "false");
+  };
 
   function zoom(factor, x = width / 2, y = height / 2) {
-    const k = Math.max(minZoom, Math.min(maxZoom, camera.k * factor)), ratio = k / camera.k;
-    camera.x = x - (x - camera.x) * ratio; camera.y = y - (y - camera.y) * ratio; camera.k = k; schedule(); persist();
+    const k = clampZoom(camera.k * factor), ratio = k / camera.k;
+    Object.assign(camera, {k, x: x - (x - camera.x) * ratio, y: y - (y - camera.y) * ratio});
+    schedule();
+    persist();
   }
-  function boxes() {
-    return [...layer.querySelectorAll(".ctxgraph-node,.ctxgraph-node-label")].filter(item => getComputedStyle(item).visibility !== "hidden")
-      .map(item => item.getBoundingClientRect());
-  }
+
+  // Three passes, because the label sides (and so the bounds) move with the scale.
   function fit() {
     if (!nodes.length || !width || !height) return;
     const gutter = Math.min(56, Math.max(20, Math.min(width, height) * .1));
-    camera.k = 1; camera.x = 0; camera.y = 0; draw();
-    for (let iteration = 0; iteration < 3; iteration++) {
-      const rects = boxes(); if (!rects.length) return;
-      const canvasBox = canvas.getBoundingClientRect();
-      const x0 = Math.min(...rects.map(rect => rect.left - canvasBox.left)), x1 = Math.max(...rects.map(rect => rect.right - canvasBox.left));
-      const y0 = Math.min(...rects.map(rect => rect.top - canvasBox.top)), y1 = Math.max(...rects.map(rect => rect.bottom - canvasBox.top));
-      const factor = Math.min(1.35, (width - gutter * 2) / Math.max(1, x1 - x0), (height - gutter * 2) / Math.max(1, y1 - y0));
-      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-      const worldCenterX = (cx - camera.x) / camera.k, worldCenterY = (cy - camera.y) / camera.k;
-      camera.k = Math.max(minZoom, Math.min(maxZoom, camera.k * factor));
-      camera.x = width / 2 - worldCenterX * camera.k; camera.y = height / 2 - worldCenterY * camera.k;
+    Object.assign(camera, {k: 1, x: 0, y: 0});
+    draw();
+    for (let pass = 0; pass < 3; pass++) {
+      const boxes = [...layer.querySelectorAll(".ctxgraph-node,.ctxgraph-node-label")]
+        .filter(item => getComputedStyle(item).visibility !== "hidden").map(item => item.getBoundingClientRect());
+      if (!boxes.length) return;
+      const origin = canvas.getBoundingClientRect();
+      const extent = (near, far) => {
+        const low = Math.min(...boxes.map(box => box[near] - origin[near])), high = Math.max(...boxes.map(box => box[far] - origin[near]));
+        return [high - low, (low + high) / 2];
+      };
+      const [spanX, midX] = extent("left", "right"), [spanY, midY] = extent("top", "bottom");
+      const factor = Math.min(1.35, (width - gutter * 2) / Math.max(1, spanX), (height - gutter * 2) / Math.max(1, spanY));
+      const worldX = (midX - camera.x) / camera.k, worldY = (midY - camera.y) / camera.k;
+      camera.k = clampZoom(camera.k * factor);
+      camera.x = width / 2 - worldX * camera.k;
+      camera.y = height / 2 - worldY * camera.k;
       draw();
     }
     persist();
   }
-  function pointerPoint(event) { const rect = canvas.getBoundingClientRect(); return { x: event.clientX - rect.left, y: event.clientY - rect.top }; }
-  const pointers = new Map(), capturedPointers = new Set(); let drag = null, pinch = null;
-  const capturePointer = pointerId => {
-    try { canvas.setPointerCapture(pointerId); capturedPointers.add(pointerId); } catch (_) { /* pointer ended during a route change */ }
+
+  const actions = {
+    back: backFocus, expand, fit,
+    focus: () => { if (selected && model.knowledgeIds.has(selected)) focusHere(selected); },
+    collapse: () => { if (selected && selected !== state.focusId) collapse(); },
+    in: () => zoom(1.2),
+    out: () => zoom(1 / 1.2),
+    clear: () => select(null),
+    open: () => { if (selected) opts.onOpen(byId.get(selected)); },
+    copy: button => {
+      const text = ctxGraphMermaid(graph);
+      copyFrom(button, text).then(copied => {
+        if (!copied && !destroyed) modal({title: "Recorded context graph · Mermaid", body: `<pre>${esc(text)}</pre>`, width: 620});
+      });
+    },
   };
-  const releasePointer = pointerId => {
-    try { if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId); } catch (_) { /* browser already released it */ }
-    capturedPointers.delete(pointerId);
+
+  // A drag or pinch is followed by a click that must not select anything (keyboard clicks have detail 0).
+  let swallow = false, swallowTimer = 0;
+  const clearSwallow = () => { swallow = false; clearTimeout(swallowTimer); swallowTimer = 0; };
+  const swallowNext = () => { clearSwallow(); swallow = true; swallowTimer = setTimeout(clearSwallow, 500); };
+  const swallowed = event => {
+    if (!swallow || event.detail === 0) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation?.();
+    clearSwallow();
+    return true;
   };
-  const suppressNextPointerClick = () => {
-    clearPointerClickSuppression(); suppressPointerClick = true;
-    suppressPointerClickTimer = setTimeout(clearPointerClickSuppression, 500);
+
+  root.querySelectorAll("[data-kind]").forEach(input => listen(input, "change", () => {
+    shownKinds[input.checked ? "add" : "delete"](input.dataset.kind);
+    if (state.shownKinds) state.shownKinds = [...shownKinds];
+    commit();
+  }));
+  listen(pageOwner, "change", () => {
+    state.pageOwner = model.knowledgeIds.has(pageOwner.value) ? pageOwner.value : state.focusId;
+    limitMessage = projectionNotice = "";
+    paintPageControls();
+    updateCount();
+    persist();
+  });
+  listen(root, "click", event => {
+    if (swallowed(event)) return;
+    const button = event.target.closest("button");
+    if (!button) return;
+    const {node, select: record, page: step, searchPage, action} = button.dataset;
+    if (node) select(node);
+    else if (record) { select(record); closeSearch(); }
+    else if (step) turnPage(Number(step));
+    else if (searchPage) {
+      offset = Math.max(0, Math.min(Math.floor((matches.length - 1) / 12) * 12, offset + Number(searchPage) * 12));
+      renderSearch();
+      firstResult()?.focus({preventScroll: true});
+    } else actions[action]?.(button);
+  });
+  listen(edgeLayer, "click", event => {
+    if (swallowed(event)) return;
+    const edge = event.target.closest("path[data-relationship]");
+    if (edge) select(edge.dataset.relationship);
+  });
+  listen(edgeLayer, "keydown", event => {
+    const edge = event.target.closest("path[data-relationship][role=button]");
+    if (!edge || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    select(edge.dataset.relationship);
+  });
+  listen(search, "input", () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    matches = query ? model.canonical.filter(node => model.searchText(node).includes(query)) : [];
+    offset = 0;
+    results.hidden = !query;
+    search.setAttribute("aria-expanded", String(!!query));
+    if (!query) return;
+    renderSearch();
+    status.textContent = `${matches.length} matching stored records`;
+  });
+  listen(search, "keydown", event => {
+    if (event.key === "Escape") { closeSearch(); matches = []; }
+    else if (event.key === "Enter" && matches.length) { event.preventDefault(); select(matches[offset].id); }
+    else if (event.key === "ArrowDown" && !results.hidden) { event.preventDefault(); firstResult()?.focus(); }
+  });
+  const PAN = {ArrowLeft: [-30, 0], ArrowRight: [30, 0], ArrowUp: [0, -30], ArrowDown: [0, 30]};
+  listen(canvas, "keydown", event => {
+    const {key} = event, move = PAN[key];
+    const act = move ? () => { camera.x -= move[0]; camera.y -= move[1]; schedule(); persist(); }
+      : key === "+" || key === "=" ? actions.in : key === "-" ? actions.out : key === "0" ? fit : null;
+    if (act) { event.preventDefault(); act(); }
+    else if (key === "Escape") select(null);
+  });
+  listen(root, "keydown", event => { if (event.key === "Tab") event.stopPropagation(); });
+
+  // One pointer drags a node or the background, two pinch; either starts after 4px of movement.
+  const pointers = new Map(), captured = new Set();
+  let drag = null, pinch = null;
+  const pointAt = event => {
+    const rect = canvas.getBoundingClientRect();
+    return {x: event.clientX - rect.left, y: event.clientY - rect.top};
   };
-  listen(window, "pointerdown", clearPointerClickSuppression, { capture: true });
+  const capture = id => {
+    try { canvas.setPointerCapture(id); captured.add(id); } catch (_) { /* the pointer ended during a route change */ }
+  };
+  const release = id => {
+    try { if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id); } catch (_) { /* already released */ }
+    captured.delete(id);
+  };
+  const dropPointers = () => {
+    pointers.clear();
+    drag = pinch = null;
+    canvas.classList.remove("dragging");
+  };
+  const endGesture = moved => {
+    if (moved) swallowNext();
+    const active = [...pointers.keys()];
+    dropPointers();
+    active.forEach(release);
+  };
+  const spread = () => {
+    const [a, b] = [...pointers.values()];
+    return {distance: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2};
+  };
+  listen(window, "pointerdown", clearSwallow, {capture: true});
   listen(canvas, "pointerdown", event => {
-    if (event.button !== 0 || event.target.closest(".ctxgraph-zoom,.ctxgraph-reader,.ctxgraph-control,.ctxgraph-empty-state")) return;
-    if (pointers.size >= 2) return;
-    const p = pointerPoint(event); pointers.set(event.pointerId, p);
-    if (pointers.size === 2) {
-      const [a, b] = [...pointers.values()];
-      pinch = { distance: Math.hypot(a.x - b.x, a.y - b.y), k: camera.k,
-        wx: ((a.x + b.x) / 2 - camera.x) / camera.k, wy: ((a.y + b.y) / 2 - camera.y) / camera.k,
-        cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, moved: false };
-      pointers.forEach((_, pointerId) => capturePointer(pointerId));
-      drag = null; return;
+    if (event.button !== 0 || event.target.closest(".ctxgraph-zoom,.ctxgraph-reader,.ctxgraph-control,.ctxgraph-empty-state") || pointers.size >= 2) return;
+    const at = pointAt(event);
+    pointers.set(event.pointerId, at);
+    if (pointers.size < 2) {
+      drag = {id: event.pointerId, start: at, last: at, node: event.target.closest("[data-node]")?.dataset.node || null, moved: false};
+      return;
     }
-    const nodeButton = event.target.closest("[data-node]");
-    drag = { id: event.pointerId, start: p, last: p, node: nodeButton?.dataset.node || null, moved: false };
+    const now = spread();
+    pinch = {...now, k: camera.k, wx: (now.cx - camera.x) / camera.k, wy: (now.cy - camera.y) / camera.k, moved: false};
+    [...pointers.keys()].forEach(capture);
+    drag = null;
   });
   listen(window, "pointermove", event => {
     if (!pointers.has(event.pointerId)) return;
-    const p = pointerPoint(event); pointers.set(event.pointerId, p);
+    const at = pointAt(event);
+    pointers.set(event.pointerId, at);
     if (pinch && pointers.size === 2) {
-      const [a, b] = [...pointers.values()];
-      const centerX = (a.x + b.x) / 2, centerY = (a.y + b.y) / 2;
-      if (Math.abs(Math.hypot(a.x - b.x, a.y - b.y) - pinch.distance) > 4 || Math.hypot(centerX - pinch.cx, centerY - pinch.cy) > 4)
-        pinch.moved = true;
+      const now = spread();
+      if (Math.abs(now.distance - pinch.distance) > 4 || Math.hypot(now.cx - pinch.cx, now.cy - pinch.cy) > 4) pinch.moved = true;
       if (!pinch.moved) return;
-      camera.k = Math.max(minZoom, Math.min(maxZoom, pinch.k * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinch.distance)));
-      camera.x = centerX - pinch.wx * camera.k; camera.y = centerY - pinch.wy * camera.k; schedule(); persist(); return;
+      camera.k = clampZoom(pinch.k * now.distance / Math.max(1, pinch.distance));
+      camera.x = now.cx - pinch.wx * camera.k;
+      camera.y = now.cy - pinch.wy * camera.k;
+      schedule();
+      persist();
+      return;
     }
     if (!drag || drag.id !== event.pointerId) return;
-    if (!drag.moved && Math.hypot(p.x - drag.start.x, p.y - drag.start.y) > 4) {
-      drag.moved = true; capturePointer(event.pointerId); canvas.classList.add("dragging");
+    if (!drag.moved && Math.hypot(at.x - drag.start.x, at.y - drag.start.y) > 4) {
+      drag.moved = true;
+      capture(event.pointerId);
+      canvas.classList.add("dragging");
     }
-    if (!drag.moved) { drag.last = p; return; }
-    if (drag.moved && drag.node) {
+    const dx = at.x - drag.last.x, dy = at.y - drag.last.y;
+    drag.last = at;
+    if (!drag.moved) return;
+    if (!drag.node) {
+      camera.x += dx;
+      camera.y += dy;
+    } else if (model.knowledgeIds.has(drag.node)) {
       const node = byId.get(drag.node);
-      if (node && model.knowledgeIds.has(node.id)) {
-        node.x += (p.x - drag.last.x) / camera.k; node.y += (p.y - drag.last.y) / camera.k;
-        state.positions[node.id] = pointFor(node);
-      }
-      draw(); persist();
-    } else if (drag.moved && !drag.node) { camera.x += p.x - drag.last.x; camera.y += p.y - drag.last.y; draw(); persist(); }
-    drag.last = p;
+      node.x += dx / camera.k;
+      node.y += dy / camera.k;
+      state.positions[node.id] = pointFor(node);
+    }
+    draw();
+    persist();
   });
   const endPointer = event => {
-    if (!pointers.has(event.pointerId)) return;
-    const moved = !!pinch || !!(drag?.id === event.pointerId && drag.moved);
-    const active = [...pointers.keys()];
-    if (moved) suppressNextPointerClick();
-    pointers.clear(); drag = null; pinch = null; canvas.classList.remove("dragging");
-    active.forEach(releasePointer);
+    if (pointers.has(event.pointerId)) endGesture(pinch || (drag?.id === event.pointerId && drag.moved));
   };
-  const cancelPointers = () => {
-    if (!pointers.size) return;
-    if (pinch || drag?.moved) suppressNextPointerClick();
-    const active = [...pointers.keys()];
-    pointers.clear(); drag = null; pinch = null; canvas.classList.remove("dragging"); active.forEach(releasePointer);
-  };
-  listen(window, "pointerup", endPointer); listen(window, "pointercancel", endPointer);
-  listen(canvas, "lostpointercapture", endPointer); listen(window, "blur", cancelPointers);
+  const cancelPointers = () => { if (pointers.size) endGesture(pinch || drag?.moved); };
+  listen(window, "pointerup", endPointer);
+  listen(window, "pointercancel", endPointer);
+  listen(canvas, "lostpointercapture", endPointer);
+  listen(window, "blur", cancelPointers);
   listen(document, "visibilitychange", () => { if (document.hidden) cancelPointers(); });
-  listen(canvas, "wheel", event => { event.preventDefault(); const p = pointerPoint(event); zoom(Math.exp(-event.deltaY * (event.deltaMode === 1 ? .025 : .0015)), p.x, p.y); }, { passive: false });
+  listen(canvas, "wheel", event => {
+    event.preventDefault();
+    const at = pointAt(event);
+    zoom(Math.exp(-event.deltaY * (event.deltaMode === 1 ? .025 : .0015)), at.x, at.y);
+  }, {passive: false});
 
+  // The first measurement restores the saved camera, or fits.
   const resize = () => {
     if (destroyed) return;
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!w || !h || (w === width && h === height)) return;
-    const first = width === 0;
-    camera.x += (w - width) / 2; camera.y += (h - height) / 2; width = w; height = h;
-    model.setCapacity(state, pageCapacityFor(w, h), selected, shownKinds);
-    limitMessage = ""; projectionNotice = "";
-    rebuild();
-    if (selected) showReader();
-    if (first) {
-      const savedCamera = saved.camera;
-      if (savedCamera && Number.isFinite(savedCamera.cx) && Number.isFinite(savedCamera.cy) && Number.isFinite(savedCamera.k) && savedCamera.k >= minZoom && savedCamera.k <= maxZoom) {
-        camera.k = savedCamera.k; camera.x = width / 2 - savedCamera.cx * camera.k; camera.y = height / 2 - savedCamera.cy * camera.k; draw();
-      } else fit();
-    }
+    const first = !width;
+    camera.x += (w - width) / 2;
+    camera.y += (h - height) / 2;
+    width = w;
+    height = h;
+    model.setCapacity(state, [4, 8, 12][sizeTier(w, h)], selected, shownKinds);
+    redraw();
+    if (!first) return;
+    const {cx, cy, k} = saved.camera || {};
+    if ([cx, cy, k].every(Number.isFinite) && k >= MIN_ZOOM && k <= MAX_ZOOM) {
+      Object.assign(camera, {k, x: width / 2 - cx * k, y: height / 2 - cy * k});
+      draw();
+    } else fit();
   };
-  const observer = new ResizeObserver(resize); observer.observe(canvas);
+  const observer = new ResizeObserver(resize);
+  observer.observe(canvas);
   listen(window, "pagehide", save);
   if (selected) model.reveal(state, selected, shownKinds);
-  rebuild(); showReader(); resize();
-  return { fit, destroy() {
-    if (destroyed) return;
-    destroyed = true; clearTimeout(saveTimer); cancelAnimationFrame(frame); save(); observer.disconnect(); abort.abort();
-    for (const pointerId of [...capturedPointers]) releasePointer(pointerId);
-    pointers.clear(); drag = null; pinch = null; canvas.classList.remove("dragging"); clearPointerClickSuppression();
-  } };
+  rebuild();
+  showReader();
+  resize();
+  return {
+    fit,
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      clearTimeout(saveTimer);
+      cancelAnimationFrame(frame);
+      save();
+      observer.disconnect();
+      listeners.abort();
+      [...captured].forEach(release);
+      dropPointers();
+      clearSwallow();
+    },
+  };
 }

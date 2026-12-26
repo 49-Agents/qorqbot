@@ -28,16 +28,16 @@ never inferred or repaired. A retry against an exact target store is a validated
 predecessor is never rewritten, no row content is copied, and no agentic tree, profile, permission or runtime service
 is touched.
 """
-
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
-import shutil
-from dataclasses import dataclass
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import sys
@@ -46,7 +46,8 @@ import time
 from qorqut_operations.contracts import DomainError, canonical_hash
 from qorqut_operations.storage.assembly import Assembly, AssemblyError, StorageContribution
 from qorqut_operations.storage.database import APPLICATION_ID, Database
-from qorqut_operations.storage.inventory import IDENTITY_TABLE, CompiledTarget, compile_target, describe, differences, read_objects
+from qorqut_operations.storage.inventory import (IDENTITY_TABLE, CompiledTarget, compile_target, describe, differences,
+                                                 read_objects)
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 from qorqut.composition.assembly import HostComposition, host_assembly, host_contributions
@@ -62,8 +63,7 @@ from qorqut_system import private_files
 
 TRANSITION_ID = "v1.3-agentic-overseer-1"
 PLAN_FORMAT = 1
-# The two additive contributions this transition installs, named by their trusted owner identity. The predecessor is the
-# host composition without exactly these, the target is the full composition; nothing else may differ.
+# The predecessor composition is the host's without these storage owners.
 EXCLUDED_OWNERS = ("agentic-inbox", "overseer")
 PLAN_KEYS = frozenset({"format", "transition", "instance_root", "database", "selected_extensions", "predecessor",
                        "target", "additions", "plan_digest"})
@@ -72,14 +72,12 @@ BACKUP_PREFIX = ".agentic-overseer-backup-"
 BACKUP_DEADLINE_SECONDS = 60.0
 BUSY_TIMEOUT_SECONDS = 60.0
 SQLITE_TYPES = ("table", "index", "trigger")
+COPY_STEP = "copy"
+_BACKUP_EXISTS = "The backup destination already exists; a backup is never replaced"
 
-
-# -- trusted compositions ----------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class _Transition:
-    """The compiled predecessor and target of one explicit extension selection, and the additive object delta."""
-
     extensions: ExtensionSet
     predecessor: Assembly
     target: Assembly
@@ -94,105 +92,84 @@ def _identity(assembly: Assembly) -> dict:
     return {"name": assembly.target.name, "version": assembly.target.version, "digest": assembly.target.digest}
 
 
-def _additions(before: CompiledTarget, after: CompiledTarget, changed=frozenset()) -> dict:
-    """The added object names, grouped by SQLite object type, and the changed ones it declares.
+def _named(keys):
+    return [f"{kind} {name}" for kind, name in keys]
 
-    ``changed`` is the exact ``{(kind, name)}`` set of predecessor objects the transition may rewrite (a rebuild that keeps
-    every name and only changes the definitions, as the offline tables adoption does); every other change, and any removed
-    object, is a refusal, never a repair. A declared object that ends up unchanged is allowed, and only the ones that differ
-    are reported."""
-    removed = sorted(before.objects.keys() - after.objects.keys())
-    rewritten = sorted(key for key in before.objects.keys() & after.objects.keys()
-                       if before.objects[key] != after.objects[key])
-    allowed = set(changed)
-    unexpected = [key for key in rewritten if key not in allowed]
+
+def _additions(before: CompiledTarget, after: CompiledTarget, changed=frozenset()) -> dict:
+    """``changed`` holds the ``(kind, name)`` of objects that may be rewritten."""
+    old, new = before.objects, after.objects
+    removed = sorted(old.keys() - new.keys())
+    rewritten = sorted(key for key in old.keys() & new.keys() if old[key] != new[key])
+    unexpected = [key for key in rewritten if key not in set(changed)]
     if removed or unexpected:
         raise DomainError("invalid_installation", "The selected host composition is not an additive extension of the "
                           "predecessor schema, nor the rewrite its transition declares; this transition never drops or "
                           "alters a predecessor object it did not name",
-                          details={"removed": [f"{kind} {name}" for kind, name in removed][:8],
-                                   "changed": [f"{kind} {name}" for kind, name in unexpected][:8]})
-    added = after.objects.keys() - before.objects.keys()
+                          details={"removed": _named(removed)[:8], "changed": _named(unexpected)[:8]})
+    added = sorted(new.keys() - old.keys())
     unsupported = sorted({kind for kind, _name in added} - set(SQLITE_TYPES))
     if unsupported:
         raise DomainError("invalid_installation", "The selected host composition adds an unsupported schema object type",
                           details={"types": unsupported})
-    additions = {"tables": [name for kind, name in sorted(added) if kind == "table"],
-                 "indexes": [name for kind, name in sorted(added) if kind == "index"],
-                 "triggers": [name for kind, name in sorted(added) if kind == "trigger"]}
+    additions = {group: [name for kind, name in added if kind == wanted]
+                 for group, wanted in zip(("tables", "indexes", "triggers"), SQLITE_TYPES)}
     if rewritten:
-        additions["changed"] = [f"{kind} {name}" for kind, name in rewritten]
+        additions["changed"] = _named(rewritten)
     return additions
 
 
+def _require_creates(contributions, message):
+    if any(not statement.lstrip().upper().startswith("CREATE ")
+           for contribution in contributions for statement in contribution.schema):
+        raise DomainError("invalid_installation", message)
+
+
+def _compile(extensions, predecessor, target, contributions, name=TRANSITION_ID) -> _Transition:
+    before, after = compile_target(predecessor), compile_target(target)
+    return _Transition(extensions, predecessor, target, contributions, _additions(before, after), before, after, name)
+
+
 def _transition_for(extensions=NO_EXTENSIONS, *, tables) -> _Transition:
-    """Compile the one named transition for this explicit extension selection. Trusted composition only: a caller can
-    select installed extensions, never supply SQL, an assembly or another migration. ``tables`` is what the store records
-    of extension tables (``_recorded_tables``); it is on both sides and never part of the additions."""
     if not isinstance(extensions, ExtensionSet):
         raise DomainError("invalid_configuration", "The migration needs the explicit extension selection")
     feed = ChangeFeed()
-    contributions = host_contributions(feed, extensions, tables=tables)
     composition = HostComposition()
     excluded = []
-    for contribution in contributions:
+    for contribution in host_contributions(feed, extensions, tables=tables):
         owner = getattr(contribution, "owner", None)
         if owner not in EXCLUDED_OWNERS:
             composition.add(contribution)
-            continue
-        if type(contribution) is not StorageContribution:
+        elif type(contribution) is not StorageContribution:
             raise DomainError("invalid_installation", f"The host contribution {owner} is not storage this transition adds")
-        excluded.append(contribution)
+        else:
+            excluded.append(contribution)
     if [item.owner for item in excluded] != list(EXCLUDED_OWNERS):
         raise DomainError("invalid_installation", "The host composition no longer carries exactly the two named agentic "
                           "storage contributions: " + ", ".join(EXCLUDED_OWNERS))
-    for contribution in excluded:
-        for statement in contribution.schema:
-            if not statement.lstrip().upper().startswith("CREATE "):
-                raise DomainError("invalid_installation", "The additive contributions may only create schema objects")
-    predecessor = composition.freeze()
-    target = host_assembly(feed, extensions, tables=tables)
-    before, after = compile_target(predecessor), compile_target(target)
-    return _Transition(extensions=extensions, predecessor=predecessor, target=target, contributions=tuple(excluded),
-                       additions=_additions(before, after), predecessor_objects=before, target_objects=after)
+    _require_creates(excluded, "The additive contributions may only create schema objects")
+    return _compile(extensions, composition.freeze(), host_assembly(feed, extensions, tables=tables), tuple(excluded))
 
-
-# -- read-only inspection and preparation ------------------------------------------------------------------------
 
 def inspect_migration(paths: InstancePaths, *, extensions=NO_EXTENSIONS) -> dict:
-    """Read-only recognition of the Operations store: missing, predecessor, target or unknown.
-
-    Opens SQLite ``mode=ro`` with ``query_only``; when the store is fully checkpointed it is opened ``immutable``, so no
-    file, directory, binding or lock is created. A complete ``-wal``/``-shm`` pair is read through an ordinary read-only
-    snapshot (pending WAL included, no missing artifact); an incomplete pair is refused before connecting. The Operations
-    pragmas, the identity table and the schema catalog are compared with the compiled compositions, so a wrong
-    application id/userversion, a copied digest over a drifted or partial schema, or an extra object is reported as
-    unknown. This never raises for a missing or unrecognised store: it reports it.
-    """
     transition = _transition_for(extensions, tables=_recorded_tables(paths))
-    report = _static_report(paths, transition)
-    report.update(_observation(paths, transition))
-    return report
+    return {**_static_report(paths, transition), **_observation(paths, transition)}
+
+
+def _signed_plan(paths, transition):
+    body = _plan_body(paths, transition)
+    return {**body, "plan_digest": canonical_hash(body)}
 
 
 def prepare_migration(paths: InstancePaths, *, extensions=NO_EXTENSIONS):
-    """Read-only plan for this exact instance and selection; refuses anything that is not exactly recognised.
-
-    The plan is deterministic and carries no record contents or credentials. Apply revalidates it against a freshly
-    compiled composition before it acts, so a changed source tree, another instance or another extension selection is
-    refused instead of guessed.
-    """
     transition = _transition_for(extensions, tables=_recorded_tables(paths))
     observation = _observation(paths, transition)
     if observation["state"] not in ("predecessor", "target"):
         raise DomainError("unsupported_schema", "The Operations store is not exactly the recognised predecessor or target "
-                          "of this transition", details={"state": observation["state"],
-                                                          "identity": observation["identity"],
-                                                          "application_id": observation["application_id"],
-                                                          "user_version": observation["user_version"],
-                                                          "problems": observation["problems"]})
-    body = _plan_body(paths, transition)
-    return {**body, "plan_digest": canonical_hash(body)}
+                          "of this transition",
+                          details={key: observation[key]
+                                   for key in ("state", "identity", "application_id", "user_version", "problems")})
+    return _signed_plan(paths, transition)
 
 
 def _static_report(paths: InstancePaths, transition: _Transition) -> dict:
@@ -203,48 +180,49 @@ def _static_report(paths: InstancePaths, transition: _Transition) -> dict:
             "additions": transition.additions}
 
 
-def _plan_body(paths: InstancePaths, transition: _Transition) -> dict:
-    return _static_report(paths, transition)
+_plan_body = _static_report
 
 
-def _observation(paths: InstancePaths, transition: _Transition) -> dict:
-    """The one read-only store observation shared by inspect and prepare."""
-    database = _database_path(paths)
-    if not os.path.lexists(database):
-        return {"state": "missing", "identity": None, "application_id": None, "user_version": None, "problems": {}}
-    _require_store_file(database)
-    connection = _connect(database, "ro")
+@contextmanager
+def _reading(connection, *, query_only=True):
     try:
-        connection.execute("PRAGMA query_only = ON")
-        state, identity, application_id, user_version, problems = _recognise(connection, transition)
+        if query_only:
+            connection.execute("PRAGMA query_only = ON")
+        yield connection
     except sqlite3.Error as exc:
         raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
     finally:
         connection.close()
-    return {"state": state, "identity": identity, "application_id": application_id, "user_version": user_version,
-            "problems": problems}
+
+
+def _observation(paths: InstancePaths, transition: _Transition) -> dict:
+    database = _database_path(paths)
+    keys = ("state", "identity", "application_id", "user_version", "problems")
+    if not os.path.lexists(database):
+        return dict(zip(keys, ("missing", None, None, None, {})))
+    _require_store_file(database)
+    with _reading(_connect(database, "ro")) as connection:
+        return dict(zip(keys, _recognise(connection, transition)))
+
+
+def _pragmas(connection) -> tuple:
+    return tuple(connection.execute(f"PRAGMA {name}").fetchone()[0] for name in ("application_id", "user_version"))
 
 
 def _recognise(connection, transition: _Transition):
-    """Compare the Operations pragmas, the stored identity and the whole schema catalog with both compiled inventories.
-
-    A state is recognised only with the Operations ``application_id``, the expected ``user_version``, the exact identity
-    triple and the exact object catalog. A valid schema and identity with a wrong pragma is ``unknown``, so the read-only
-    gate refuses it just like apply does; the diagnostics name the observed and expected values and never a definition.
-    """
-    application_id = connection.execute("PRAGMA application_id").fetchone()[0]
-    user_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    application_id, user_version = _pragmas(connection)
     expected_version = transition.target.target.version
     identity = _stored_identity(connection)
     objects = read_objects(connection)
-    predecessor = differences(transition.predecessor_objects.objects, objects)
-    target = differences(transition.target_objects.objects, objects)
     pragmas = application_id == APPLICATION_ID and user_version == expected_version
-    if pragmas and identity == _identity(transition.predecessor) and not predecessor:
-        return "predecessor", identity, application_id, user_version, {}
-    if pragmas and identity == _identity(transition.target) and not target:
-        return "target", identity, application_id, user_version, {}
-    problems = {"predecessor": describe(predecessor), "target": describe(target)}
+    problems = {}
+    for state, assembly, wanted in (("predecessor", transition.predecessor, transition.predecessor_objects),
+                                    ("target", transition.target, transition.target_objects)):
+        drift = differences(wanted.objects, objects)
+        if pragmas and identity == _identity(assembly) and not drift:
+            return state, identity, application_id, user_version, {}
+        problems[state] = drift
+    problems = {state: describe(drift) for state, drift in problems.items()}
     if application_id != APPLICATION_ID:
         problems["application_id"] = f"unexpected {application_id}; expected {APPLICATION_ID}"
     if user_version != expected_version:
@@ -257,23 +235,10 @@ def _stored_identity(connection):
         rows = connection.execute(f'SELECT name, version, digest FROM "{IDENTITY_TABLE}"').fetchall()
     except sqlite3.Error:
         return None
-    if len(rows) != 1:
-        return None
-    name, version, digest = rows[0]
-    return {"name": name, "version": version, "digest": digest}
+    return dict(zip(("name", "version", "digest"), rows[0])) if len(rows) == 1 else None
 
-
-# -- apply -------------------------------------------------------------------------------------------------------
 
 def apply_migration(paths: InstancePaths, plan, *, backup, extensions=NO_EXTENSIONS, ownership=None) -> dict:
-    """Apply the saved plan to this exact instance while it is offline.
-
-    The saved plan is validated first (identity, transition, canonical instance, extension selection, additive delta).
-    The instance lifetime lock is taken here, or the caller's already-held one for one continuous coordinated offline
-    lock is verified and never released. The exact actual predecessor is rechecked, a verified private backup is
-    published, and the additive DDL plus the one identity-digest update commit as a single ``BEGIN IMMEDIATE`` unit.
-    A recognised target store is a validated no-op: no DDL and no new backup.
-    """
     transition = _transition_for(extensions, tables=_recorded_tables(paths, untouched=True))
     validated = _validated_plan(paths, plan, transition)
     return _apply_transition(paths, transition, validated, backup=backup, ownership=ownership)
@@ -281,21 +246,9 @@ def apply_migration(paths: InstancePaths, plan, *, backup, extensions=NO_EXTENSI
 
 def _apply_transition(paths, transition, validated, *, backup, ownership=None, inside=None, readback=None, phases=None,
                       trial=False, before_transaction=None, after_transaction=None):
-    """The one offline transition: recognise, check integrity, publish the backup, then the DDL and the identity in one
-    ``BEGIN IMMEDIATE``, and a strict open after the commit.
-
-    ``inside(connection)`` runs in the transaction after the DDL (the tables transition writes its record rows there).
-    ``readback(source)`` composes the target assembly again from what the store records, given the open connection inside
-    the transaction or the store's path after the commit: inside, its digest must be the target's, or the transaction
-    rolls back; after, the strict open uses it instead of the in-memory target. ``before_transaction(connection)`` runs
-    after the backup and before ``BEGIN IMMEDIATE``, and ``after_transaction(connection)`` after the commit, for the
-    connection settings a rebuild needs (SQLite ignores a change of ``foreign_keys`` made inside a transaction, and a
-    rebuild copies rows whose order would violate the enabled references). ``phases``, a dict, receives the seconds
-    each phase took. With ``trial`` the statements and ``inside`` first run in a transaction that is rolled back, before
-    the integrity scan and the copy, so statements that do not fit the rows cost no copy (``_try_additions``).
-    ``backup`` is the copy's path, or a callable asked for it when the copy is due that may answer None: no copy is then
-    made. The two older callers pass a path and none of the others, and are unchanged."""
-    acquired_here = ownership is None
+    """``inside(connection)`` runs in the transaction after the DDL; ``readback`` composes the target from a connection
+    or path; ``*_transaction(connection)`` are for settings SQLite ignores inside one; ``phases`` receives seconds;
+    ``backup`` is a path or a callable that may answer None."""
     clock = time.monotonic()
 
     def phase(name):
@@ -304,18 +257,18 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
             now = time.monotonic()
             phases[name] = round(now - clock, 3)
             clock = now
-    owner = InstanceOwnership(paths).acquire() if acquired_here else _caller_ownership(paths, ownership)
+
+    owner = InstanceOwnership(paths).acquire() if ownership is None else _caller_ownership(paths, ownership)
     try:
-        _verify_ownership(owner)
+        owner.verify()
         database = _database_path(paths)
         _require_store_file(database)
         connection = _connect(database, "rw")
         try:
-            _verify_ownership(owner)
+            owner.verify()
             state, identity, application_id, user_version, problems = _recognise(connection, transition)
-            if application_id != APPLICATION_ID or user_version != transition.target.target.version:
-                raise DomainError("unsupported_schema", "The existing store is not this Operations target schema version",
-                                  details={"application_id": application_id, "user_version": user_version})
+            _require_schema_version(transition, application_id, user_version,
+                                    "The existing store is not this Operations target schema version")
             phase("recognise")
             if trial and state == "predecessor":
                 _try_additions(connection, transition, inside)
@@ -326,26 +279,25 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
                 return _report(paths, transition, validated, applied=False, already_migrated=True, backup=None)
             if state != "predecessor":
                 raise DomainError("unsupported_schema", "The Operations store is not exactly the predecessor of this "
-                                  "transition; refusing to repair or infer it", details={"state": state,
-                                                                                         "identity": identity,
-                                                                                         "problems": problems})
+                                  "transition; refusing to repair or infer it",
+                                  details={"state": state, "identity": identity, "problems": problems})
             _require_store(connection, transition, "predecessor")
-            _verify_ownership(owner)
-            preserved = _preserved_store_properties(connection)
+            owner.verify()
+            preserved = _pragmas(connection)
             try:
                 destination = backup() if callable(backup) else backup
                 backup_report = None if destination is None else _publish_backup(connection, destination, transition)
             except DomainError as exc:
-                # Said as the copy's failure, whatever its kind (``extension_registry.tables_note``).
+                # The step marks it as the copy's failure, whatever its kind.
                 raise DomainError(exc.code, exc.message, retryable=exc.retryable,
                                   details={**(exc.details or {}), "step": COPY_STEP}) from exc
             phase("backup")
-            _verify_ownership(owner)
+            owner.verify()
             if before_transaction is not None:
                 before_transaction(connection)
             connection.execute("BEGIN IMMEDIATE")
             try:
-                _verify_ownership(owner)
+                owner.verify()
                 _require_store(connection, transition, "predecessor")
                 _execute_additions(connection, transition.contributions)
                 if inside is not None:
@@ -355,7 +307,7 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
                     raise DomainError("unsupported_schema", "The store's record read back does not compose the target")
                 _require_store(connection, transition, "target")
                 _require_references(connection)
-                if _preserved_store_properties(connection) != preserved:
+                if _pragmas(connection) != preserved:
                     raise DomainError("unsupported_schema", "The transition changed an application id or user version")
                 connection.commit()
                 phase("transaction")
@@ -368,11 +320,11 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
             raise DomainError("storage_error", "The existing Operations database could not be read or migrated") from exc
         finally:
             connection.close()
-        _verify_ownership(owner)
-        # The ordinary strict target open is the last local proof; the transition is durable at this point, so a failure
-        # here is reported as a committed store that does not validate, never silently retried or repaired.
+        owner.verify()
+        # already committed, so a failure from here on is only reported
         try:
-            Database(database, assembly=transition.target if readback is None else readback(database)).open_existing().close()
+            assembly = transition.target if readback is None else readback(database)
+            Database(database, assembly=assembly).open_existing().close()
             phase("open")
         except DomainError as exc:
             raise DomainError("migration_verification_failed", "The transition committed but the result does not open "
@@ -380,20 +332,16 @@ def _apply_transition(paths, transition, validated, *, backup, ownership=None, i
                               details={"backup": backup_report and backup_report["path"]}) from exc
         return _report(paths, transition, validated, applied=True, already_migrated=False, backup=backup_report)
     finally:
-        if acquired_here:
+        if ownership is None:
             owner.release()
 
 
 def _report(paths, transition, plan, *, applied, already_migrated, backup) -> dict:
-    return {"format": PLAN_FORMAT, "transition": transition.name, "instance_root": str(paths.instance_root),
-            "database": str(_database_path(paths)), "selected_extensions": list(transition.extensions.ids),
-            "predecessor": _identity(transition.predecessor), "target": _identity(transition.target),
-            "additions": transition.additions, "plan_digest": plan["plan_digest"], "applied": applied,
+    return {**_static_report(paths, transition), "plan_digest": plan["plan_digest"], "applied": applied,
             "already_migrated": already_migrated, "backup": backup}
 
 
 def _validated_plan(paths, plan, transition: _Transition) -> dict:
-    """Freeze the plan identity: exact keys, transition, canonical instance, selection and both compiled identities."""
     if not isinstance(plan, dict):
         raise DomainError("invalid_configuration", "The saved migration plan is missing")
     body = dict(plan)
@@ -406,12 +354,23 @@ def _validated_plan(paths, plan, transition: _Transition) -> dict:
         raise DomainError("operation_conflict", "The saved migration plan was changed or corrupted after preparation")
     expected = _plan_body(paths, transition)
     if body != expected:
+        shown = ("instance_root", "database", "selected_extensions")
         raise DomainError("operation_conflict", "The saved migration plan does not describe this instance, extension "
-                          "selection and compiled composition; prepare it again", details={
-                              "plan": {key: body[key] for key in ("instance_root", "database", "selected_extensions")},
-                              "expected": {key: expected[key] for key in ("instance_root", "database",
-                                                                          "selected_extensions")}})
+                          "selection and compiled composition; prepare it again",
+                          details={"plan": {key: body[key] for key in shown},
+                                   "expected": {key: expected[key] for key in shown}})
     return plan
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError(value)
 
 
 def _read_plan(path) -> dict:
@@ -428,21 +387,6 @@ def _read_plan(path) -> dict:
     return plan
 
 
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value):
-    raise ValueError(value)
-
-
-# -- instance, ownership and database handling -------------------------------------------------------------------
-
 def _require_paths(paths) -> None:
     if not isinstance(paths, InstancePaths):
         raise DomainError("invalid_configuration", "The migration needs the explicit instance paths")
@@ -456,15 +400,7 @@ def _database_path(paths: InstancePaths) -> Path:
         raise DomainError("invalid_configuration", f"The Operations database path is unsafe: {exc}") from exc
 
 
-def _lifetime_path(paths: InstancePaths) -> Path:
-    try:
-        return paths.runtime / LOCK_NAME
-    except InstancePathError as exc:
-        raise DomainError("invalid_configuration", f"The instance lifetime path is unsafe: {exc}") from exc
-
-
 def _caller_ownership(paths: InstancePaths, ownership) -> InstanceOwnership:
-    """Accept a verified caller-owned instance lifetime lock for one continuous coordinated offline transition."""
     if not isinstance(ownership, InstanceOwnership):
         raise DomainError("invalid_configuration", "The supplied ownership is not the instance lifetime owner")
     if not ownership.held:
@@ -473,15 +409,19 @@ def _caller_ownership(paths: InstancePaths, ownership) -> InstanceOwnership:
         supplied = ownership.path
     except InstancePathError as exc:
         raise DomainError("ownership_lost", "The supplied instance ownership path is unsafe") from exc
-    if supplied != _lifetime_path(paths):
+    try:
+        lifetime = paths.runtime / LOCK_NAME
+    except InstancePathError as exc:
+        raise DomainError("invalid_configuration", f"The instance lifetime path is unsafe: {exc}") from exc
+    if supplied != lifetime:
         raise DomainError("invalid_configuration", "The supplied instance ownership belongs to another instance "
                           "lifetime path")
     ownership.verify()
     return ownership
 
 
-def _verify_ownership(ownership: InstanceOwnership) -> None:
-    ownership.verify()
+def _plain_file(info):
+    return not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
 
 
 def _require_store_file(path: Path) -> None:
@@ -489,23 +429,14 @@ def _require_store_file(path: Path) -> None:
         info = private_files.stat_folder(path)
     except OSError as exc:
         raise DomainError("invalid_database", "The existing Operations database is missing") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if not _plain_file(info):
         raise DomainError("invalid_database", "The existing Operations database is not a plain regular file")
     if not private_files.is_mine(info):
         raise DomainError("invalid_configuration", "The existing Operations database is not owned by this user")
 
 
 def _readonly_uri(database: Path) -> str:
-    """The URI of a safe read-only inspection: no missing WAL cache file is ever created and no WAL content is ignored.
-
-    SQLite opens a WAL database read-only together with its ``-wal``/``-shm`` pair. A fully checkpointed store has
-    neither sidecar, so it is complete in its main file and is opened ``immutable``: no file, no lock, same catalog. A
-    store left with a *complete* pair (both files, as an unclean stop leaves it) is read through an ordinary read-only
-    connection; SQLite may use or update that existing shared-memory cache, but creates no missing artifact. An
-    *incomplete* pair is refused before any connection exists: this command never checkpoints, deletes, copies, infers
-    or ignores pending WAL content. A safe offline inspection therefore needs either the main file alone or the whole
-    coherent pair.
-    """
+    # A read-only open must neither create a WAL file nor ignore pending WAL content.
     wal, shm = Path(str(database) + "-wal"), Path(str(database) + "-shm")
     wal_exists, shm_exists = os.path.lexists(wal), os.path.lexists(shm)
     if wal_exists != shm_exists:
@@ -513,61 +444,43 @@ def _readonly_uri(database: Path) -> str:
                           "safe offline inspection needs a fully checkpointed store (main file only) or a complete "
                           "-wal and -shm pair. This command never checkpoints, deletes, copies or ignores WAL content",
                           details={"wal": wal_exists, "shm": shm_exists})
+    uri = Path(database).resolve().as_uri() + "?mode=ro"
     if not wal_exists:
-        return Path(database).resolve().as_uri() + "?mode=ro&immutable=1"
+        return uri + "&immutable=1"
     for sidecar in (wal, shm):
         try:
             info = private_files.stat_folder(sidecar)
         except OSError as exc:
             raise DomainError("invalid_database", "A SQLite sidecar of the Operations store is unavailable") from exc
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not private_files.is_mine(info):
+        if not _plain_file(info) or not private_files.is_mine(info):
             raise DomainError("invalid_database", "A SQLite sidecar of the Operations store is not a plain file owned "
                               "by this user")
-    return Path(database).resolve().as_uri() + "?mode=ro"
+    return uri
 
 
 def _recorded_tables(paths: InstancePaths, *, untouched=False):
-    """What the store records of extension tables. A missing store records nothing; the caller reports it as it does
-    today.
-
-    By default it is read on this module's own read-only connection (``_connect``), as inspection and preparation read
-    the store. ``untouched`` is for apply and for resuming an install, which read it before the lock is held or the backup
-    exists, and which accept any state of the WAL files: the main file and the ``-wal`` file, as they are, are copied into
-    a private folder beside the store and the copy is read. Nothing of the store or its side files is written or
-    checkpointed, and an incomplete ``-wal``/``-shm`` pair is not refused here."""
+    """``untouched`` reads a copy, for callers without the lock: any WAL state is accepted, the store is not written."""
     database = _database_path(paths)
     if not os.path.lexists(database):
         return ()
     _require_store_file(database)
     if not untouched:
-        connection = _connect(database, "ro")
-        try:
-            connection.execute("PRAGMA query_only = ON")
+        with _reading(_connect(database, "ro")) as connection:
             return recorded(connection)
-        except sqlite3.Error as exc:
-            raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
-        finally:
-            connection.close()
     with private_files.temporary_folder(folder=database.parent, prefix=".extension-tables-") as folder:
         copy = Path(folder) / database.name
         shutil.copyfile(database, copy)
-        wal = Path(str(database) + "-wal")
-        if os.path.lexists(wal):
-            shutil.copyfile(wal, Path(str(copy) + "-wal"))
+        if os.path.lexists(str(database) + "-wal"):
+            shutil.copyfile(str(database) + "-wal", str(copy) + "-wal")
         try:
             connection = sqlite3.connect(copy)
         except sqlite3.Error as exc:
             raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
-        try:
+        with _reading(connection, query_only=False):
             return recorded(connection)
-        except sqlite3.Error as exc:
-            raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
-        finally:
-            connection.close()
 
 
 def _connect(database: Path, mode: str):
-    """Open the existing store read-only or read/write; never create a missing store and never follow a link."""
     if mode not in ("ro", "rw"):
         raise ValueError("Unsupported database mode")
     uri = _readonly_uri(database) if mode == "ro" else Path(database).resolve().as_uri() + "?mode=rw"
@@ -578,10 +491,6 @@ def _connect(database: Path, mode: str):
     install_sql_functions(connection)
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
-
-
-def _preserved_store_properties(connection) -> tuple:
-    return connection.execute("PRAGMA application_id").fetchone()[0], connection.execute("PRAGMA user_version").fetchone()[0]
 
 
 def _require_integrity(connection) -> None:
@@ -595,28 +504,28 @@ def _require_references(connection) -> None:
         raise DomainError("invalid_database", "The existing Operations database contains invalid references")
 
 
+def _require_schema_version(transition, application_id, user_version, message) -> None:
+    if application_id != APPLICATION_ID or user_version != transition.target.target.version:
+        raise DomainError("unsupported_schema", message,
+                          details={"application_id": application_id, "user_version": user_version})
+
+
 def _require_store(connection, transition: _Transition, expected: str) -> None:
-    """Prove the exact recognized state inside the transaction: identity triple and the whole object catalog."""
     state, identity, application_id, user_version, problems = _recognise(connection, transition)
     if state != expected:
         raise DomainError("unsupported_schema", f"The store is not exactly the recognised {expected} of this transition",
                           details={"state": state, "identity": identity, "problems": problems})
-    if application_id != APPLICATION_ID or user_version != transition.target.target.version:
-        raise DomainError("unsupported_schema", "The store is not this Operations target schema version",
-                          details={"application_id": application_id, "user_version": user_version})
+    _require_schema_version(transition, application_id, user_version,
+                            "The store is not this Operations target schema version")
 
 
 def _execute_additions(connection, contributions) -> None:
-    """Each trusted additive contribution's own DDL statements, in registration order; never one blanket script."""
     for contribution in contributions:
         for statement in contribution.schema:
             connection.execute(statement)
 
 
 def _try_additions(connection, transition, inside) -> None:
-    """Run the statements and ``inside`` in a transaction that is rolled back. A statement that fails raises
-    ``DomainError`` ``tables_do_not_fit_rows`` (a constraint the rows already there break) or ``tables_statement_failed``
-    (any other failure); the message names only the kind of the SQLite error."""
     connection.execute("BEGIN IMMEDIATE")
     try:
         _execute_additions(connection, transition.contributions)
@@ -631,33 +540,20 @@ def _try_additions(connection, transition, inside) -> None:
 
 
 def _update_identity(connection, target: Assembly) -> None:
-    """Change only the target identity digest; name, version, created_at and the id stay byte for byte."""
-    before = connection.execute(f'SELECT id, name, version, created_at FROM "{IDENTITY_TABLE}"').fetchall()
-    if len(before) != 1 or before[0][0] != "target" or (before[0][1], before[0][2]) != (target.target.name,
-                                                                                        target.target.version):
+    query = f'SELECT id, name, version, created_at FROM "{IDENTITY_TABLE}"'
+    before = connection.execute(query).fetchall()
+    if (len(before) != 1 or before[0][0] != "target"
+            or (before[0][1], before[0][2]) != (target.target.name, target.target.version)):
         raise DomainError("unsupported_schema", "The stored target identity cannot be updated by this transition")
     changed = connection.execute(f'UPDATE "{IDENTITY_TABLE}" SET digest = ? WHERE id = \'target\'',
                                  (target.target.digest,))
     if changed.rowcount != 1:
         raise DomainError("unsupported_schema", "The stored target identity was not updated exactly once")
-    after = connection.execute(f'SELECT id, name, version, created_at FROM "{IDENTITY_TABLE}"').fetchall()
-    if [tuple(row) for row in after] != [tuple(row) for row in before]:
+    if [tuple(row) for row in connection.execute(query).fetchall()] != [tuple(row) for row in before]:
         raise DomainError("unsupported_schema", "The transition changed more than the target identity digest")
 
 
-# -- verified private backup --------------------------------------------------------------------------------------
-
-COPY_STEP = "copy"
-
-
 def _publish_backup(connection, destination, transition: _Transition) -> dict:
-    """A SQLite-API backup of the whole validated predecessor, published once at an explicit new destination.
-
-    It is written beside the destination under a private temporary name (0600 in an owned 0700 directory), validated
-    against the predecessor composition with the engine's snapshot check, fsynced and hashed, then hard-linked to the
-    destination so an existing file or symlink is refused rather than replaced. A failure before publication removes
-    only the temporary name; a published backup is preserved for recovery and is never deleted here.
-    """
     destination = Path(destination)
     if not destination.is_absolute():
         raise DomainError("invalid_configuration", "The backup destination needs an explicit absolute path")
@@ -666,8 +562,9 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
     destination = Path(os.path.abspath(destination))
     require_private_directory(destination.parent)
     if os.path.lexists(destination):
-        raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced")
-    descriptor, name = private_files.make_temporary_file(folder=str(destination.parent), prefix=BACKUP_PREFIX, suffix=".sqlite3")
+        raise DomainError("backup_exists", _BACKUP_EXISTS)
+    descriptor, name = private_files.make_temporary_file(folder=str(destination.parent), prefix=BACKUP_PREFIX,
+                                                         suffix=".sqlite3")
     os.close(descriptor)
     temporary = Path(name)
     started = time.monotonic()
@@ -681,18 +578,15 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
             target = sqlite3.connect(str(temporary))
             try:
                 connection.backup(target, pages=128, progress=deadline, sleep=0.05)
-                # The backup is published as one self-contained file: SQLite's backup copies the WAL journal-mode
-                # header, and a verified snapshot that needed sidecar files would not be a private backup of its own.
+                # The copy inherits WAL mode, and a backup must be one self-contained file.
                 if target.execute("PRAGMA journal_mode = DELETE").fetchone()[0] != "delete":
                     raise DomainError("invalid_backup", "The backup copy did not become a self-contained store")
             finally:
                 target.close()
         except sqlite3.Error as exc:
             raise DomainError("invalid_backup", "The verified backup could not be written") from exc
-        # The engine's own snapshot validation: exact predecessor identity and schema, integrity and references.
         Database(temporary, assembly=transition.predecessor).validate_snapshot(temporary)
-        # The flush needs a handle that may write: Windows will not flush one opened for reading only.
-        with temporary.open("r+b") as handle:
+        with temporary.open("r+b") as handle:  # Windows flushes only a handle that may write
             os.fsync(handle.fileno())
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         written = os.lstat(temporary)
@@ -700,7 +594,7 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
             private_files.link_entry(temporary.parent, temporary.name, destination.name,
                                      target_folder=destination.parent, follow_symlinks=True)
         except FileExistsError as exc:
-            raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced") from exc
+            raise DomainError("backup_exists", _BACKUP_EXISTS) from exc
         fsync_directory(destination.parent)
         published = private_files.stat_folder(destination)
         if (not stat.S_ISREG(published.st_mode) or not private_files.is_private_and_mine(published)
@@ -708,58 +602,47 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
             raise DomainError("invalid_backup", "The published backup is not the private file this transition wrote")
         return {"path": str(destination), "sha256": digest}
     finally:
-        for leftover in (temporary, Path(str(temporary) + "-wal"), Path(str(temporary) + "-shm")):
+        for suffix in ("", "-wal", "-shm"):
             try:
-                leftover.unlink()
+                Path(str(temporary) + suffix).unlink()
             except OSError:
                 pass
 
 
-# -- explicit optional-extension additions ------------------------------------------------------------------------
-
 def extension_transition(previous, selected, *, tables):
-    """Compile a strictly additive selection using the same schema comparison and executor as the named migration.
-    ``tables`` is what the store records of extension tables; it is on both sides."""
-    if not isinstance(previous, ExtensionSet) or not isinstance(selected, ExtensionSet) or not set(previous.ids) < set(selected.ids):
+    if (not isinstance(previous, ExtensionSet) or not isinstance(selected, ExtensionSet)
+            or not set(previous.ids) < set(selected.ids)):
         raise DomainError("invalid_installation", "Extension storage requires a strictly additive selection")
     predecessor = host_assembly(ChangeFeed(), previous, tables=tables)
     target = host_assembly(ChangeFeed(), selected, tables=tables)
-    before, after = compile_target(predecessor), compile_target(target)
     old_owners = {item.owner for item in previous.storage()}
     contributions = tuple(item for item in selected.storage() if item.owner not in old_owners)
-    if any(not statement.lstrip().upper().startswith("CREATE ") for item in contributions for statement in item.schema):
-        raise DomainError("invalid_installation", "An extension install may only create schema objects")
-    return _Transition(selected, predecessor, target, contributions, _additions(before, after), before, after,
-                       name="v1.3-extension-addition-1")
+    _require_creates(contributions, "An extension install may only create schema objects")
+    return _compile(selected, predecessor, target, contributions, name="v1.3-extension-addition-1")
+
+
+def _recorded_statements(record, owner):
+    return tuple(record[owner].schema) if owner in record else ()
 
 
 class _Statements:
-    """The statements one tables transition runs: those of each row beyond what the store already records."""
-
     def __init__(self, schema):
         self.schema = tuple(schema)
 
 
 def tables_transition(selection, tables, rows):
-    """The additive transition that makes the tables of ``rows`` (canonical record rows, ``extension_tables.row_of``) in
-    a store whose record is ``tables`` (``recorded``), with the startup ``selection`` on both sides.
-
-    The target records each row in place of the extension's earlier one; the record table comes first when the store had
-    none. Only each row's statements beyond the recorded ones run, so an update only adds. Returns the transition and the
-    ``inside`` and ``readback`` callables for ``_apply_transition``: ``inside`` writes the rows, ``readback`` composes
-    from what the store records."""
+    """(transition, inside, readback) for ``_apply_transition``; ``rows`` come from ``extension_tables.row_of``."""
     if not isinstance(selection, ExtensionSet):
         raise DomainError("invalid_configuration", "The tables need the explicit extension selection")
     by_owner = {item.owner: item for item in tables}
-    tables_by_owner = dict(by_owner)
+    earlier = dict(by_owner)
     statements = [] if extension_tables.RECORD_OWNER in by_owner else [extension_tables.RECORD_DDL]
     for row in rows:
         contribution = extension_tables.contribution_of(row)
-        earlier = by_owner.get(contribution.owner)
-        recorded_statements = tuple(earlier.schema) if earlier is not None else ()
-        if tuple(contribution.schema[:len(recorded_statements)]) != recorded_statements:
+        done = _recorded_statements(by_owner, contribution.owner)
+        if tuple(contribution.schema[:len(done)]) != done:
             raise DomainError("invalid_installation", "A table update can only add statements")
-        statements.extend(contribution.schema[len(recorded_statements):])
+        statements.extend(contribution.schema[len(done):])
         by_owner[contribution.owner] = contribution
     record = by_owner.pop(extension_tables.RECORD_OWNER, extension_tables.record_contribution())
     target_tables = (record, *(by_owner[owner] for owner in sorted(by_owner)))
@@ -767,16 +650,14 @@ def tables_transition(selection, tables, rows):
     predecessor = host_assembly(feed, selection, tables=tables)
     before = compile_target(predecessor)
     try:
-        # A name another part of the store already has fails here, before anything runs in the store.
         target = host_assembly(feed, selection, tables=target_tables)
         after = compile_target(target)
     except (AssemblyError, sqlite3.Error) as exc:
         details = None
         for row in rows:
             contribution = extension_tables.contribution_of(row)
-            earlier = tables_by_owner.get(contribution.owner)
             taken = extension_tables.first_taken(row["id"], contribution.schema,
-                                                 tuple(earlier.schema) if earlier is not None else (), before.objects)
+                                                 _recorded_statements(earlier, contribution.owner), before.objects)
             if taken is not None:
                 details = {"reason": extension_tables.TAKEN, "kind": taken[0], "name": taken[1]}
                 break
@@ -796,26 +677,22 @@ def tables_transition(selection, tables, rows):
 
 
 def apply_tables(paths, transition, *, inside, readback, backup, ownership=None, phases=None):
-    """Apply one tables transition (``tables_transition``) under the instance lifetime lock (taken here, or the
-    caller's), its statements tried first in a transaction that is rolled back. A store that is already the target is a
-    validated no-op with no copy. ``backup`` is as ``_apply_transition`` takes it."""
-    body = _plan_body(paths, transition)
+    plan = _signed_plan(paths, transition)
     if transition.predecessor.target == transition.target.target:
-        # The store already records these rows (a start that stopped after the commit): it is opened, nothing written.
+        # reached after a start that stopped between commit and finish
         Database(paths.database, assembly=readback(paths.database)).open_existing().close()
-        return _report(paths, transition, {**body, "plan_digest": canonical_hash(body)}, applied=False,
-                       already_migrated=True, backup=None)
-    return _apply_transition(paths, transition, {**body, "plan_digest": canonical_hash(body)}, backup=backup,
-                             ownership=ownership, inside=inside, readback=readback, phases=phases, trial=True)
+        return _report(paths, transition, plan, applied=False, already_migrated=True, backup=None)
+    return _apply_transition(paths, transition, plan, backup=backup, ownership=ownership, inside=inside,
+                             readback=readback, phases=phases, trial=True)
 
 
 def prepare_extension_storage(paths, *, previous, selected):
     transition = extension_transition(previous, selected, tables=_recorded_tables(paths))
     observed = _observation(paths, transition)
     if observed["state"] not in ("predecessor", "target"):
-        raise DomainError("unsupported_schema", "The installed schema does not match this extension addition", details=observed)
-    body = _plan_body(paths, transition)
-    return {**body, "plan_digest": canonical_hash(body)}
+        raise DomainError("unsupported_schema", "The installed schema does not match this extension addition",
+                          details=observed)
+    return _signed_plan(paths, transition)
 
 
 def apply_extension_storage(paths, plan, *, previous, selected, backup, ownership):
@@ -827,8 +704,6 @@ def apply_extension_storage(paths, plan, *, previous, selected, backup, ownershi
         return _report(paths, transition, validated, applied=False, already_migrated=True, backup=None)
     return _apply_transition(paths, transition, validated, backup=backup, ownership=ownership)
 
-
-# -- command line -------------------------------------------------------------------------------------------------
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -859,15 +734,12 @@ def main(argv=None):
         else:
             result = apply_migration(paths, _read_plan(options.plan), backup=options.backup, extensions=extensions)
         response = {"ok": True, "result": result}
-        status = 0
     except DomainError as exc:
         response = {"ok": False, "error": exc.to_dict()}
-        status = 1
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
         response = {"ok": False, "error": {"code": "invalid_request", "message": str(exc), "retryable": False}}
-        status = 1
     sys.stdout.write(json.dumps(response, ensure_ascii=False, allow_nan=False) + "\n")
-    return status
+    return 0 if response["ok"] else 1
 
 
 def _selected_extensions(path):

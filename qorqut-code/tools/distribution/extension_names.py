@@ -33,26 +33,35 @@ import sys
 
 DISTRIBUTION = Path(__file__).resolve().parent
 REPOSITORY = DISTRIBUTION.parents[2]
-# Where this checkout keeps the packages of the extensions the app ships.
-PACKAGE_ROOTS = (REPOSITORY / 'qorqut-code' / 'extensions', REPOSITORY / 'extensions')
-_COMPOSE = (
-    "import importlib, inspect, json, sys; sys.path[:0] = json.loads(sys.argv[1]); "
-    "from qorqut.composition.assembly import host_assembly; from qorqut.extensions import Extension, ExtensionSet; "
-    "from qorqut.service.changes import ChangeFeed; from qorqut_operations.errors import DomainError; "
-    "from qorqut_operations.storage.inventory import compile_target\n"
-    "made, ids = [], []\n"
-    "for factory in json.loads(sys.argv[2]):\n"
-    "    module_name, _, attribute = factory.partition(':'); module = importlib.import_module(module_name)\n"
-    "    try:\n"
-    "        made.append(getattr(module, attribute)()); ids.append(made[-1].id)\n"
-    "    except DomainError:\n"
-    "        own = [value for value in vars(module).values() if inspect.isclass(value) and issubclass(value, Extension)\n"
-    "               and value.__module__ == module.__name__]\n"
-    "        if not own or any(value.storage is not Extension.storage for value in own):\n"
-    "            raise SystemExit('needs a configuration to be composed: ' + factory)\n"
-    "        ids.extend(value.id for value in own)\n"
-    "print(json.dumps({'names': sorted({name for _kind, name in compile_target(host_assembly(ChangeFeed(), "
-    "ExtensionSet(tuple(made)))).objects}), 'ids': sorted(set(ids))}))\n")
+PACKAGE_ROOTS = tuple(REPOSITORY / place for place in ('qorqut-code/extensions', 'extensions'))
+# Runs in a process of its own: argv[1] is the import path, argv[2] the factories, both JSON lists.
+_COMPOSE = '''
+import importlib, inspect, json, sys
+sys.path[:0] = json.loads(sys.argv[1])
+from qorqut.composition.assembly import host_assembly
+from qorqut.extensions import Extension, ExtensionSet
+from qorqut.service.changes import ChangeFeed
+from qorqut_operations.errors import DomainError
+from qorqut_operations.storage.inventory import compile_target
+
+made, ids = [], []
+for factory in json.loads(sys.argv[2]):
+    module_name, _, attribute = factory.partition(':')
+    module = importlib.import_module(module_name)
+    try:
+        extension = getattr(module, attribute)()
+        made.append(extension)
+        ids.append(extension.id)
+    except DomainError:
+        # Not built without a configuration: the ids are enough when no class declares storage.
+        own = [value for value in vars(module).values() if inspect.isclass(value)
+               and issubclass(value, Extension) and value.__module__ == module.__name__]
+        if not own or any(value.storage is not Extension.storage for value in own):
+            raise SystemExit('needs a configuration to be composed: ' + factory)
+        ids += [value.id for value in own]
+target = compile_target(host_assembly(ChangeFeed(), ExtensionSet(tuple(made))))
+print(json.dumps({'names': sorted({name for _, name in target.objects}), 'ids': sorted(set(ids))}))
+'''
 
 
 def _tool(name):
@@ -63,8 +72,6 @@ def _tool(name):
 
 
 def shipped_factories():
-    """The factories of every today's extension this app ships: the optional connectors (``native_extension.FACTORIES``)
-    and the extensions the app's bundle carries (``native_launch.BUNDLED_FACTORIES``)."""
     return tuple(sorted({*_tool('native_extension').FACTORIES.values(), *_tool('native_launch').BUNDLED_FACTORIES}))
 
 
@@ -73,8 +80,7 @@ def _package(factory):
 
 
 def _package_folder(factory):
-    """The folder of this tree that holds the package of ``factory``, or None when no folder of it does; ``ValueError``
-    when more than one does. A contract extension keeps its package in its ``code/`` part."""
+    """The folder of PACKAGE_ROOTS holding the factory's package (an extension keeps it in code/), or None."""
     package = _package(factory)
     found = [holder for root in PACKAGE_ROOTS if root.is_dir() for folder in sorted(root.iterdir())
              for holder in (folder, folder / 'code') if (holder / package).is_dir()]
@@ -84,53 +90,42 @@ def _package_folder(factory):
 
 
 def left_out_sentence(packages):
-    """The line said when the packages of shipped extensions are neither folders of this tree nor importable: a copy
-    without them (an export that leaves a shipped extension out) cannot put their names into a database
-    of an installation made from it, so they are left out of the names and ids, and this line says so."""
     return (f"The names and ids of the extensions in {', '.join(packages)} were not checked: this copy of Qorqbot "
             f"does not hold {'that package' if len(packages) == 1 else 'those packages'}.")
 
 
-def _shipped_names(factories):
-    return _shipped(factories)['names']
+@functools.cache
+def _shipped(factories):
+    """(object names, extension ids) of the core store with these extensions; absent packages are noted on stderr."""
+    places = {factory: _package_folder(factory) for factory in factories}
+    absent = {_package(factory) for factory, folder in places.items()
+              if folder is None and importlib.util.find_spec(_package(factory)) is None}
+    if absent:
+        print(left_out_sentence(sorted(absent)), file=sys.stderr)
+    present = [factory for factory in factories if _package(factory) not in absent]
+    if not present:
+        return (), ()
+    folders = sorted(set(places.values()) - {None})
+    done = subprocess.run(
+        [sys.executable, '-I', '-B', '-c', _COMPOSE, json.dumps([*folders, *sys.path]), json.dumps(present)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if done.returncode:
+        reason = (done.stderr.strip().splitlines() or ['no reason given'])[-1]
+        raise ValueError('The extensions the app ships could not be composed: ' + reason)
+    found = json.loads(done.stdout)
+    return tuple(found['names']), tuple(found['ids'])
+
+
+def _of_shipped(factories):
+    return _shipped(tuple(shipped_factories() if factories is None else factories))
 
 
 def shipped_ids(factories=None):
-    """The ids of the extensions the app ships (``factories``, ``shipped_factories()`` when not given)."""
-    return _shipped(tuple(shipped_factories() if factories is None else factories))['ids']
-
-
-@functools.cache
-def _shipped(factories):
-    """``{"names": ..., "ids": ..., "left_out": ...}``: the names of the core store with ``factories`` selected and the
-    ids of their extensions, composed in a process of its own from this tree's package folders, or from where the
-    package is importable here (installed as a wheel), so nothing of them is imported here. A factory whose package is
-    neither is left out, named in ``left_out`` and said once on standard error (``left_out_sentence``), so the JSON a
-    builder prints stays whole. A factory that
-    needs a configuration is left out of the names only when its module declares no storage; otherwise its names cannot
-    be known and ``ValueError`` is raised."""
-    places = {factory: _package_folder(factory) for factory in factories}
-    left_out = sorted({_package(factory) for factory, folder in places.items()
-                       if folder is None and importlib.util.find_spec(_package(factory)) is None})
-    if left_out:
-        print(left_out_sentence(left_out), file=sys.stderr)
-    factories = tuple(factory for factory in factories if _package(factory) not in left_out)
-    if not factories:
-        return {'names': (), 'ids': (), 'left_out': tuple(left_out)}
-    folders = sorted({folder for folder in places.values() if folder is not None})
-    done = subprocess.run([sys.executable, '-I', '-B', '-c', _COMPOSE, json.dumps([*folders, *sys.path]),
-                           json.dumps(list(factories))], stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    if done.returncode != 0:
-        raise ValueError('The extensions the app ships could not be composed: '
-                         + (done.stderr.strip().splitlines() or ['no reason given'])[-1])
-    found = json.loads(done.stdout)
-    return {'names': tuple(found['names']), 'ids': tuple(found['ids']), 'left_out': tuple(left_out)}
+    return _of_shipped(factories)[1]
 
 
 def core_names(extra=(), factories=None):
-    """The names of every table, index and trigger this checkout can put into a store: the app's own composition with
-    no extension and no recorded extension table, then ``extra`` contributions (tests add a core table this way), and
-    the names of the extensions the app ships (``factories``, ``shipped_factories()`` when not given)."""
+    """Every table, index and trigger name this checkout can put into a store, with extra storage contributions."""
     from qorqut.composition.assembly import HostComposition, host_contributions
     from qorqut.service.changes import ChangeFeed
     from qorqut_operations.storage.inventory import compile_target
@@ -138,25 +133,22 @@ def core_names(extra=(), factories=None):
     composition = HostComposition()
     for contribution in (*host_contributions(ChangeFeed()), *extra):
         composition.add(contribution)
-    names = {name for _kind, name in compile_target(composition.freeze()).objects}
-    return sorted(names | set(_shipped_names(tuple(shipped_factories() if factories is None else factories))))
-
-
-def taken_prefix(ext_id, names=None):
-    """Rule (b) for one id: the first name of ``names`` (``core_names()`` when not given) that starts with ``<id>_``, or
-    None."""
-    names = _every_name() if names is None else names
-    return next((name for name in names if name.startswith(ext_id + '_')), None)
+    names = {name for _, name in compile_target(composition.freeze()).objects}
+    return sorted(names.union(_of_shipped(factories)[0]))
 
 
 @functools.cache
 def _every_name():
-    """``core_names()``, composed once in a process: the bundle builder asks for every bundle it builds."""
     return tuple(core_names())
 
 
+def taken_prefix(ext_id, names=None):
+    """The first name that starts with <id>_, or None."""
+    names = _every_name() if names is None else names
+    return next((name for name in names if name.startswith(ext_id + '_')), None)
+
+
 def taken_sentence(ext_id, name):
-    """The sentence of rule (b) for ``ext_id`` and the name that starts with it."""
     return (f'the new extension id {ext_id} cannot be used, as the name {name}, which Qorqbot can put into a database, '
             f'starts with {ext_id}_.')
 
@@ -166,17 +158,14 @@ def id_sentence(short, long):
 
 
 def id_clashes(ids, shipped=None):
-    """The id rule: ``(short, long)`` for each two of ``ids`` and the ids of the extensions the app ships (``shipped``,
-    ``shipped_ids()`` when not given), at least one of them of ``ids``, where ``long`` is ``short`` followed by ``_``
-    and more: a shipped id counts as a published one."""
+    """(short, long) pairs where long is short plus _ and more; shipped ids count, but one of each pair is of ids."""
     ids = set(ids)
-    every = sorted(ids | set(shipped_ids() if shipped is None else shipped))
-    return [(short, long) for short in every for long in every if long.startswith(short + '_')
-            and (short in ids or long in ids)]
+    every = sorted(ids.union(shipped_ids() if shipped is None else shipped))
+    return [(short, long) for short in every for long in every
+            if long.startswith(short + '_') and not ids.isdisjoint((short, long))]
 
 
 def index_ids(paths):
-    """The extension ids of the index files at ``paths``; ``ValueError`` when one cannot be read."""
     from qorqut import extension_index
     found = set()
     for path in paths:
@@ -188,20 +177,19 @@ def index_ids(paths):
 
 
 def clashes(released, new=(), names=None):
-    """Every break of the three rules, one sentence each, for the ids ``released`` (ever published) and ``new`` (about
-    to be), against the core ``names`` (``core_names()`` when not given)."""
     names = core_names() if names is None else names
-    released, new = set(released), set(new) - set(released)
+    released = set(released)
+    every = released.union(new)
     found = []
-    for ext_id in sorted(released | new):
+    for ext_id in sorted(every):
         for name in names:
-            if name.startswith(ext_id + '_'):
-                found.append(f'Rule (a): the name {name}, which Qorqbot can put into a database, starts with {ext_id}_, '
-                             f'and {ext_id} is a published extension id.' if ext_id in released else
-                             f'Rule (b): {taken_sentence(ext_id, name)}')
-    for short, long in id_clashes(released | new):
-        found.append(f'The id rule: {id_sentence(short, long)}')
-    return found
+            if not name.startswith(ext_id + '_'):
+                continue
+            found.append(
+                f'Rule (a): the name {name}, which Qorqbot can put into a database, starts with {ext_id}_, '
+                f'and {ext_id} is a published extension id.' if ext_id in released
+                else f'Rule (b): {taken_sentence(ext_id, name)}')
+    return found + [f'The id rule: {id_sentence(*pair)}' for pair in id_clashes(every)]
 
 
 def main(argv=None):
@@ -209,16 +197,13 @@ def main(argv=None):
     parser.add_argument('--released', action='append', type=Path, default=[],
                         help='a released index file; give it once for each')
     parser.add_argument('--new', action='append', type=Path, default=[], help='an index file about to be released')
-    args = parser.parse_args(argv)
+    options = parser.parse_args(argv)
     try:
-        found = clashes(index_ids(args.released), index_ids(args.new))
+        found = clashes(index_ids(options.released), index_ids(options.new))
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
-    for line in found:
-        print(line)
-    if not found:
-        print('No extension id and name clash.')
+    print('\n'.join(found) if found else 'No extension id and name clash.')
     return 1 if found else 0
 
 

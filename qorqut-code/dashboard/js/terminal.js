@@ -1,179 +1,104 @@
-// Terminal mirror: one live xterm bound to an agent's background PTY on the server.
-// Output = base64 SSE frames -> xterm; keystrokes -> POST input (coalesced per flight). The PTY lives on the
-// server and persists (survives tab switches / reconnects); reconnecting replays scrollback.
-// The mirror fills the pane and re-fits on resize. Viewer controls live in the shared
-// Chat/Terminal header; all agent execution control stays in the shell.
-// The PTY is a plain shell in agents/<name>/: the owner types `claude` to start the agent. The shell
-// itself lives in a tmux session on the server and outlives the dashboard; "ended" means the
-// session is gone (Stop, or the shell exited), not that the mirror dropped.
-//
-// Chat follows the conversation in this terminal; the terminal always shows its actual shell/client.
-
-const CELL_W = 8.4, CELL_H = 18.5; // rough xterm cell metrics at 14px mono; used to size the PTY
-
-function b64ToBytes(b64) {
-  const bin = atob(b64);
-  const a = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
-  return a;
-}
-
 let _termES = null, _term = null, _termRO = null;
 
+// The server PTY keeps running; only this viewer goes.
 function teardownTerm() {
-  if (_termRO) { _termRO.disconnect(); _termRO = null; }
-  if (_termES) { _termES.close(); _termES = null; }
-  // Mark it inactive before dispose synchronously fires render/resize cleanup.
-  // Queued fit callbacks must not inspect a renderer while it is being torn down.
-  const term = _term; _term = null;
-  if (term) term.dispose();
+  _termRO?.disconnect();
+  _termES?.close();
+  // _term is cleared first: dispose() fires render and resize callbacks that must not see it
+  const term = _term;
+  _termRO = _termES = _term = null;
+  term?.dispose();
 }
 
-// Mount a live terminal for `agent` into `pane` (an element). `onStat(t)` gets
-// "live" / "ended" / "disconnected" so a caller can reflect it.
-// Closing a viewer leaves the server PTY running.
+// onStat gets "live", "ended" or "disconnected". Returns a function that drops unsent input and closes the viewer.
 function mountTerminal(agent, pane, onStat, terminalBase) {
   teardownTerm();
   pane.innerHTML = '<div class="termpane"><div class="termhost" id="termhost"></div></div>';
   const host = $("#termhost", pane);
-
   const term = new Terminal({
-    fontFamily: "var(--mono, ui-monospace, monospace)",
-    fontSize: 14,
-    cursorBlink: true,
-    scrollback: 8000,
-    theme: { background: "#0b0e14", foreground: "#c8d3e0", cursor: "#7dd3fc" },
+    fontFamily: 'var(--mono, ui-monospace, monospace)', fontSize: 14, cursorBlink: true, scrollback: 8000,
+    theme: {background: '#0b0e14', foreground: '#c8d3e0', cursor: '#7dd3fc'},
   });
   term.open(host);
   _term = term;
+  const sized = () => host.clientWidth && host.clientHeight;
+  const sendSize = () => post(`${terminalBase}/resize`, {cols: term.cols, rows: term.rows});
 
-  // Size the PTY to fill the pane exactly. Use xterm's MEASURED cell size (falling back to a
-  // rough estimate before the first render) — an estimate that runs large would ask for more
-  // rows than fit, pushing the shell's bottom line (its input) below the clip. Floor so the
-  // grid never exceeds the visible area, then pin the view to the bottom.
-  const cell = () => {
-    const d = term._core && term._core._renderService && term._core._renderService.dimensions;
-    const c = d && d.css && d.css.cell;
-    return { w: (c && c.width) || CELL_W, h: (c && c.height) || CELL_H };
-  };
   const fit = () => {
-    if (_term !== term || !host.isConnected || !host.clientWidth || !host.clientHeight) return; // hidden viewers must not resize the shared PTY
-    const { w, h } = cell();
-    // `.termhost` includes its own padding in clientWidth/clientHeight. Measure its
-    // content box, including the native xterm scrollbar gutter, so the PTY never
-    // gets more columns or rows than the visible terminal can render.
-    const style = typeof getComputedStyle === "function"
-      ? getComputedStyle(host)
-      : { paddingLeft: 0, paddingRight: 0, paddingTop: 0, paddingBottom: 0 };
-    const viewport = host.querySelector(".xterm-viewport");
-    const px = value => Number.parseFloat(value) || 0;
+    // a hidden viewer must not resize the shared PTY
+    if (_term !== term || !host.isConnected || !sized()) return;
+    // xterm's measured cell, else an estimate for 14px mono; too large an estimate would clip the input line
+    const cell = term._core?._renderService?.dimensions?.css?.cell;
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(host) : {};
+    const px = name => Number.parseFloat(style[name]) || 0;
+    const viewport = host.querySelector('.xterm-viewport');
     const gutter = viewport ? Math.max(0, viewport.offsetWidth - viewport.clientWidth) : 0;
-    const width = Math.max(0, host.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - gutter);
-    const height = Math.max(0, host.clientHeight - px(style.paddingTop) - px(style.paddingBottom));
-    const cols = Math.max(20, Math.floor(width / w));
-    const rows = Math.max(6, Math.floor(height / h));
-    if (cols !== term.cols || rows !== term.rows) {
-      const atBottom = term.buffer.active.viewportY >= term.buffer.active.baseY;
-      term.resize(cols, rows);
-      post(`${terminalBase}/resize`, { cols, rows });
-      if (atBottom) term.scrollToBottom();
-    }
+    const width = Math.max(0, host.clientWidth - px('paddingLeft') - px('paddingRight') - gutter);
+    const height = Math.max(0, host.clientHeight - px('paddingTop') - px('paddingBottom'));
+    const cols = Math.max(20, Math.floor(width / (cell?.width || 8.4))), rows = Math.max(6, Math.floor(height / (cell?.height || 18.5)));
+    if (cols === term.cols && rows === term.rows) return;
+    const atBottom = term.buffer.active.viewportY >= term.buffer.active.baseY;
+    term.resize(cols, rows);
+    sendSize();
+    if (atBottom) term.scrollToBottom();
   };
-  requestAnimationFrame(fit); // let the font metrics settle, then fit to real cell size
-  let rt;
-  _termRO = new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(fit, 100); });
+  requestAnimationFrame(fit);
+  let settle;
+  _termRO = new ResizeObserver(() => { clearTimeout(settle); settle = setTimeout(fit, 100); });
   _termRO.observe(host);
 
-  const setStat = t => {
+  const report = status => {
     if (_term !== term) return;
-    if (onStat) { try { onStat(t); } catch (e) {} }
+    try { onStat?.(status); } catch {}
   };
 
-  // output: base64 SSE frames -> xterm. On a real drop, close (no auto-retry, which would
-  // replay the whole scrollback and duplicate it) and report the disconnected state.
-  let nextReplay = false, replaying = false, outputQueue = Promise.resolve(), streamed = false;
-  const clearScreen = () => { outputQueue = outputQueue.then(() => { if (_term === term) term.reset(); }); };
-  const openStream = () => {
-    _termES?.close(); _termES = null;
-    if (streamed) clearScreen();
-    streamed = true;
-    const es = new EventSource(evUrl(`${terminalBase}/stream`));
-    _termES = es;
-    // The first layout pass can precede server-side preparation; size again once attached.
-    es.onopen = () => { if (_term === term && host.clientWidth && host.clientHeight) post(`${terminalBase}/resize`, { cols: term.cols, rows: term.rows }); };
-    es.addEventListener('replay', () => { nextReplay = true; });
-    es.onmessage = ev => {
-      const replay = nextReplay; nextReplay = false;
-      outputQueue = outputQueue.then(() => new Promise(resolve => {
-        if (_term !== term) return resolve();
-        replaying = replay;
-        try { term.write(b64ToBytes(ev.data), () => { replaying = false; resolve(); }); }
-        catch (_) { replaying = false; resolve(); }
-      }));
-      setStat("live");
-    };
-    es.addEventListener("done", () => setStat("ended"));
-    es.onerror = () => {
-      es.close(); if (_termES === es) _termES = null;
-      setStat("disconnected");
-    };
+  let replayNext = false, replaying = false, written = Promise.resolve();
+  const stream = _termES = new EventSource(evUrl(`${terminalBase}/stream`));
+  // the first layout can precede the server's preparation, so the size is sent again once attached
+  stream.onopen = () => { if (_term === term && sized()) sendSize(); };
+  stream.addEventListener('replay', () => { replayNext = true; });
+  stream.onmessage = ({data}) => {
+    const replay = replayNext;
+    replayNext = false;
+    written = written.then(() => new Promise(resolve => {
+      if (_term !== term) return resolve();
+      const done = () => { replaying = false; resolve(); };
+      replaying = replay;
+      try {
+        const binary = atob(data), bytes = new Uint8Array(binary.length);
+        for (let i = binary.length; i--;) bytes[i] = binary.charCodeAt(i);
+        term.write(bytes, done);
+      } catch { done(); }
+    }));
+    report('live');
+  };
+  stream.addEventListener('done', () => report('ended'));
+  // no retry: it would replay the whole scrollback a second time
+  stream.onerror = () => {
+    stream.close();
+    if (_termES === stream) _termES = null;
+    report('disconnected');
   };
 
-  openStream();
-
-  // Coalesce keystrokes while a request is in flight; never replay a failed write.
-  const inputQueue = [];   // oldest first: {data, waiters}
-  let inputFlushing = false, inputFailed = false;
-  const dropChunks = match => {
-    for (let i = inputQueue.length - 1; i >= 0; i--) {
-      const chunk = inputQueue[i];
-      if (!match(chunk)) continue;
-      inputQueue.splice(i, 1);
-      chunk.data = '';
-      chunk.waiters.splice(0, chunk.waiters.length).forEach(resolve => resolve(false));
+  // keystrokes coalesce while a request is in flight; a failed write stops input for good
+  let queued = '', sending = false, failed = false;
+  const flush = async () => {
+    if (sending) return;
+    sending = true;
+    while (!failed && _term === term && queued) {
+      const data = queued.slice(0, 57344); // the server bounds the size of one request
+      queued = queued.slice(data.length);
+      try { failed = !!(await post(`${terminalBase}/input`, {data})).error; } catch { failed = true; }
+      if (failed) report('disconnected');
     }
+    sending = false;
   };
-  const flushInput = async () => {
-    if (inputFlushing) return;
-    inputFlushing = true;
-    try {
-      while (!inputFailed && _term === term && inputQueue.length) {
-        const chunk = inputQueue[0];
-        // Stay under the server's per-request input bound; a rare oversized paste drains in order across requests.
-        const data = chunk.data.slice(0, 57344);
-        chunk.data = chunk.data.slice(data.length);
-        const waiters = chunk.data ? [] : chunk.waiters.splice(0, chunk.waiters.length);
-        let delivered = !data;
-        if (data) {
-          try {
-            const result = await post(`${terminalBase}/input`, { data });
-            delivered = !result.error;
-          } catch (_) { delivered = false; }
-        }
-        if (!delivered) { inputFailed = true; setStat('disconnected'); }
-        waiters.forEach(resolve => resolve(delivered));
-        if (!chunk.data && !chunk.waiters.length) { const at = inputQueue.indexOf(chunk); if (at >= 0) inputQueue.splice(at, 1); }
-      }
-    } finally {
-      inputFlushing = false;
-      if (inputFailed || _term !== term) dropChunks(() => true);
-    }
-  };
-  const sendInput = d => {
-    if (inputFailed || _term !== term) return Promise.resolve(false);
-    let chunk = inputQueue[inputQueue.length - 1];
-    if (!chunk) { chunk = { data: '', waiters: [] }; inputQueue.push(chunk); }
-    chunk.data += d;
-    const delivered = new Promise(resolve => chunk.waiters.push(resolve));
-    flushInput();
-    return delivered;
-  };
-  term.onData(d => {
-    // Replaying old terminal queries must not type their generated replies into
-    // the current shell. Keep ordinary keystrokes and live protocol replies.
-    if (replaying && /^\x1b\[(?:\?|>)?[0-9;]*[cnR]$/.test(d)) return;
-    sendInput(d);
+  term.onData(typed => {
+    // replayed terminal queries must not type their generated replies into the shell
+    if (failed || _term !== term || (replaying && /^\x1b\[(?:\?|>)?[0-9;]*[cnR]$/.test(typed))) return;
+    queued += typed;
+    flush();
   });
 
-  return () => { dropChunks(() => true); teardownTerm(); };
+  return () => { queued = ''; teardownTerm(); };
 }

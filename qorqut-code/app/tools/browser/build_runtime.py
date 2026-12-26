@@ -1,19 +1,3 @@
-"""Build this directory's private Node runtime and locked npm packages (candidate artifact construction only).
-
-Run from a checkout as ``/usr/bin/python3 -I tools/browser/build_runtime.py``. It changes no host state: nothing
-is installed globally and no shell startup, system PATH, nvm default, service or global browser is touched. It
-
-* downloads the one pinned official Node distribution over HTTPS and verifies its SHA-256 BEFORE anything is
-  extracted or executed;
-* extracts only the expected top-level directory, refusing traversal, absolute or escaping links, hard links,
-  devices and oversized archives, into a private temporary directory beside the outputs;
-* runs the locked ``npm ci`` with that Node and its own npm by absolute path and a child-only environment, so
-  a host Node or npm can never satisfy it;
-* publishes ``node/`` and ``node_modules/`` next to this script, replacing only a previous output this builder
-  can prove it generated (a marked ``node/``, an npm-generated ``node_modules/``), never any other path.
-
-Both outputs are declared ``build_outputs`` of the core release component and are ignored by Git.
-"""
 import hashlib
 import json
 import lzma
@@ -41,10 +25,11 @@ RUNTIME = Path(__file__).resolve().parent
 LIMITS = {"archive": 128 << 20, "unpacked": 1 << 30, "members": 50_000}
 PASSTHROUGH = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
                "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS")
+_PACKAGE_FILES = ("package.json", "package-lock.json")
 
 
 class BuildError(Exception):
-    """A refusal or failure that leaves every previous output untouched."""
+    pass
 
 
 def check_host(system=None, machine=None):
@@ -61,19 +46,20 @@ class _HttpsOnly(urllib.request.HTTPRedirectHandler):
 
 
 def fetch(url, destination, *, limit=LIMITS["archive"], timeout=60):
-    """Stream one HTTPS URL to ``destination`` and return its SHA-256."""
     if not url.lower().startswith("https://"):
         raise BuildError("The Node archive must be downloaded over HTTPS")
+    too_large = "The Node archive is larger than the allowed size"
     digest, size = hashlib.sha256(), 0
     try:
-        with urllib.request.build_opener(_HttpsOnly).open(url, timeout=timeout) as response, open(destination, "xb") as target:
+        opener = urllib.request.build_opener(_HttpsOnly)
+        with opener.open(url, timeout=timeout) as response, open(destination, "xb") as target:
             declared = response.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > limit:
-                raise BuildError("The Node archive is larger than the allowed size")
+                raise BuildError(too_large)
             while chunk := response.read(1 << 20):
                 size += len(chunk)
                 if size > limit:
-                    raise BuildError("The Node archive is larger than the allowed size")
+                    raise BuildError(too_large)
                 digest.update(chunk)
                 target.write(chunk)
     except OSError as error:
@@ -90,17 +76,14 @@ def _sha256(path):
 
 
 def _link_target_is_safe(name, target):
-    """Only leading ``..`` steps then plain names, resolving inside the top directory (no ``link/..`` tricks)."""
+    """``..`` is only allowed in front, so there are no ``link/..`` tricks."""
     if not target or "\0" in target or "\\" in target or target.startswith("/"):
         return False
     parts = [part for part in target.split("/") if part not in {"", "."}]
-    ups = 0
-    while ups < len(parts) and parts[ups] == "..":
-        ups += 1
-    if ".." in parts[ups:]:
-        return False
+    while parts and parts[0] == "..":
+        del parts[0]
     resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
-    return resolved == TOP or resolved.startswith(TOP + "/")
+    return ".." not in parts and (resolved == TOP or resolved.startswith(TOP + "/"))
 
 
 def _member_parts(name):
@@ -113,6 +96,7 @@ def _member_parts(name):
 
 
 def _real_directory(path):
+    """True: directory. False: anything else, links included. None: nothing there."""
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
     except FileNotFoundError:
@@ -132,22 +116,21 @@ def _ensure_parent(root, parts):
 
 
 def extract(archive, destination):
-    """Extract ``archive`` (already hash-verified) into ``destination``; return the top directory."""
     destination = Path(destination)
     destination.mkdir(parents=True, mode=0o700)
-    total = count = 0
+    total = 0
     try:
         with tarfile.open(archive, "r:xz") as tar:
-            for member in tar:
-                count += 1
+            for count, member in enumerate(tar, 1):
                 if count > LIMITS["members"]:
                     raise BuildError("The Node archive holds too many entries")
                 parts = _member_parts(member.name)
                 target = _ensure_parent(destination, parts)
                 if member.type == tarfile.DIRTYPE:
-                    if _real_directory(target) is None:
+                    state = _real_directory(target)
+                    if state is None:
                         os.mkdir(target, 0o755)
-                    elif not _real_directory(target):
+                    elif not state:
                         raise BuildError(f"Archive directory replaces a link or file: {member.name}")
                 elif member.type in {tarfile.REGTYPE, tarfile.AREGTYPE}:
                     total += member.size
@@ -163,37 +146,31 @@ def extract(archive, destination):
                         raise BuildError(f"Unsafe archive link: {member.name} -> {member.linkname}")
                     os.symlink(member.linkname, target)
                 else:
-                    raise BuildError(f"Unsupported archive entry type in {member.name}: only files, directories and safe symlinks")
+                    raise BuildError(f"Unsupported archive entry type in {member.name}: "
+                                     "only files, directories and safe symlinks")
     except (tarfile.TarError, lzma.LZMAError, OSError, EOFError) as error:
         raise BuildError(f"Could not safely extract the Node archive: {error}") from error
     root = destination / TOP
-    real = os.path.realpath(root)
+    inside = os.path.realpath(root) + "/"
     for directory, names, files in os.walk(root):
         for name in names + files:
             path = os.path.join(directory, name)
-            if os.path.islink(path) and not (os.path.realpath(path) + "/").startswith(real + "/"):
+            if os.path.islink(path) and not (os.path.realpath(path) + "/").startswith(inside):
                 raise BuildError(f"Archive link escapes the runtime: {os.path.relpath(path, root)}")
     return root
 
 
 def _executable(path):
-    try:
-        info = os.stat(path)
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK)
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def child_environment(node_bin, home):
-    """Nothing is inherited except proxy/CA settings: the bundled Node and npm are first on a child-only PATH."""
     home = Path(home)
     env = {"PATH": f"{node_bin}:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(home / "tmp"), "LANG": "C.UTF-8",
            "npm_config_cache": str(home / "npm-cache"), "npm_config_userconfig": str(home / "npmrc"),
            "npm_config_globalconfig": str(home / "npmrc-global"), "npm_config_update_notifier": "false",
            "npm_config_audit": "false", "npm_config_fund": "false"}
-    for name in PASSTHROUGH:
-        if os.environ.get(name):
-            env[name] = os.environ[name]
+    env.update((name, os.environ[name]) for name in PASSTHROUGH if os.environ.get(name))
     (home / "tmp").mkdir(parents=True, exist_ok=True, mode=0o700)
     return env
 
@@ -209,7 +186,6 @@ def _run(label, argv, env, cwd):
 
 
 def verify_node(root, home, *, node_version=NODE_VERSION, npm_version=NPM_VERSION):
-    """Only now, after the archive hash matched, is anything from it executed."""
     node, npm_cli = root / "bin/node", root / "lib/node_modules/npm/bin/npm-cli.js"
     if not _executable(node) or not npm_cli.is_file():
         raise BuildError("The extracted Node distribution lacks bin/node or its bundled npm")
@@ -224,21 +200,21 @@ def verify_node(root, home, *, node_version=NODE_VERSION, npm_version=NPM_VERSIO
 
 
 def install_packages(runtime, root, work, env, node, npm_cli):
-    """The locked ``npm ci`` from copies of package.json/package-lock.json, so the real output is never half-written."""
     application = work / "application"
     application.mkdir(mode=0o700)
-    for name in ("package.json", "package-lock.json"):
+    for name in _PACKAGE_FILES:
         shutil.copyfile(runtime / name, application / name)
-    _run("npm ci", [str(node), str(npm_cli), "ci", "--prefix", str(application), "--no-audit", "--no-fund"], env, application)
-    pins = json.loads((runtime / "package.json").read_text())["dependencies"]
-    for name, version in pins.items():
+    _run("npm ci", [str(node), str(npm_cli), "ci", "--prefix", str(application), "--no-audit", "--no-fund"],
+         env, application)
+    modules = application / "node_modules"
+    for name, version in json.loads((runtime / "package.json").read_text())["dependencies"].items():
         try:
-            found = json.loads((application / "node_modules" / name / "package.json").read_text())["version"]
+            found = json.loads((modules / name / "package.json").read_text())["version"]
         except (OSError, ValueError, KeyError) as error:
             raise BuildError(f"npm ci did not install {name}") from error
         if found != version:
             raise BuildError(f"npm ci installed {name} {found}, expected {version}")
-    return application / "node_modules"
+    return modules
 
 
 def _generated_node(path):
@@ -254,21 +230,17 @@ def _generated_modules(path):
 
 
 def _plan(runtime):
-    """Which existing outputs may be replaced. An occupant this builder did not generate is a refusal."""
     plan = []
     for name, generated in (("node", _generated_node), ("node_modules", _generated_modules)):
         path = runtime / name
-        if not (path.exists() or path.is_symlink()):
-            plan.append((name, False))
-        elif generated(path):
-            plan.append((name, True))
-        else:
+        exists = path.exists() or path.is_symlink()
+        if exists and not generated(path):
             raise BuildError(f"{path} exists and is not an output generated by {GENERATOR}; it will not be replaced")
+        plan.append((name, exists))
     return plan
 
 
 def publish(runtime, work, staged, plan):
-    """Swap each staged output in; restore the previous outputs if anything fails part-way."""
     moved, placed = [], []
     try:
         for name, exists in plan:
@@ -296,7 +268,7 @@ def _remove_leftovers(runtime):
 def build(runtime=RUNTIME, *, download=fetch, url=ARCHIVE_URL, sha256=ARCHIVE_SHA256, log=print):
     runtime = Path(runtime)
     check_host()
-    for name in ("package.json", "package-lock.json"):
+    for name in _PACKAGE_FILES:
         if not (runtime / name).is_file():
             raise BuildError(f"{runtime / name} is missing")
     plan = _plan(runtime)
@@ -312,9 +284,9 @@ def build(runtime=RUNTIME, *, download=fetch, url=ARCHIVE_URL, sha256=ARCHIVE_SH
         log("archive digest verified; extracting")
         root = extract(archive, work / "unpacked")
         env, node, npm_cli = verify_node(root, work / "home")
-        (root / MARKER).write_text(json.dumps({
-            "schema_version": 1, "generator": GENERATOR, "node_version": NODE_VERSION, "npm_version": NPM_VERSION,
-            "archive_url": url, "archive_sha256": sha256}, indent=2) + "\n")
+        marker = {"schema_version": 1, "generator": GENERATOR, "node_version": NODE_VERSION, "npm_version": NPM_VERSION,
+                  "archive_url": url, "archive_sha256": sha256}
+        (root / MARKER).write_text(json.dumps(marker, indent=2) + "\n")
         modules = install_packages(runtime, root, work, env, node, npm_cli)
         publish(runtime, work, {"node": root, "node_modules": modules}, plan)
         log(f"published {runtime / 'node'} (node v{NODE_VERSION}, npm {NPM_VERSION}) and {runtime / 'node_modules'}")

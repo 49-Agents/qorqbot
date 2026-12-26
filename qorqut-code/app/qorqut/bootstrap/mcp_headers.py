@@ -1,5 +1,3 @@
-"""Print scoped bearer headers for Claude's shared HTTP MCP connection."""
-
 from __future__ import annotations
 
 import argparse

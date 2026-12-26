@@ -13,6 +13,10 @@ from pathlib import Path
 import re
 import statistics
 
+LIMIT = 8 * 1024 * 1024
+MCP = "mcp__qorqut__"
+RESULT_STATUSES = {"ok", "signoff_required", "accepted", "error"}
+
 
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -27,153 +31,156 @@ def text_content(value):
 
 
 def json_objects(text):
-    decoder = json.JSONDecoder()
-    offset = 0
+    decode, offset = json.JSONDecoder().raw_decode, 0
     while (start := text.find("{", offset)) >= 0:
         try:
-            value, end = decoder.raw_decode(text, start)
+            value, offset = decode(text, start)
         except ValueError:
             offset = start + 1
-            continue
-        yield value
-        offset = end
-
-
-RESULT_STATUSES = {"ok", "signoff_required", "accepted", "error"}
+        else:
+            yield value
 
 
 def is_envelope(value):
-    # Historical envelopes always carried request_id; slimmed wire envelopes
-    # drop it on success but keep status plus at least one result member.
-    if not isinstance(value, dict) or value.get("status") not in RESULT_STATUSES:
-        return False
-    return any(key in value for key in ("request_id", "data", "error", "signoff", "job"))
+    # Slimmed wire envelopes drop request_id on success.
+    return (isinstance(value, dict) and value.get("status") in RESULT_STATUSES
+            and any(key in value for key in ("request_id", "data", "error", "signoff", "job")))
+
+
+def _decoded(content):
+    try:
+        return json.loads(text_content(content))
+    except ValueError:
+        return None
 
 
 def envelopes(value):
+    """Yields (envelope, wire_chars, was_duplicated_as_text)."""
     if not isinstance(value, dict):
         return
-    if isinstance(value.get("structuredContent"), dict):
-        structured = value["structuredContent"]
-        serialized = text_content(value.get("content"))
-        try:
-            duplicate = json.loads(serialized) == structured
-        except ValueError:
-            duplicate = False
+    structured = value.get("structuredContent")
+    if isinstance(structured, dict):
+        # Decoded even for a non-envelope: a content block whose text is not a string must still raise.
+        duplicate = _decoded(value.get("content")) == structured
         if is_envelope(structured):
             yield structured, len(compact(value)), duplicate
         return
     if is_envelope(value):
         yield value, len(compact(value)), False
         return
-    # Text-only MCP results still wrap serialized JSON. Count their wire wrapper
-    # once, just as for the historical text + structured result above.
     if isinstance(value.get("content"), list):
-        serialized = text_content(value["content"])
-        try:
-            decoded = json.loads(serialized)
-        except ValueError:
-            decoded = None
+        decoded = _decoded(value["content"])
         if is_envelope(decoded):
             yield decoded, len(compact(value)), False
             return
     for child in value.values():
-        if isinstance(child, dict):
-            yield from envelopes(child)
-        elif isinstance(child, list):
-            for item in child:
+        for item in child if isinstance(child, list) else [child]:
+            if isinstance(item, dict):
                 yield from envelopes(item)
 
 
 def summarize(values):
-    ordered = sorted(values)
-    return {"count": len(values), "total_chars": sum(values),
+    ordered, count = sorted(values), len(values)
+    return {"count": count, "total_chars": sum(values),
             "median_chars": int(statistics.median(values)) if values else 0,
-            "p95_chars": ordered[min(len(ordered) - 1, int(len(ordered) * .95))] if values else 0,
+            "p95_chars": ordered[min(count - 1, int(count * .95))] if values else 0,
             "max_chars": max(values, default=0)}
 
 
-def call_grouping(records):
-    """Count explicit grouping evidence, not inferred provider round trips.
+def read_copy(path, message):
+    with path.open("rb") as stream:
+        raw = stream.read(LIMIT + 1)
+    if len(raw) > LIMIT:
+        raise ValueError(message)
+    return raw
 
-    Claude streaming fragments share message.id; Codex exec source is inspected,
-    never executed. Static references cannot count loop iterations or dynamic
-    dispatch. An exec may also yield and require separate wait calls.
-    """
-    claude, codex = defaultdict(dict), {}
-    ungrouped = set()
+
+def jsonl(raw, counts, invalid):
+    for line in raw.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+        if isinstance(record, dict):
+            yield record
+        else:
+            counts[invalid] += 1
+
+
+def message_blocks(record):
+    message = record.get("message", {})
+    content = message.get("content", []) if isinstance(message, dict) else []
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def call_grouping(records):
+    claude, codex, ungrouped = defaultdict(dict), {}, set()
     for record in records:
         message = record.get("message", {})
         if isinstance(message, dict) and message.get("role") == "assistant":
-            content = message.get("content", [])
-            for block in content if isinstance(content, list) else []:
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
+            for block in message_blocks(record):
                 name, identity = block.get("name", ""), block.get("id")
-                if not isinstance(name, str) or not identity:
+                if block.get("type") != "tool_use" or not isinstance(name, str) or not identity:
                     continue
                 if message.get("id"):
                     claude[message["id"]][identity] = name
-                elif name.startswith("mcp__qorqut__"):
+                elif name.startswith(MCP):
                     ungrouped.add(identity)
         payload = record.get("payload", {})
-        if record.get("type") != "response_item" or not isinstance(payload, dict):
-            continue
-        if payload.get("type") not in {"function_call", "custom_tool_call"} or not payload.get("call_id"):
+        if (record.get("type") != "response_item" or not isinstance(payload, dict)
+                or payload.get("type") not in {"function_call", "custom_tool_call"} or not payload.get("call_id")):
             continue
         name = payload.get("name", "")
         source = payload.get("input", payload.get("arguments", ""))
-        if name.startswith("mcp__qorqut__"):
+        if name.startswith(MCP):
             codex[payload["call_id"]] = ([name], False, False)
         elif name in {"exec", "functions.exec"} and isinstance(source, str):
             names = re.findall(r"tools\.(mcp__qorqut__[a-zA-Z0-9_]+)\s*\(", source)
             if names:
                 codex[payload["call_id"]] = (names, "Promise.all" in source,
-                    bool(re.search(r"\bfor\s*\(|\.map\s*\(", source)))
-    groups = [[name.removeprefix("mcp__qorqut__") for name in group.values()
-               if name.startswith("mcp__qorqut__")] for group in claude.values()]
+                                             bool(re.search(r"\bfor\s*\(|\.map\s*\(", source)))
+    groups = [[name.removeprefix(MCP) for name in group.values() if name.startswith(MCP)] for group in claude.values()]
     groups = [group for group in groups if group]
-    widths = Counter(len(group) for group in groups)
-    examples = Counter(tuple(group) for group in groups if len(group) > 1)
+    widths = Counter(map(len, groups))
+    shapes = Counter(tuple(group) for group in groups if len(group) > 1)
+    outer = codex.values()
     return {
         "claude": {"assistant_messages": len(groups), "tool_calls": sum(map(len, groups)),
-            "multi_call_messages": sum(count for width, count in widths.items() if width > 1),
-            "calls_per_message": dict(sorted(widths.items())), "ungrouped_calls": len(ungrouped),
-            "multi_call_shapes": [{"operations": list(shape), "count": count}
-                                  for shape, count in examples.most_common(10)]},
+                   "multi_call_messages": sum(count for width, count in widths.items() if width > 1),
+                   "calls_per_message": dict(sorted(widths.items())), "ungrouped_calls": len(ungrouped),
+                   "multi_call_shapes": [{"operations": list(shape), "count": count}
+                                         for shape, count in shapes.most_common(10)]},
         "codex": {"outer_calls_with_static_mcp_references": len(codex),
-            "multiple_static_references": sum(len(names) > 1 for names, _, _ in codex.values()),
-            "promise_all_markers": sum(parallel for _, parallel, _ in codex.values()),
-            "loop_markers": sum(loop for _, _, loop in codex.values()),
-            "grouping_or_loop_markers": sum(len(names) > 1 or loop for names, _, loop in codex.values())},
+                  "multiple_static_references": sum(len(names) > 1 for names, _, _ in outer),
+                  "promise_all_markers": sum(parallel for _, parallel, _ in outer),
+                  "loop_markers": sum(loop for _, _, loop in outer),
+                  "grouping_or_loop_markers": sum(len(names) > 1 or loop for names, _, loop in outer)},
     }
 
 
 def analyze(path):
-    with path.open("rb") as stream:
-        raw = stream.read(8 * 1024 * 1024 + 1)
-    if len(raw) > 8 * 1024 * 1024:
-        raise ValueError("Transcript copy exceeds the 8 MiB audit bound")
-    calls, seen = {}, set()
-    sizes, canonical, fields = defaultdict(list), defaultdict(list), Counter()
-    counts = Counter()
-    first, last = None, None
+    raw = read_copy(path, "Transcript copy exceeds the 8 MiB audit bound")
+    calls, seen, records, stamps = {}, set(), [], []
+    sizes, canonical = defaultdict(list), defaultdict(list)
+    fields, counts = Counter(), Counter()
 
-    def result(identity, names, body, runtime):
-        if identity in seen or not any("mcp__qorqut__" in name for name in names):
+    def result(identity, body, runtime):
+        names = calls.get(identity, [])
+        if identity in seen or not any(MCP in name for name in names):
             return
         seen.add(identity)
         text = text_content(body)
-        operation = names[0].split("mcp__qorqut__")[-1] if len(names) == 1 else "<exec-batch>"
+        operation = names[0].split(MCP)[-1] if len(names) == 1 else "<exec-batch>"
         sizes[operation].append(len(text))
         counts[runtime + "_result_messages"] += 1
         for value in json_objects(text):
             for envelope, wire_chars, duplicate in envelopes(value):
+                size = len(compact(envelope))
                 counts["envelopes"] += 1
                 counts["duplicated_envelopes"] += duplicate
                 counts["envelope_wire_chars"] += wire_chars
-                counts["single_copy_envelope_chars"] += len(compact(envelope))
-                canonical[operation].append(len(compact(envelope)))
+                counts["single_copy_envelope_chars"] += size
+                canonical[operation].append(size)
                 for key, child in envelope.items():
                     if key == "data" and isinstance(child, dict):
                         for subkey, subvalue in child.items():
@@ -181,50 +188,37 @@ def analyze(path):
                     else:
                         fields["envelope." + key] += len(compact(child))
 
-    records = []
-    for line in raw.splitlines():
-        try:
-            record = json.loads(line)
-        except ValueError:
-            counts["invalid_json_lines"] += 1
-            continue
-        if not isinstance(record, dict):
-            counts["invalid_json_lines"] += 1
-            continue
+    for record in jsonl(raw, counts, "invalid_json_lines"):
         records.append(record)
-        timestamp = record.get("timestamp")
-        if timestamp:
-            first = first or timestamp
-            last = timestamp
-        payload = record.get("payload", {})
+        if record.get("timestamp"):
+            stamps.append(record["timestamp"])
         if record.get("type") == "response_item":
-            kind = payload.get("type")
-            identity = payload.get("call_id")
+            payload = record.get("payload", {})
+            kind, identity = payload.get("type"), payload.get("call_id")
             if kind in {"function_call", "custom_tool_call"}:
                 name = payload.get("name", "")
-                calls[identity] = ([name] if "mcp__qorqut__" in name else
-                    re.findall(r"tools\.([a-zA-Z0-9_]+)", payload.get("input", payload.get("arguments", ""))))
+                calls[identity] = ([name] if MCP in name else
+                                   re.findall(r"tools\.([a-zA-Z0-9_]+)", payload.get("input", payload.get("arguments", ""))))
             elif kind in {"function_call_output", "custom_tool_call_output"}:
-                result(identity, calls.get(identity, []), payload.get("output"), "codex")
-        message = record.get("message", {})
-        content = message.get("content", []) if isinstance(message, dict) else []
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_use":
-                    calls[block["id"]] = [block["name"]]
-                elif block.get("type") == "tool_result":
-                    identity = block.get("tool_use_id")
-                    result(identity, calls.get(identity, []), block.get("content"), "claude")
+                result(identity, payload.get("output"), "codex")
+        for block in message_blocks(record):
+            if block.get("type") == "tool_use":
+                calls[block["id"]] = [block["name"]]
+            elif block.get("type") == "tool_result":
+                result(block.get("tool_use_id"), block.get("content"), "claude")
         if record.get("type") == "system" and record.get("hookAdditionalContext"):
-            # Hook logs may repeat delivered content: report separately, not as MCP.
+            # Hook logs may repeat delivered content, so they are not counted as MCP.
             counts["logged_hook_context_chars"] += len(text_content(record["hookAdditionalContext"]))
     return {"file": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
-            "first_timestamp": first, "last_timestamp": last, "counts": dict(counts),
+            "first_timestamp": stamps[0] if stamps else None, "last_timestamp": stamps[-1] if stamps else None,
+            "counts": dict(counts),
             "results": {key: summarize(value) for key, value in sorted(sizes.items())},
             "canonical_envelopes": {key: summarize(value) for key, value in sorted(canonical.items())},
             "field_chars": dict(fields.most_common(25)), "call_grouping": call_grouping(records)}
+
+
+def symlinked(path):
+    return any(part.is_symlink() for part in (path, *path.parents))
 
 
 def main():
@@ -236,16 +230,16 @@ def main():
         parser.error("latest-per-directory must be between 1 and 20")
     files = set()
     for path in args.paths:
-        if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+        if symlinked(path):
             parser.error("Transcript input cannot follow symlinks")
         if path.is_dir():
-            files.update(sorted(path.glob("*.jsonl"), key=lambda item: (item.stat().st_mtime, item.name),
-                                reverse=True)[:args.latest_per_directory])
+            latest = sorted(path.glob("*.jsonl"), key=lambda item: (item.stat().st_mtime, item.name), reverse=True)
+            files.update(latest[:args.latest_per_directory])
         else:
             files.add(path)
     reports = []
     for path in sorted(files):
-        if path.is_symlink() or not path.is_file() or path.suffix != ".jsonl" or path.stat().st_size > 8 * 1024 * 1024:
+        if path.is_symlink() or not path.is_file() or path.suffix != ".jsonl" or path.stat().st_size > LIMIT:
             parser.error("Expected a regular transcript copy no larger than 8 MiB")
         reports.append(analyze(path))
     print(json.dumps({"measurement": "characters, not provider tokens; logged copies are not proof of model-visible context",

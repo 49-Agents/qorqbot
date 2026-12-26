@@ -24,10 +24,9 @@ The report lists exactly the environments, wheels and components checked and eve
 any. It runs no behavioral test: the installed behavior is accepted by the final assembly, not here.
 """
 
-from __future__ import annotations
-
 import importlib.util
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -39,22 +38,21 @@ import sys
 import tempfile
 import zipfile
 
-_spec = importlib.util.spec_from_file_location("qorqut_source_snapshot", Path(__file__).resolve().parents[1] / "qorqut/source_snapshot.py")
+_spec = importlib.util.spec_from_file_location("qorqut_source_snapshot",
+                                               Path(__file__).resolve().parents[1] / "qorqut/source_snapshot.py")
 _snapshot = importlib.util.module_from_spec(_spec)
+# Compiled here, not imported, so no bytecode is written into the checked tree.
 exec(compile(Path(_spec.origin).read_bytes(), _spec.origin, "exec"), _snapshot.__dict__)
 
 PROBE = Path(__file__).with_name("installed_host_probe.py")
 HEX40 = re.compile(r"[0-9a-f]{40}")
-# The wheels every preparation builds, and the ones added by each selected extension (prepare-local.py's receipt keys).
-# ``fastmail``, ``openrouter``, ``slack`` and ``google`` stay here for receipts made before they became built-in extension folders: a
-# preparation now builds no such wheel and records no such key, and an older receipt that has them is still read.
 BASE_WHEELS = ("qorqut-agentic", "qorqut-operations", "qorqut-context", "qorqut-system", "document-history", "email-engine",
                "host")
+# By selection option; all but "paper" are only found in receipts from before they became built-in folders.
 SELECTED_WHEELS = {"paper": ("paper-service", "qorqut-paper"),
                    "fastmail": ("qorqut-fastmail",), "google": ("qorqut-google",),
                    "openrouter": ("qorqut-openrouter",), "slack": ("qorqut-slack",)}
 BASE_ENVIRONMENTS = ("venv",)
-# The environments a selected extension adds (the host environment always holds the extension bridges).
 SELECTED_ENVIRONMENTS = {"paper": "paper-service-venv", "fastmail": "email-engine-venv"}
 NOT_CHECKED = ["installed behavior (final assembly's acceptance)", "third-party package contents",
                "services, providers and live data (never contacted)"]
@@ -70,6 +68,13 @@ def digest(content):
 
 def inside(path, parent):
     return path == parent or parent in path.parents
+
+
+@contextmanager
+def _scratch():
+    with tempfile.TemporaryDirectory(prefix="qorqut-installed-check-") as scratch:
+        (Path(scratch) / "home").mkdir()
+        yield Path(scratch)
 
 
 class Verifier:
@@ -91,7 +96,6 @@ class Verifier:
             return None
         return value
 
-    # --- receipt and source manifest --------------------------------------------------------------------------------
     def inputs(self):
         receipt = self.read_json(self.prepared / "PREPARATION-RECEIPT.json", "PREPARATION-RECEIPT.json")
         manifest = self.read_json(self.prepared / "src" / "SOURCE-MANIFEST.json", "src/SOURCE-MANIFEST.json")
@@ -112,68 +116,71 @@ class Verifier:
             self.fail("the components of SOURCE-MANIFEST.json differ from the receipt's source_components")
             return False
         for component in components:
-            if not (isinstance(component, dict) and HEX40.fullmatch(str(component.get("commit"))) and HEX40.fullmatch(str(component.get("tree")))
-                    and isinstance(component.get("name"), str) and isinstance(component.get("destination"), str)):
+            if not (isinstance(component, dict)
+                    and all(HEX40.fullmatch(str(component.get(key))) for key in ("commit", "tree"))
+                    and all(isinstance(component.get(key), str) for key in ("name", "destination"))):
                 self.fail(f"a manifest component lacks a name, destination, 40-hex commit or tree: {component!r}")
                 return False
         self.components = components
         return True
 
     def owner(self, relative):
-        owners = [c for c in self.components if relative == c["destination"] or relative.startswith(c["destination"] + "/")]
+        owners = [c for c in self.components if (relative + "/").startswith(c["destination"] + "/")]
         return max(owners, key=lambda c: len(c["destination"])) if owners else None
 
-    # --- wheels ------------------------------------------------------------------------------------------------------------
+    def _wheel(self, key, entry):
+        parts = Path(str(entry.get("file"))).parts
+        path = self.prepared.joinpath(*parts)
+        if len(parts) != 2 or parts[0] != "wheels" or not parts[1].endswith(".whl") or path.is_symlink() or not path.is_file():
+            return f"{entry.get('file')} is missing from wheels/ or is not a plain wheel file"
+        data = path.read_bytes()
+        if digest(data) != entry.get("sha256"):
+            return f"{path.name} has SHA-256 {digest(data)}, the receipt records {entry.get('sha256')}"
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                metadata = [name for name in names if name.count("/") == 1 and name.endswith(".dist-info/METADATA")]
+                if len(metadata) != 1:
+                    raise ValueError("it has no single dist-info METADATA")
+                header = archive.read(metadata[0]).decode().split("\n\n")[0]
+                fields = dict(line.split(": ", 1) for line in header.splitlines()
+                              if ": " in line and not line.startswith(" "))
+                members = {}
+                for name in names:
+                    top = name.split("/")[0]
+                    if not (name.endswith("/") or top == "__pycache__" or top.endswith((".dist-info", ".data"))):
+                        members[name] = digest(archive.read(name))
+        except (zipfile.BadZipFile, ValueError, UnicodeDecodeError) as error:
+            return f"{path.name} cannot be read: {error}"
+        name, version = entry.get("name"), entry.get("version")
+        prefix = f"{re.sub('[-_.]+', '_', str(name)).lower()}-{str(version).lower()}-"
+        if (fields.get("Name"), fields.get("Version")) != (name, version) or not path.name.lower().startswith(prefix):
+            return (f"{path.name} carries {fields.get('Name')} {fields.get('Version')}, the receipt records "
+                    f"{name} {version}")
+        owner = self.owner(str(entry.get("source")))
+        if owner is None or any(owner[own] != entry.get(recorded) for own, recorded in
+                                (("name", "component"), ("commit", "commit"), ("tree", "tree"))):
+            return f"its source {entry.get('source')} is not owned by the component, commit and tree the receipt records"
+        self.wheels[canonical(entry["name"])] = {
+            "key": key, "name": entry["name"], "version": entry["version"], "file": path.name, "sha256": entry["sha256"],
+            "component": owner["name"], "commit": owner["commit"], "members": members,
+            "top_level": sorted({member.split("/")[0].removesuffix(".py") for member in members})}
+
     def check_wheels(self):
         keys = set()
         for entry in self.receipt.get("wheels", []):
             key = entry.get("key", "?")
             keys.add(key)
-            parts = Path(str(entry.get("file"))).parts
-            path = self.prepared.joinpath(*parts)
-            if len(parts) != 2 or parts[0] != "wheels" or not parts[1].endswith(".whl") or path.is_symlink() or not path.is_file():
-                self.fail(f"wheel {key}: {entry.get('file')} is missing from wheels/ or is not a plain wheel file")
-                continue
-            data = path.read_bytes()
-            if digest(data) != entry.get("sha256"):
-                self.fail(f"wheel {key}: {path.name} has SHA-256 {digest(data)}, the receipt records {entry.get('sha256')}")
-                continue
-            try:
-                with zipfile.ZipFile(path) as archive:
-                    metadata = [name for name in archive.namelist() if name.count("/") == 1 and name.endswith(".dist-info/METADATA")]
-                    if len(metadata) != 1:
-                        raise ValueError("it has no single dist-info METADATA")
-                    fields = dict(line.split(": ", 1) for line in archive.read(metadata[0]).decode().split("\n\n")[0].splitlines()
-                                  if ": " in line and not line.startswith(" "))
-                    members = {name: digest(archive.read(name)) for name in archive.namelist()
-                               if not name.endswith("/") and name.split("/")[0] != "__pycache__"
-                               and not name.split("/")[0].endswith((".dist-info", ".data"))}
-            except (zipfile.BadZipFile, ValueError, UnicodeDecodeError) as error:
-                self.fail(f"wheel {key}: {path.name} cannot be read: {error}")
-                continue
-            expected = (entry.get("name"), entry.get("version"))
-            if (fields.get("Name"), fields.get("Version")) != expected or not path.name.lower().startswith(
-                    f"{re.sub('[-_.]+', '_', str(expected[0])).lower()}-{str(expected[1]).lower()}-"):
-                self.fail(f"wheel {key}: {path.name} carries {fields.get('Name')} {fields.get('Version')}, the receipt records "
-                          f"{expected[0]} {expected[1]}")
-                continue
-            owner = self.owner(str(entry.get("source")))
-            if owner is None or (owner["name"], owner["commit"], owner["tree"]) != (entry.get("component"), entry.get("commit"), entry.get("tree")):
-                self.fail(f"wheel {key}: its source {entry.get('source')} is not owned by the component, commit and tree the receipt records")
-                continue
-            tops = {(name.split("/")[0][:-3] if name.split("/")[0].endswith(".py") else name.split("/")[0]) for name in members}
-            self.wheels[canonical(entry["name"])] = {"key": key, "name": entry["name"], "version": entry["version"], "file": path.name,
-                                                      "sha256": entry["sha256"], "component": owner["name"], "commit": owner["commit"],
-                                                      "members": members, "top_level": sorted(tops)}
+            if problem := self._wheel(key, entry):
+                self.fail(f"wheel {key}: {problem}")
         selection = self.receipt.get("selection") or {}
-        required = set(BASE_WHEELS) | {key for option, wheels in SELECTED_WHEELS.items() if selection.get(option) for key in wheels}
-        if required - keys:
-            self.fail(f"the receipt has no wheel for: {', '.join(sorted(required - keys))}")
-        unselected = {key for option, wheels in SELECTED_WHEELS.items() if not selection.get(option) for key in wheels} & keys
-        if unselected:
+        chosen = {key for option, wheels in SELECTED_WHEELS.items() if selection.get(option) for key in wheels}
+        other = {key for option, wheels in SELECTED_WHEELS.items() if not selection.get(option) for key in wheels}
+        if missing := (set(BASE_WHEELS) | chosen) - keys:
+            self.fail(f"the receipt has no wheel for: {', '.join(sorted(missing))}")
+        if unselected := other & keys:
             self.fail(f"the receipt carries wheels of extensions it did not select: {', '.join(sorted(unselected))}")
 
-    # --- environments ------------------------------------------------------------------------------------------------------
     def check_environments(self):
         recorded = self.receipt.get("environments")
         if not isinstance(recorded, dict):
@@ -181,8 +188,8 @@ class Verifier:
             return
         selection = self.receipt.get("selection") or {}
         required = set(BASE_ENVIRONMENTS) | {name for option, name in SELECTED_ENVIRONMENTS.items() if selection.get(option)}
-        if required - set(recorded):
-            self.fail(f"the receipt records no environment for: {', '.join(sorted(required - set(recorded)))}")
+        if missing := required - set(recorded):
+            self.fail(f"the receipt records no environment for: {', '.join(sorted(missing))}")
         for option, name in SELECTED_ENVIRONMENTS.items():
             if name in recorded and not selection.get(option):
                 self.fail(f"the receipt records {name} without selecting {option.title()}")
@@ -200,26 +207,30 @@ class Verifier:
                 else:
                     expected[canonical(first_party)] = wheel
             installed_somewhere |= set(expected)
-            config = {"environment": str(self.prepared / name), "python": record.get("python"), "wheel_directory": str(self.prepared / "wheels"),
-                      "wheels": {key: {k: wheel[k] for k in ("version", "file", "sha256", "members", "top_level")} for key, wheel in expected.items()}}
-            result = self.probe(name, python, config)
-            self.environments[name] = {"interpreter": str(python), "python": (result or {}).get("python"),
+            config = {"environment": str(self.prepared / name), "python": record.get("python"),
+                      "wheel_directory": str(self.prepared / "wheels"),
+                      "wheels": {key: {k: wheel[k] for k in ("version", "file", "sha256", "members", "top_level")}
+                                 for key, wheel in expected.items()}}
+            result = self.probe(name, python, config) or {}
+            self.environments[name] = {"interpreter": str(python), "python": result.get("python"),
                                        "first_party_checked": sorted(wheel["name"] for wheel in expected.values()),
-                                       "distributions": (result or {}).get("distributions", {}), "pip_check": self.pip_check(name, python)}
+                                       "distributions": result.get("distributions", {}),
+                                       "pip_check": self.pip_check(name, python)}
         for key in sorted(set(self.wheels) - installed_somewhere):
-            self.fail(f"wheel {self.wheels[key]['key']} ({self.wheels[key]['name']}) is not listed as installed in any recorded environment")
+            wheel = self.wheels[key]
+            self.fail(f"wheel {wheel['key']} ({wheel['name']}) is not listed as installed in any recorded environment")
 
     def run_isolated(self, command, scratch):
-        environment = {"PATH": "/usr/bin:/bin", "HOME": str(scratch / "home"), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
-                       "PIP_CONFIG_FILE": os.devnull, "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
+        environment = {"PATH": "/usr/bin:/bin", "HOME": str(scratch / "home"), "LANG": "C.UTF-8",
+                       "PYTHONDONTWRITEBYTECODE": "1", "PIP_CONFIG_FILE": os.devnull, "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+                       "PIP_NO_INPUT": "1"}
         return subprocess.run(command, cwd=scratch, env=environment, capture_output=True, text=True, timeout=900)
 
     def probe(self, name, python, config):
-        with tempfile.TemporaryDirectory(prefix="qorqut-installed-check-") as scratch:
-            scratch = Path(scratch)
-            (scratch / "home").mkdir()
-            (scratch / "probe-config.json").write_text(json.dumps(config))
-            result = self.run_isolated([str(python), "-I", "-B", str(PROBE), str(scratch / "probe-config.json")], scratch)
+        with _scratch() as scratch:
+            file = scratch / "probe-config.json"
+            file.write_text(json.dumps(config))
+            result = self.run_isolated([str(python), "-I", "-B", str(PROBE), str(file)], scratch)
         try:
             outcome = json.loads(result.stdout.strip().splitlines()[-1])
         except (IndexError, ValueError):
@@ -229,19 +240,18 @@ class Verifier:
         return outcome
 
     def pip_check(self, name, python):
-        with tempfile.TemporaryDirectory(prefix="qorqut-installed-check-") as scratch:
-            (Path(scratch) / "home").mkdir()
-            result = self.run_isolated([str(python), "-I", "-B", "-m", "pip", "check"], Path(scratch))
-        text = (result.stdout + result.stderr).strip()
+        with _scratch() as scratch:
+            result = self.run_isolated([str(python), "-I", "-B", "-m", "pip", "check"], scratch)
+        text = (result.stdout + result.stderr).strip()[-600:]
         if result.returncode:
-            self.fail(f"{name}: pip check failed: {text[-600:]}")
-        return {"ok": result.returncode == 0, "output": text[-600:]}
+            self.fail(f"{name}: pip check failed: {text}")
+        return {"ok": result.returncode == 0, "output": text}
 
     def report(self):
-        return {"format": 1, "kind": "installed-host-verification", "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        return {"format": 1, "kind": "installed-host-verification",
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "prepared_root": str(self.prepared), "passed": not self.failures,
-                "receipt": {"prepared_at": self.receipt.get("prepared_at"), "python": self.receipt.get("python"),
-                            "selection": self.receipt.get("selection")},
+                "receipt": {key: self.receipt.get(key) for key in ("prepared_at", "python", "selection")},
                 "source_components": self.components,
                 "wheels": [{k: wheel[k] for k in ("key", "name", "version", "file", "sha256", "component", "commit")}
                            for wheel in self.wheels.values()],
@@ -254,16 +264,18 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path, help="new JSON verification report (must not exist)")
     options = parser.parse_args(argv)
     prepared, output = options.prepared_root.resolve(), Path(os.path.abspath(options.output))
+
+    def refuse(message):
+        print(f"check_installed_host: {message}", file=sys.stderr)
+        return 2
+
     if not prepared.is_dir():
-        print(f"check_installed_host: --prepared-root {prepared} is not a directory", file=sys.stderr)
-        return 2
+        return refuse(f"--prepared-root {prepared} is not a directory")
     if output.exists() or output.is_symlink() or not output.parent.is_dir():
-        print(f"check_installed_host: --output {output} must be a new file in an existing directory", file=sys.stderr)
-        return 2
+        return refuse(f"--output {output} must be a new file in an existing directory")
     output = output.parent.resolve() / output.name
     if inside(output, prepared):
-        print("check_installed_host: --output must lie outside the prepared root, which is never modified", file=sys.stderr)
-        return 2
+        return refuse("--output must lie outside the prepared root, which is never modified")
     verifier = Verifier(prepared)
     if verifier.inputs():
         verifier.check_wheels()
@@ -272,7 +284,8 @@ def main(argv=None):
     with open(output, "x") as handle:
         json.dump(report, handle, indent=2)
         handle.write("\n")
-    checked = ", ".join(f"{name} ({len(value['first_party_checked'])} first-party)" for name, value in report["environments"].items())
+    checked = ", ".join(f"{name} ({len(value['first_party_checked'])} first-party)"
+                        for name, value in report["environments"].items())
     print(f"environments checked: {checked or 'none'}\nreport: {output}")
     if report["failures"]:
         print(f"FAILED ({len(report['failures'])}):\n  " + "\n  ".join(report["failures"]), file=sys.stderr)

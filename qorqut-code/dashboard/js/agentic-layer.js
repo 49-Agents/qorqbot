@@ -1,17 +1,14 @@
-// The owner browses the authored layer here; all writes use its owner-only API.
 const AGENTIC_LAYER_FOLDER = '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>';
 const AGENTIC_LAYER_FILE = '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>';
 const AGENTIC_LAYER_LOCK = '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
 const agenticLayerIcon = inner => `<svg class="agentic-layer-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+
 function agenticLayerSkillName(content) {
-  const block = content.replace(/\r\n/g, '\n').match(/^---\s*\n([\s\S]*?)\n---(?:\n|$)/);
-  if (!block) return '';
-  const match = block[1].match(/^name:\s*(.*?)\s*$/m);
-  if (!match) return '';
-  let name = match[1];
-  if (name.length > 1 && (name[0] === '"' || name[0] === "'") && name.at(-1) === name[0]) name = name.slice(1, -1);
-  return name;
+  const front = content.replace(/\r\n/g, '\n').match(/^---\s*\n([\s\S]*?)\n---(?:\n|$)/);
+  const name = front?.[1].match(/^name:\s*(.*?)\s*$/m)?.[1] || '';
+  return /^(["'])[\s\S]*\1$/.test(name) ? name.slice(1, -1) : name;
 }
+
 function agenticLayerMount(root, options = {}) {
   let disposed = false, selected = null, saved = '', sha = '', state = null, editor = null, saving = false, loading = 0;
   let skills = [], rules = [], rulesError = '', rulesTicket = 0, treeTicket = 0;
@@ -21,49 +18,76 @@ function agenticLayerMount(root, options = {}) {
   </section>`;
   const shell = root.firstElementChild, tree = shell.querySelector('.agentic-layer-tree'), file = shell.querySelector('.agentic-layer-file');
   const current = () => !disposed && (!options.isCurrent || options.isCurrent());
-  const dirty = () => !!state && state.lines.join('\n') !== saved;
+  const text = () => state?.lines.join('\n');
+  const dirty = () => !!state && text() !== saved;
   const canLeave = () => !saving && (!dirty() || confirm('This pane has unsaved edits. Discard them and leave?'));
-  const rulePath = skill => `user-preferences/scoped/skills/${skill.key}.md`;
-  const pluginPackageFolder = path => {
-    const parts = path.split('/');
-    return parts[0] === 'plugins' && parts.length >= 2 && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(parts[1]);
+  const reason = error => error.serverMessage || error.message;
+  const message = () => file.querySelector('.agentic-layer-message');
+  const button = (className, label, onclick) => {
+    const node = elt('button', className, label);
+    node.type = 'button';
+    if (onclick) node.onclick = onclick;
+    return node;
   };
-  const editableFolder = path => path === 'user-preferences' || path.startsWith('user-preferences/') || pluginPackageFolder(path);
-  function newFile(folder, parent) {
+  const input = (placeholder, type) => {
+    const node = elt('input');
+    if (type) node.type = type;
+    node.placeholder = placeholder;
+    node.setAttribute('aria-label', placeholder);
+    return node;
+  };
+  const showFile = on => { shell.classList[on ? 'add' : 'remove']('has-file'); };
+
+  function startNew(path) {
+    if (selected?.path === path) return showFile(true);
+    if (!canLeave()) return;
+    loading++;
+    paintFile({path, content: '', text: true, editable: true, isNew: true});
+  }
+  function newFileForm(folder, parent) {
     const old = parent.querySelector('.agentic-layer-new-form');
-    if (old) { old.querySelector('input').focus(); return; }
-    const form = elt('form', 'agentic-layer-new-form'), input = elt('input');
-    input.placeholder = 'File name'; input.setAttribute('aria-label', 'File name'); input.required = true;
-    const create = elt('button', 'btn-main btn-sm', 'Open'); create.type = 'submit';
-    const cancel = elt('button', 'btn-sm', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => form.remove();
-    form.append(input, create, cancel); parent.prepend(form); input.focus();
+    if (old) return old.querySelector('input').focus();
+    const form = elt('form', 'agentic-layer-new-form'), field = input('File name');
+    field.required = true;
+    field.oninput = () => field.setCustomValidity('');
+    const create = button('btn-main btn-sm', 'Open');
+    create.type = 'submit';
+    form.append(field, create, button('btn-sm', 'Cancel', () => form.remove()));
+    parent.prepend(form);
+    field.focus();
     form.onsubmit = event => {
       event.preventDefault();
-      const name = input.value.trim();
-      if (!name || name === '.' || name === '..' || /[/\\]/.test(name)) { input.setCustomValidity('Enter a file name without slashes.'); input.reportValidity(); return; }
-      input.setCustomValidity('');
-      if (!canLeave()) return;
-      loading++; paintFile({path: folder + '/' + name, content: '', text: true, editable: true, isNew: true}); form.remove();
-    };
-    input.oninput = () => input.setCustomValidity('');
-  }
-  function paintTree(nodes, parent, protectedArea = false, expanded = new Set()) {
-    for (const entry of nodes) {
-      const protectedFile = protectedArea || !!entry.protected;
-      if (entry.type === 'folder') {
-        const folder = elt('details', 'agentic-layer-folder'), label = elt('summary'); folder.dataset.path = entry.path; folder.open = expanded.has(entry.path);
-        label.innerHTML = agenticLayerIcon(protectedFile ? AGENTIC_LAYER_LOCK : AGENTIC_LAYER_FOLDER); label.append(elt('span', 'agentic-layer-name', entry.name));
-        folder.append(label);
-        const children = elt('div', 'agentic-layer-children'); folder.append(children);
-        if (!protectedFile && editableFolder(entry.path)) {
-          const add = elt('button', 'agentic-layer-tree-action', 'New file'); add.type = 'button'; add.onclick = () => newFile(entry.path, children); children.append(add);
-        }
-        paintTree(entry.children || [], children, protectedFile, expanded); parent.append(folder);
-      } else {
-        const button = elt('button', 'agentic-layer-entry');
-        button.innerHTML = agenticLayerIcon(protectedFile || !entry.editable ? AGENTIC_LAYER_LOCK : AGENTIC_LAYER_FILE); button.append(elt('span', 'agentic-layer-name', entry.name));
-        button.type = 'button'; button.dataset.path = entry.path; button.onclick = () => open(entry.path); parent.append(button);
+      const name = field.value.trim();
+      if (['', '.', '..'].includes(name) || /[/\\]/.test(name)) {
+        field.setCustomValidity('Enter a file name without slashes.');
+        return field.reportValidity();
       }
+      field.setCustomValidity('');
+      if (!canLeave()) return;
+      loading++;
+      paintFile({path: folder + '/' + name, content: '', text: true, editable: true, isNew: true});
+      form.remove();
+    };
+  }
+  const editableFolder = path => /^user-preferences(\/|$)/.test(path) || /^plugins\/[a-z0-9][a-z0-9._-]{0,63}(\/|$)/.test(path);
+  function paintTree(nodes, parent, locked, expanded) {
+    for (const entry of nodes) {
+      const guarded = locked || !!entry.protected, isFolder = entry.type === 'folder';
+      const head = isFolder ? elt('summary') : button('agentic-layer-entry', undefined, () => open(entry.path));
+      head.innerHTML = agenticLayerIcon(guarded || (!isFolder && !entry.editable) ? AGENTIC_LAYER_LOCK : isFolder ? AGENTIC_LAYER_FOLDER : AGENTIC_LAYER_FILE);
+      head.append(elt('span', 'agentic-layer-name', entry.name));
+      if (!isFolder) {
+        head.dataset.path = entry.path;
+        parent.append(head);
+        continue;
+      }
+      const folder = elt('details', 'agentic-layer-folder'), children = elt('div', 'agentic-layer-children');
+      folder.dataset.path = entry.path;
+      folder.open = expanded.has(entry.path);
+      folder.append(head, children);
+      if (!guarded && editableFolder(entry.path)) children.append(button('agentic-layer-tree-action', 'New file', () => newFileForm(entry.path, children)));
+      paintTree(entry.children || [], children, guarded, expanded);
+      parent.append(folder);
     }
   }
   async function refreshTree() {
@@ -72,157 +96,158 @@ function agenticLayerMount(root, options = {}) {
       const result = coreData(await api('/root/agentic-layer/tree', {cache: 'no-store'}));
       if (!current() || ticket !== treeTicket) return;
       const expanded = new Set(Array.from(tree.querySelectorAll('details[open]'), el => el.dataset.path));
-      tree.replaceChildren();
-      const all = elt('button', 'btn-line btn-sm agentic-layer-rule-picker', 'Preferences for all agents'); all.type = 'button'; all.onclick = () => open('user-preferences/SKILL.md'); tree.append(all);
-      const picker = elt('button', 'btn-line btn-sm agentic-layer-rule-picker', 'Preferences for a skill'); picker.type = 'button'; picker.onclick = () => { showPicker(); void refreshRules(); }; tree.append(picker);
+      const rulesButton = (label, onclick) => button('btn-line btn-sm agentic-layer-rule-picker', label, onclick);
+      tree.replaceChildren(rulesButton('Preferences for all agents', () => open('user-preferences/SKILL.md')),
+        rulesButton('Preferences for a skill', () => { showPicker(); void refreshRules(); }));
       paintTree(result.areas, tree, false, expanded);
-    } catch (error) { if (current() && ticket === treeTicket) tree.textContent = error.serverMessage || error.message; }
+    } catch (error) { if (current() && ticket === treeTicket) tree.textContent = reason(error); }
   }
   function showPicker(name = '') {
-    let picker = tree.querySelector('.agentic-layer-picker');
-    if (picker) picker.remove();
-    picker = elt('div', 'agentic-layer-picker');
-    const input = elt('input'); input.type = 'search'; input.placeholder = 'Search skills'; input.setAttribute('aria-label', 'Search skills'); input.value = name;
-    const list = elt('div', 'agentic-layer-picker-list');
-    const paint = () => {
+    tree.querySelector('.agentic-layer-picker')?.remove();
+    const picker = elt('div', 'agentic-layer-picker'), search = input('Search skills', 'search'), list = elt('div', 'agentic-layer-picker-list');
+    search.value = name;
+    search.oninput = () => {
       list.replaceChildren();
-      if (rulesError) { list.append(elt('p', '', rulesError)); return; }
-      const query = input.value.toLowerCase().trim();
+      if (rulesError) return list.append(elt('p', '', rulesError));
+      const query = search.value.toLowerCase().trim();
       const matches = skills.filter(skill => `${skill.name} ${skill.key}`.toLowerCase().includes(query));
       if (!matches.length) list.append(elt('p', '', 'No skills found.'));
       for (const skill of matches) {
-        const button = elt('button', 'agentic-layer-entry'); button.type = 'button';
-        button.append(elt('span', '', `${skill.name} · ${skill.key}${skill.has_preferences ? ' · has preferences' : ''}`));
-        button.onclick = () => { openRule(skill); picker.remove(); }; list.append(button);
+        const row = button('agentic-layer-entry', undefined, () => { openRule(skill); picker.remove(); });
+        row.append(elt('span', '', `${skill.name} · ${skill.key}${skill.has_preferences ? ' · has preferences' : ''}`));
+        list.append(row);
       }
     };
-    input.oninput = paint; picker.append(input, list); tree.prepend(picker); paint(); input.focus();
-    shell.classList.remove('has-file');
+    picker.append(search, list);
+    tree.prepend(picker);
+    search.oninput();
+    search.focus();
+    showFile(false);
   }
   async function refreshRules() {
     const ticket = ++rulesTicket;
+    const stale = () => !current() || ticket !== rulesTicket;
     try {
       const result = coreData(await post('/root/operations/preferences_list', {}));
-      if (!current() || ticket !== rulesTicket) return;
+      if (stale()) return;
       skills = result.skills || []; rules = result.preferences || []; rulesError = '';
-    } catch (error) { if (!current() || ticket !== rulesTicket) return; rulesError = error.serverMessage || error.message; }
-    paintRuleDetails();
+    } catch (error) {
+      if (stale()) return;
+      rulesError = reason(error);
+    }
+    paintRules();
     const picker = tree.querySelector('.agentic-layer-picker');
     if (picker) showPicker(picker.querySelector('input').value);
   }
-  function paintRuleDetails() {
+  function paintRules() {
     if (!selected) return;
-    const status = file.querySelector('[data-rule-status]');
+    const status = file.querySelector('[data-rule-status]'), owner = file.querySelector('[data-owner-rule]');
     if (status) {
       const rule = rules.find(item => item.path === selected.path);
-      status.textContent = rulesError ? `Status unavailable: ${rulesError}` : rule ? `Status: ${rule.status}${rule.reason ? ' — ' + rule.reason : ''}` : selected.isNew ? 'New preferences' : 'Status unavailable.';
+      status.textContent = rulesError ? `Status unavailable: ${rulesError}` : rule ? `Status: ${rule.status}${rule.reason ? ' — ' + rule.reason : ''}`
+        : selected.isNew ? 'New preferences' : 'Status unavailable.';
     }
-    const owner = file.querySelector('[data-owner-rule]');
-    if (owner) {
-      const matches = skills.filter(skill => skill.name === agenticLayerSkillName(saved));
-      owner.hidden = !matches.length;
-      if (matches.length) {
-        owner.textContent = matches.some(skill => skill.has_preferences) ? 'Preferences' : 'Add preferences';
-        owner.onclick = () => { if (matches.length === 1) openRule(matches[0]); else showPicker(matches[0].name); };
-      }
-    }
+    if (!owner) return;
+    const wanted = agenticLayerSkillName(saved), matches = skills.filter(skill => skill.name === wanted);
+    owner.hidden = !matches.length;
+    if (!matches.length) return;
+    owner.textContent = matches.some(skill => skill.has_preferences) ? 'Preferences' : 'Add preferences';
+    owner.onclick = () => matches.length === 1 ? openRule(matches[0]) : showPicker(matches[0].name);
   }
-  const paintDirty = () => {
-    const name = file.querySelector('[data-file-name]'), button = file.querySelector('[data-save]');
+  function paintDirty() {
+    const name = file.querySelector('[data-file-name]'), save = file.querySelector('[data-save]');
     if (name && selected) name.textContent = selected.path + (dirty() ? ' • unsaved' : '');
-    if (button) button.disabled = saving || !dirty();
-  };
+    if (save) save.disabled = saving || !dirty();
+  }
   function paintFile(data) {
     editor?.destroy(); editor = null;
     selected = data; saved = data.content ?? ''; sha = data.sha256;
     state = data.text ? {lines: saved.split('\n'), statuses: {}} : null;
-    file.replaceChildren();
-    const header = elt('header', 'agentic-layer-head'), back = elt('button', 'agentic-layer-back', '← Files');
-    back.type = 'button'; back.onclick = () => shell.classList.remove('has-file');
-    const title = elt('strong', 'agentic-layer-title'); title.dataset.fileName = ''; header.append(back, title);
-    if (data.path.endsWith('/SKILL.md') && data.text) { const owner = elt('button', 'btn-line btn-sm', 'Add preferences'); owner.type = 'button'; owner.dataset.ownerRule = ''; owner.hidden = true; header.append(owner); }
+    const header = elt('header', 'agentic-layer-head'), title = elt('strong', 'agentic-layer-title');
+    title.dataset.fileName = '';
+    header.append(button('agentic-layer-back', '← Files', () => showFile(false)), title);
+    const action = (className, label, flag, onclick) => {
+      const node = button(className, label, onclick);
+      node.dataset[flag] = '';
+      header.append(node);
+      return node;
+    };
+    if (data.path.endsWith('/SKILL.md') && data.text) action('btn-line btn-sm', 'Add preferences', 'ownerRule').hidden = true;
     if (data.editable) {
-      if (!data.isNew) { const remove = elt('button', 'btn-line btn-sm', 'Delete'); remove.type = 'button'; remove.dataset.delete = ''; remove.onclick = deleteFile; header.append(remove); }
-      if (data.text) { const save = elt('button', 'btn-main btn-sm', 'Save'); save.type = 'button'; save.dataset.save = ''; save.onclick = saveFile; header.append(save); }
+      if (!data.isNew) action('btn-line btn-sm', 'Delete', 'delete', deleteFile);
+      if (data.text) action('btn-main btn-sm', 'Save', 'save', saveFile);
     }
-    file.append(header);
+    file.replaceChildren(header);
     if (data.extension) file.append(elt('p', 'agentic-layer-warning', `Comes from extension ${data.extension}. Its next update replaces this text; the old text stays in the layer's history.`));
-    if (data.path.startsWith('user-preferences/scoped/skills/')) { const status = elt('p', 'agentic-layer-rule-status'); status.dataset.ruleStatus = ''; file.append(status); }
-    const message = elt('div', 'agentic-layer-message'); message.setAttribute('role', 'status'); file.append(message);
+    if (data.path.startsWith('user-preferences/scoped/skills/')) {
+      const status = elt('p', 'agentic-layer-rule-status');
+      status.dataset.ruleStatus = '';
+      file.append(status);
+    }
+    const note = elt('div', 'agentic-layer-message');
+    note.setAttribute('role', 'status');
+    file.append(note);
     if (!data.text) file.append(elt('p', 'agentic-layer-unavailable', 'This file is not UTF-8 text.'));
     else {
-      const surface = elt('div', 'agentic-layer-surface'); file.append(surface);
+      const surface = elt('div', 'agentic-layer-surface');
+      file.append(surface);
       editor = ntLinesEditor({host: surface, state, plain: true, label: data.path, locked: () => !data.editable || saving, changed: paintDirty, save: saveFile});
     }
-    paintRuleDetails(); paintDirty(); shell.classList.add('has-file');
+    paintRules(); paintDirty(); showFile(true);
   }
   function openRule(skill) {
-    const path = rulePath(skill);
-    if (skill.has_preferences) open(path);
-    else {
-      if (selected?.path === path) { shell.classList.add('has-file'); return; }
-      if (!canLeave()) return;
-      loading++; paintFile({path, content: '', text: true, editable: true, isNew: true});
-    }
+    const path = `user-preferences/scoped/skills/${skill.key}.md`;
+    if (skill.has_preferences) open(path); else startNew(path);
   }
   async function open(path, reload = false) {
-    if (!reload && selected?.path === path) { shell.classList.add('has-file'); return; }
+    if (!reload && selected?.path === path) return showFile(true);
     if (saving || (!reload && !canLeave())) return;
-    const ticket = ++loading, previous = state?.lines.join('\n');
+    const ticket = ++loading, before = text();
+    const latest = () => current() && ticket === loading;
     try {
       const data = coreData(await api('/root/agentic-layer/file?path=' + encodeURIComponent(path), {cache: 'no-store'}));
-      if (current() && ticket === loading) {
-        if (state?.lines.join('\n') !== previous) { file.querySelector('.agentic-layer-message').textContent = 'Your text changed while the file was opening.'; return; }
-        paintFile(data);
-      }
-    } catch (error) {
-      if (current() && ticket === loading) {
-        if (selected) file.querySelector('.agentic-layer-message').textContent = error.serverMessage || error.message;
-        else file.textContent = error.serverMessage || error.message;
-      }
-    }
+      if (!latest()) return;
+      if (text() !== before) message().textContent = 'Your text changed while the file was opening.';
+      else paintFile(data);
+    } catch (error) { if (latest()) (selected ? message() : file).textContent = reason(error); }
   }
-  // Why a save or delete was refused. When the file on disk is another one now, "Reload" opens it.
-  function writeRefused(message, error, path, isNew = false) {
-    if (error.code !== 'revision_conflict' && !(isNew && error.code === 'conflict')) { message.textContent = error.serverMessage || error.message; return; }
-    message.append(elt('span', '', isNew ? 'This file already exists. ' : 'This file changed since you opened it. '));
-    const reload = elt('button', 'btn-line btn-sm', 'Reload'); reload.type = 'button'; reload.onclick = () => open(path, true); message.append(reload);
-  }
-  async function saveFile() {
-    if (saving || !selected?.editable || !dirty()) return;
-    const value = state.lines.join('\n'), path = selected.path, isNew = selected.isNew;
-    loading++;
-    saving = true; editor.setEditable(false); paintDirty();
-    const message = file.querySelector('.agentic-layer-message'); message.replaceChildren();
+  async function write(request, done, isNew) {
+    const {path} = selected;
+    const here = () => current() && selected?.path === path;
+    const note = message();
+    loading++; saving = true; editor?.setEditable(false); paintDirty();
+    note.replaceChildren();
     try {
-      const result = coreData(await post(isNew ? '/root/agentic-layer/file/create' : '/root/agentic-layer/file', isNew ? {path, content: value} : {path, content: value, expected_sha256: sha}));
-      if (!current() || selected?.path !== path) return;
-      saved = value; sha = result.sha256; selected.isNew = false;
-      paintFile({...selected, content: value, sha256: sha});
-      void refreshTree(); void refreshRules();
+      const result = coreData(await request(path));
+      if (here()) done(result);
     } catch (error) {
-      if (!current() || selected?.path !== path) return;
-      writeRefused(message, error, path, isNew);
+      if (!here()) return;
+      if (error.code !== 'revision_conflict' && !(isNew && error.code === 'conflict')) note.textContent = reason(error);
+      else note.append(elt('span', '', isNew ? 'This file already exists. ' : 'This file changed since you opened it. '),
+        button('btn-line btn-sm', 'Reload', () => open(path, true)));
     } finally {
       saving = false;
-      if (current() && selected?.path === path) { editor.setEditable(selected.editable); paintDirty(); }
+      if (here()) { editor?.setEditable(selected.editable); paintDirty(); }
     }
   }
-  async function deleteFile() {
-    if (saving || !selected?.editable || selected.isNew || !canLeave() || !confirm(`Delete ${selected.path}?`)) return;
-    const path = selected.path, message = file.querySelector('.agentic-layer-message'); message.replaceChildren();
-    loading++; saving = true; editor?.setEditable(false); paintDirty();
-    try {
-      const result = coreData(await post('/root/agentic-layer/file/delete', {path, expected_sha256: sha}));
-      if (!current() || selected?.path !== path) return;
-      if (result.deleted !== true) { message.textContent = 'The file was not deleted.'; return; }
-      loading++; editor?.destroy(); editor = null; selected = null; state = null; saved = ''; sha = '';
-      file.replaceChildren(elt('p', 'agentic-layer-empty', 'Choose a file to view it.')); shell.classList.remove('has-file');
+  function saveFile() {
+    if (saving || !selected?.editable || !dirty()) return;
+    const content = text(), {isNew} = selected;
+    return write(path => post(isNew ? '/root/agentic-layer/file/create' : '/root/agentic-layer/file',
+      isNew ? {path, content} : {path, content, expected_sha256: sha}), result => {
+      paintFile({...selected, isNew: false, content, sha256: result.sha256});
       void refreshTree(); void refreshRules();
-    } catch (error) {
-      if (!current() || selected?.path !== path) return;
-      writeRefused(message, error, path);
-    } finally { saving = false; if (current() && selected?.path === path) { editor?.setEditable(selected.editable); paintDirty(); } }
+    }, isNew);
+  }
+  function deleteFile() {
+    if (saving || !selected?.editable || selected.isNew || !canLeave() || !confirm(`Delete ${selected.path}?`)) return;
+    return write(path => post('/root/agentic-layer/file/delete', {path, expected_sha256: sha}), result => {
+      if (result.deleted !== true) { message().textContent = 'The file was not deleted.'; return; }
+      loading++; editor?.destroy(); editor = null; selected = state = null; saved = sha = '';
+      file.replaceChildren(elt('p', 'agentic-layer-empty', 'Choose a file to view it.'));
+      showFile(false);
+      void refreshTree(); void refreshRules();
+    });
   }
   void refreshTree(); void refreshRules();
   return {dirty, canLeave, dispose() { disposed = true; loading++; editor?.destroy(); root.replaceChildren(); }};

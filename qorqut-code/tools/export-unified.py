@@ -11,11 +11,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
-import tempfile
 
-# Reuse the existing archive/path protections and the pure snapshot contract.
 _spec = importlib.util.spec_from_file_location("qorqut_private_export", Path(__file__).with_name("export-source.py"))
 _legacy = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_legacy)
@@ -31,12 +28,12 @@ CORE = {
     "qorqut-system": "qorqut-system",
     "document-history": "dependencies/document-history",
     "email-management": "dependencies/email-management",
-    # The email engine every installation runs as a child of the service (it carries its own Fastmail provider module).
     "email-engine": "services/email-engine",
 }
 
 
 def selection(repository, commit):
+    """(repository, protected folders, components, components that no other one contains)."""
     repository = Path(repository)
     if not repository.is_absolute() or not isinstance(commit, str) or not _legacy.COMMIT.fullmatch(commit):
         raise ExportError("Use an absolute repository root and an exact 40-character commit")
@@ -47,41 +44,37 @@ def selection(repository, commit):
     for name, destination in CORE.items():
         _snapshot.relative(destination)
         try:
-            tree = _legacy.run_git(repo, "rev-parse", "--verify", commit + ":" + destination)
+            tree = _legacy.run_git(repo, "rev-parse", "--verify", f"{commit}:{destination}")
             kind = _legacy.run_git(repo, "cat-file", "-t", tree)
         except ExportError as exc:
             raise ExportError("Missing required committed component directory: " + destination) from exc
         if kind != "tree":
             raise ExportError("Component must be an ordinary committed directory: " + destination)
-        components.append(dict(name=name, destination=destination, commit=commit, tree=tree))
-    roots = [c for c in components if not any(c["destination"].startswith(p["destination"] + "/") for p in components)]
-    # Git archive leaves gitlinks empty. Refuse them, instead of producing a plausible incomplete export.
-    for component in roots:
-        entries = _legacy.run_git(repo, "ls-tree", "-r", "-z", component["tree"])
-        for entry in entries.split("\0"):
-            if not entry:
-                continue
+        components.append({"name": name, "destination": destination, "commit": commit, "tree": tree})
+    roots = [inner for inner in components
+             if not any(inner["destination"].startswith(outer["destination"] + "/") for outer in components)]
+    # git archive leaves a gitlink as an empty folder, which would give a plausible but incomplete export.
+    for root in roots:
+        for entry in filter(None, _legacy.run_git(repo, "ls-tree", "-r", "-z", root["tree"]).split("\0")):
             meta, path = entry.split("\t", 1)
             path.encode("utf-8", "strict")
             _snapshot.relative(path)
             mode, kind, _ = meta.split()
             if kind != "blob" or mode not in {"100644", "100755", "120000"}:
-                raise ExportError("Ordinary source directories cannot contain gitlinks or special files: " + component["destination"] + "/" + path)
+                raise ExportError("Ordinary source directories cannot contain gitlinks or special files: "
+                                  f"{root['destination']}/{path}")
     return repo, protected, components, roots
 
 
 def export(repository, commit, output):
     repo, protected, components, roots = selection(repository, commit)
-    final = _legacy.check_output(output, protected)
-    staging = Path(tempfile.mkdtemp(prefix=f".{final.name}.partial-", dir=final.parent))
-    try:
+    with _legacy.staged(_legacy.check_output(output, protected)) as staging:
         os.chmod(staging, 0o755)
         for component in roots:
-            root = _legacy.ensure_directory(staging, component["destination"].split("/"))
-            # A subtree object contains nested ordinary components from this same immutable commit.
-            _legacy.extract({**component, "commit": component["tree"]}, repo, root)
-        # .gitmodules is obsolete repository wiring, never part of the ordinary exported source.
-        for path in staging.rglob(".gitmodules"):
+            folder = _legacy.ensure_directory(staging, component["destination"].split("/"))
+            # Archiving the subtree brings the components nested in it along.
+            _legacy.extract({**component, "commit": component["tree"]}, repo, folder)
+        for path in staging.rglob(".gitmodules"):  # repository wiring, not source
             if path.is_dir() and not path.is_symlink():
                 raise ExportError("Invalid .gitmodules directory")
             path.unlink()
@@ -91,13 +84,7 @@ def export(repository, commit, output):
         public = {"format": 1, "components": components}
         (staging / "SOURCE-MANIFEST.json").write_text(json.dumps(public, indent=2) + "\n")
         _snapshot.validate_export(staging)
-        if final.exists():
-            final.rmdir()
-        os.rename(staging, final)
-        return public
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+    return public
 
 
 def main(argv=None):
@@ -106,12 +93,13 @@ def main(argv=None):
     parser.add_argument("--commit", required=True, help="exact committed source revision (40 hex characters)")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--output", help="new or empty export directory outside the repository")
-    modes.add_argument("--check-only", action="store_true", help="validate the commit and ordinary component layout without writing")
+    modes.add_argument("--check-only", action="store_true",
+                       help="validate the commit and ordinary component layout without writing")
     args = parser.parse_args(argv)
     try:
         if args.check_only:
-            _, _, components, _ = selection(args.repository, args.commit)
-            result = {"format": 1, "state": "source-checked-not-built", "components": components}
+            result = {"format": 1, "state": "source-checked-not-built",
+                      "components": selection(args.repository, args.commit)[2]}
         else:
             result = export(args.repository, args.commit, args.output)
         print(json.dumps(result, indent=2))
