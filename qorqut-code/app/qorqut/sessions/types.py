@@ -1,10 +1,4 @@
-"""Agent types: ``operations/agents/<type>/type.yaml``.
-
-A type is a saved setup a session can start from: ``id``, ``title``, ``description``, ``instructions`` (text added to the
-brief), ``toolkits``, and optional ``client``, ``model``, ``effort`` and ``workflow``. ``general`` is built in and has no file.
-A type id may not equal the folder name of an existing agent. ``sessions_start`` with a type takes the type's values as
-defaults; what Ordubashy passes wins, within what he holds himself."""
-
+"""Saved session types, ``operations/agents/<type>/type.yaml``; ``general`` is built in and has no file."""
 import re
 
 from qorqut_operations.contracts import DomainError
@@ -26,59 +20,56 @@ def agents_root(paths):
     return paths.operations / 'agents'
 
 
+def _require(holds, message):
+    if not holds:
+        raise DomainError('validation_error', message)
+
+
 def validate(data) -> dict:
-    """The type as stored, or ``DomainError(validation_error)``."""
-    if not isinstance(data, dict) or set(data) - set(FIELDS):
-        raise DomainError('validation_error', 'A type has only: ' + ', '.join(FIELDS))
-    if not isinstance(data.get('id'), str) or not ID.fullmatch(data['id']):
-        raise DomainError('validation_error', 'A type id is 2-40 characters: lowercase letters, digits and dashes')
-    if data['id'] == GENERAL:
-        raise DomainError('validation_error', 'general is built in and cannot be saved')
+    _require(isinstance(data, dict) and not set(data) - set(FIELDS), 'A type has only: ' + ', '.join(FIELDS))
+    _require(isinstance(data.get('id'), str) and ID.fullmatch(data['id']),
+             'A type id is 2-40 characters: lowercase letters, digits and dashes')
+    _require(data['id'] != GENERAL, 'general is built in and cannot be saved')
     for key, limit in (('title', 200), ('description', 2000), ('instructions', 20000)):
-        if not isinstance(data.get(key), str) or not data[key].strip() or len(data[key]) > limit:
-            raise DomainError('validation_error', f'{key} is text of 1-{limit} characters')
+        _require(isinstance(data.get(key), str) and data[key].strip() and len(data[key]) <= limit,
+                 f'{key} is text of 1-{limit} characters')
     toolkits = data.get('toolkits', [])
-    if not isinstance(toolkits, list) or len(toolkits) > 30 or any(not isinstance(item, str) or not 1 <= len(item) <= 100 for item in toolkits):
-        raise DomainError('validation_error', 'toolkits is a list of up to 30 plugin or extension ids')
-    value = {key: data[key] for key in ('id', 'title', 'description', 'instructions') if key in data}
+    _require(isinstance(toolkits, list) and len(toolkits) <= 30
+             and all(isinstance(item, str) and 1 <= len(item) <= 100 for item in toolkits),
+             'toolkits is a list of up to 30 plugin or extension ids')
+    value = {key: data[key] for key in ('id', 'title', 'description', 'instructions')}
     value['toolkits'] = list(dict.fromkeys(toolkits))
-    if data.get('client') is not None:
-        if data['client'] not in CLIENTS:
-            raise DomainError('validation_error', 'client is claude or codex')
-        value['client'] = data['client']
-    if data.get('model') is not None:
-        if not isinstance(data['model'], str) or not 1 <= len(data['model']) <= 100:
-            raise DomainError('validation_error', 'model names an entry of the model list')
-        value['model'] = data['model']
-    if data.get('effort') is not None:
-        if data['effort'] not in EFFORTS:
-            raise DomainError('validation_error', 'effort is one of ' + ', '.join(EFFORTS))
-        value['effort'] = data['effort']
-    if data.get('workflow') is not None:
-        if not isinstance(data['workflow'], str) or '/' not in data['workflow'] or len(data['workflow']) > 200:
-            raise DomainError('validation_error', 'workflow is package-id/entry-id')
-        value['workflow'] = data['workflow']
+    checks = (
+        ('client', lambda given: given in CLIENTS, 'client is claude or codex'),
+        ('model', lambda given: isinstance(given, str) and 1 <= len(given) <= 100, 'model names an entry of the model list'),
+        ('effort', lambda given: given in EFFORTS, 'effort is one of ' + ', '.join(EFFORTS)),
+        ('workflow', lambda given: isinstance(given, str) and '/' in given and len(given) <= 200,
+         'workflow is package-id/entry-id'))
+    for key, holds, message in checks:
+        if data.get(key) is not None:
+            _require(holds(data[key]), message)
+            value[key] = data[key]
     return value
 
 
-def _read(path):
+def _read(path, type_id):
     try:
-        loaded = yaml.safe_load(path.read_text(encoding='utf-8'))
-        return validate(loaded)
+        value = validate(yaml.safe_load(path.read_text(encoding='utf-8')))
     except (OSError, yaml.YAMLError, DomainError):
         return None
+    return value if value['id'] == type_id else None
 
 
 def listing(paths) -> list[dict]:
     found = [dict(BUILTIN)]
-    root = agents_root(paths)
     try:
-        folders = sorted(path for path in root.iterdir() if path.is_dir() and not path.is_symlink())
+        folders = sorted(path for path in agents_root(paths).iterdir() if path.is_dir() and not path.is_symlink())
     except OSError:
         return found
     for folder in folders:
-        value = _read(folder / TYPE_FILE) if (folder / TYPE_FILE).is_file() else None
-        if value is not None and value['id'] == folder.name:
+        path = folder / TYPE_FILE
+        value = _read(path, folder.name) if path.is_file() else None
+        if value is not None:
             found.append(value)
     return found
 
@@ -89,13 +80,11 @@ def get(paths, type_id) -> dict | None:
     if not isinstance(type_id, str) or not ID.fullmatch(type_id):
         return None
     path = agents_root(paths) / type_id / TYPE_FILE
-    value = _read(path) if path.is_file() and not path.is_symlink() else None
-    return value if value is not None and value['id'] == type_id else None
+    return _read(path, type_id) if path.is_file() and not path.is_symlink() else None
 
 
 def conflicts(paths, type_id) -> bool:
-    """Whether the id equals the folder of an agent that is not this type: any existing folder with no ``type.yaml`` that holds
-    more than this type's own ``sessions`` folder is another agent's."""
+    """Whether another agent has this folder: one with no ``type.yaml`` holding more than a ``sessions`` folder."""
     folder = agents_root(paths) / type_id
     if not folder.exists() and not folder.is_symlink():
         return False
@@ -108,8 +97,8 @@ def conflicts(paths, type_id) -> bool:
 
 def save(paths, data) -> dict:
     value = validate(data)
-    if conflicts(paths, value['id']):
-        raise DomainError('validation_error', f'{value["id"]} is the folder of an agent that exists; choose another type id')
+    _require(not conflicts(paths, value['id']),
+             f'{value["id"]} is the folder of an agent that exists; choose another type id')
     atomic_write(agents_root(paths) / value['id'] / TYPE_FILE, yaml.safe_dump(value, sort_keys=False, allow_unicode=True).encode(),
                  mode=0o600)
     return value

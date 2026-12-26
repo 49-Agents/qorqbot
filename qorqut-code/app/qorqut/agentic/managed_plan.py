@@ -1,212 +1,190 @@
-"""Read-only preparation of a managed update for a current installation."""
-from __future__ import annotations
+from copy import deepcopy
+import hashlib
+import os
+import sqlite3
+import stat
 
 from qorqut.posix_files import immutable_database_uri
-
-import base64
-import hashlib
-import stat
-from copy import deepcopy
-import os
-import re
-import sqlite3
-
+from qorqut.private_files import read_private_file
+from qorqut_agentic.layout import AREAS as _AREAS
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
 
-from .installation import OVERSEER_REFS, OPTIONAL, RETIRED, _validated_installed_binding, prepare_installation
-from .layout_inspection import inspect_git, inspect_runtime, read_legacy_tree, catalog_issues, load_memory_catalog
+from . import installation, managed_sources
+from .installation import OPTIONAL, REQUIRED_REFS, RETIRED, prepare_installation
+from .layout_git import _index_entries
+from .layout_inspection import MAX_AREA_BYTES, MAX_DATABASE_BYTES, catalog_issues, inspect_git, inspect_runtime, load_memory_catalog, read_legacy_tree
+from .layout_intent import _read_index, body_of
+from .layout_upgrade import active_inventory, instance_identity, missing_assets, read_areas
 from .plans import _desired, _validate_manifest
 from .provisioning import plan as provision_plan
-from qorqut.private_files import read_private_file
-from qorqut_system import private_files
-from .support import digest
-from .upgrade import (read_binding, history_directory, history_snapshot, _installed_selection,
-                      _requested_selection, _profile_grants)
+from .support import digest, encoded, is_hex, read_chunks, signature, without
+from .upgrade import (_conflict, _installed_selection, _profile_grants, _requested_selection, history_directory, history_snapshot, public_plan,
+                      read_binding)
 
-_AREAS = ('roles', 'operations', 'overseer', 'plugins', 'user-preferences')
+_ROWS = 100000
+# Binding key: (folder below the authoring root, key of the prepared seed).
+SEED_FOLDERS = {"management_seed": ("operations/agentic-management", "seed"), "overseer_seed": ("overseer/overseer", "overseer_seed")}
 
 
-def public_plan(plan):
-    return {key: value for key, value in plan.items() if key != '_prepared'}
+def _invalid(message, **details):
+    return DomainError("invalid_plan", message, details=details or None)
 
 
 def plan_digest(plan):
-    return digest({k: v for k, v in plan.items() if k not in ('plan_digest', '_prepared', 'grants', 'evidence')})
+    return digest(without(plan, "plan_digest", "_prepared", "grants", "evidence"))
+
+
+def _evidence_paths(paths, sha):
+    return {kind: str(history_directory(paths) / f"managed-{kind}-{sha}.json") for kind in ("intent", "journal")}
 
 
 def validate_plan(paths, plan):
-    """Validate both canonical identity and the derived, instance-bound evidence paths."""
-    if not isinstance(plan, dict) or plan.get('kind') != 'agentic_managed_update_v2' or plan.get('schema_version') != 2:
-        raise DomainError('invalid_plan', 'Invalid managed update plan')
-    value = plan.get('plan_digest')
-    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value) or plan_digest(plan) != value:
-        raise DomainError('invalid_plan', 'Managed update plan digest changed')
-    directory = history_directory(paths)
-    expected = {'intent': str(directory / ('managed-intent-' + value + '.json')),
-                'journal': str(directory / ('managed-journal-' + value + '.json'))}
-    if plan.get('evidence') != expected:
-        raise DomainError('invalid_plan', 'Managed update evidence paths changed')
+    """The plan is unchanged and belongs to this instance's history folder."""
+    if not isinstance(plan, dict) or plan.get("kind") != "agentic_managed_update_v2" or plan.get("schema_version") != 2:
+        raise _invalid("Invalid managed update plan")
+    sha = plan.get("plan_digest")
+    if not is_hex(sha) or plan_digest(plan) != sha:
+        raise _invalid("Managed update plan digest changed")
+    if plan.get("evidence") != _evidence_paths(paths, sha):
+        raise _invalid("Managed update evidence paths changed")
     return True
 
 
 def _compare(previous, desired, current, metadata):
+    """``(changes, local edits that are kept, conflicts)`` from the previous supplier digests, the wanted and the present bytes."""
     changes, preserved, conflicts = [], [], []
-    for path in sorted(set(previous) | set(desired)):
-        old = previous.get(path)
-        body = current.get(path)
-        target = desired.get(path)
-        actual = None if body is None else digest(body)
-        wanted = None if target is None else digest(target)
+    for path in sorted({*previous, *desired}):
+        old, body, target = previous.get(path), current.get(path), desired.get(path)
+        actual, wanted = (None if data is None else digest(data) for data in (body, target))
         if actual == wanted:
             continue
         if actual == old:
-            item = {'op': 'delete' if target is None else 'create' if body is None else 'edit',
-                    'path': path, 'expected_sha256': actual}
+            change = {"op": "delete" if target is None else "create" if body is None else "edit", "path": path, "expected_sha256": actual}
             if body is not None:
-                item['mode'] = metadata[path]['mode']
+                change["mode"] = metadata[path]["mode"]
             if target is not None:
-                item['content_base64'] = base64.b64encode(target).decode('ascii')
-                item['desired_sha256'] = wanted
-            changes.append(item)
-        elif wanted == old:
-            preserved.append({'path': path, 'previous_sha256': old, 'current_sha256': actual})
+                change.update(content_base64=encoded(target), desired_sha256=wanted)
+            changes.append(change)
+            continue
+        difference = {"path": path, "previous_sha256": old, "current_sha256": actual}
+        if wanted == old:
+            preserved.append(difference)
         else:
-            conflicts.append({'code': 'local_upstream_conflict', 'path': path, 'previous_sha256': old,
-                              'current_sha256': actual, 'desired_sha256': wanted})
+            conflicts.append({"code": "local_upstream_conflict", **difference, "desired_sha256": wanted})
     return changes, preserved, conflicts
 
 
-def _state_evidence(paths, state, files):
-    if not state['inspected'] or state['conflicts'] or state['migration_required']:
+def _compare_inventory(connection, state, files):
+    rows = connection.execute("SELECT substr(path,1,4097), substr(sha256,1,65), size FROM inventory "
+                              f"ORDER BY path LIMIT {_ROWS + 1}").fetchall()
+    if len(rows) > _ROWS:
+        state["conflicts"].append({"code": "runtime_inventory_limit"})
         return
-    # The database was already inspected with a no-follow descriptor, under the shared lock.
-    fd = private_files.open_read(paths.agentic_runtime, 'state.sqlite3')
+    if any(len(path) > 4096 or not is_hex(sha) for path, sha, _ in rows):
+        state["conflicts"].append({"code": "invalid_runtime_inventory"})
+        return
+    # The feed also observes files outside the authored areas; the fingerprint of the database covers those.
+    observed = {path: {"sha256": sha, "bytes": size} for path, sha, size in rows if path.split("/", 1)[0] in _AREAS}
+    actual = {path: {"sha256": digest(body), "bytes": len(body)} for path, body in files.items()}
+    state["inventory_sha256"], state["authored_inventory_sha256"] = digest(observed), digest(actual)
+    state["feed_sequence"] = connection.execute("SELECT COALESCE(MAX(sequence), 0) FROM changes").fetchone()[0]
+    state["conflicts"].extend({"code": "unobserved_inventory_divergence", "path": path} for path in sorted({*observed, *actual})
+                              if observed.get(path) != actual.get(path))
+
+
+def _state_evidence(paths, state, files):
+    """Add to an inspected ``state`` the feed position and the comparison of the runtime inventory with ``files``."""
+    if not state["inspected"] or state["conflicts"] or state["migration_required"]:
+        return
+    changed = OSError("runtime database changed during inspection")
+    descriptor = private_files.open_read(paths.agentic_runtime, "state.sqlite3")
     try:
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > 1024 * 1024 * 1024:
-            raise OSError('unsafe runtime database')
-        hasher = hashlib.sha256()
-        while chunk := os.read(fd, 1024 * 1024):
+        before, hasher = os.fstat(descriptor), hashlib.sha256()
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_DATABASE_BYTES:
+            raise OSError("unsafe runtime database")
+        for chunk in read_chunks(descriptor, MAX_DATABASE_BYTES, changed):
             hasher.update(chunk)
-        if {'sha256': hasher.hexdigest(), 'bytes': before.st_size} != state['database_fingerprint']:
-            raise OSError('runtime database changed during inspection')
-        conn = sqlite3.connect(immutable_database_uri(fd), uri=True)
+        if {"sha256": hasher.hexdigest(), "bytes": before.st_size} != state["database_fingerprint"]:
+            raise changed
+        connection = sqlite3.connect(immutable_database_uri(descriptor), uri=True)
         try:
-            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
-            rows = conn.execute('SELECT substr(path,1,4097), substr(sha256,1,65), size FROM inventory ORDER BY path LIMIT 100001').fetchall()
-            if len(rows) > 100000:
-                state['conflicts'].append({'code': 'runtime_inventory_limit'})
-                return
-            if any(len(path) > 4096 or not re.fullmatch(r'[0-9a-f]{64}', sha) for path, sha, _ in rows):
-                state['conflicts'].append({'code': 'invalid_runtime_inventory'})
-                return
-            # The change feed also observes root notes and other files outside the five
-            # catalog areas. Those rows are preserved by the full runtime fingerprint;
-            # compare this captured catalog only with its corresponding inventory rows.
-            observed = {path: {'sha256': sha, 'bytes': size} for path, sha, size in rows
-                        if path.split('/', 1)[0] in _AREAS}
-            actual = {path: {'sha256': digest(body), 'bytes': len(body)} for path, body in sorted(files.items())}
-            state['inventory_sha256'] = digest(observed)
-            state['authored_inventory_sha256'] = digest(actual)
-            state['feed_sequence'] = conn.execute('SELECT COALESCE(MAX(sequence), 0) FROM changes').fetchone()[0]
-            for path in sorted(set(observed) | set(actual)):
-                if observed.get(path) != actual.get(path):
-                    state['conflicts'].append({'code': 'unobserved_inventory_divergence', 'path': path})
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
+            _compare_inventory(connection, state, files)
         finally:
-            conn.close()
-        after = os.fstat(fd)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise OSError('runtime database changed during inspection')
+            connection.close()
+        if signature(os.fstat(descriptor)) != signature(before):
+            raise changed
     finally:
-        os.close(fd)
+        os.close(descriptor)
 
 
 def _retirement(retire_extensions, installed):
-    """The explicit request to drop retired extension ids from the recorded instruction selection."""
     if (not isinstance(retire_extensions, (list, tuple, set)) or not retire_extensions
-            or any(not isinstance(item, str) or not item for item in retire_extensions)):
-        raise DomainError('invalid_plan', 'retire_extensions must be a non-empty explicit list of extension IDs')
+            or not all(isinstance(item, str) and item for item in retire_extensions)):
+        raise _invalid("retire_extensions must be a non-empty explicit list of extension IDs")
     removed = set(retire_extensions)
-    never = sorted(removed - RETIRED)
-    if never:
-        raise DomainError('invalid_plan', 'Only an extension the code table retires can be retired',
-                          details={'not_retired': never})
-    absent = sorted(removed - set(installed))
-    if absent:
-        raise DomainError('operation_conflict', 'A retired extension must be in the installed selection',
-                          details={'not_installed': absent})
+    if removed - RETIRED:
+        raise _invalid("Only an extension the code table retires can be retired", not_retired=sorted(removed - RETIRED))
+    if removed - set(installed):
+        raise _conflict("A retired extension must be in the installed selection", not_installed=sorted(removed - set(installed)))
     return [value for value in installed if value not in removed]
 
 
 def _retired_paths(record, retired):
-    """The imported destination paths of the retired owners, for naming a locally edited file in the refusal."""
-    inventory = record.get('inventory') or {}
-    sources = {source for owner in retired if owner in OPTIONAL for source in OPTIONAL[owner]['sources']}
-    packages = {package['id'] for package in inventory.get('packages', ())
-                if package.get('native', {}).get('owner') in retired}
-    paths = {asset['destination'] for asset in inventory.get('assets', ())
-             if asset.get('source_id') in sources and isinstance(asset.get('destination'), str)}
-    return paths, tuple('plugins/' + package + '/' for package in sorted(packages))
+    """``(asset destinations, package folder prefixes)`` that the record holds for the retired owners."""
+    inventory = record.get("inventory") or {}
+    sources = {source for owner in retired if owner in OPTIONAL for source in OPTIONAL[owner]["sources"]}
+    return ({asset["destination"] for asset in inventory.get("assets", ())
+             if asset.get("source_id") in sources and isinstance(asset.get("destination"), str)},
+            tuple(sorted(f"plugins/{package['id']}/" for package in inventory.get("packages", ())
+                         if package.get("native", {}).get("owner") in retired)))
 
 
 def _require_retirable(record, retired, plan):
-    """Refuse a retirement the prepared plan cannot apply: the export still supplies it, a conflict, an edited file."""
-    # The retirement must start from an export that no longer supplies the retired extension, or the inventory would
-    # keep its sources while the selection claim says it is gone.
-    target = plan.get('target_inventory') or {}
-    remaining = sorted({source for owner in retired if owner in OPTIONAL for source in OPTIONAL[owner]['sources']}
-                       & {source['id'] for source in target.get('sources', ())})
-    packages = sorted({package for owner in retired if owner in OPTIONAL for package in OPTIONAL[owner]['packages']}
-                      & {package['id'] for package in target.get('packages', ())})
-    if remaining or packages:
-        raise DomainError('operation_conflict',
-                          'The export still supplies the retired extension; a retirement needs an export without it',
-                          details={'sources': remaining, 'packages': packages, 'retired_extensions': list(retired)})
-    retired_paths, prefixes = _retired_paths(record, retired)
-    conflicts = list(plan.get('conflicts') or ())
-    edited = sorted(conflict['path'] for conflict in conflicts
-                    if conflict.get('code') == 'local_upstream_conflict'
-                    and isinstance(conflict.get('path'), str)
-                    and (conflict['path'] in retired_paths or conflict['path'].startswith(prefixes)))
+    """Refuse a retirement whose export still supplies the extension or whose plan has a conflict, such as an edited file."""
+    target = plan.get("target_inventory") or {}
+    supplied = {key: {name for owner in retired if owner in OPTIONAL for name in OPTIONAL[owner][key]} for key in ("sources", "packages")}
+    remaining = {key: sorted(names & {row["id"] for row in target.get(key, ())}) for key, names in supplied.items()}
+    if any(remaining.values()):
+        raise _conflict("The export still supplies the retired extension; a retirement needs an export without it",
+                        **remaining, retired_extensions=list(retired))
+    destinations, folders = _retired_paths(record, retired)
+    conflicts = list(plan.get("conflicts") or ())
+    edited = sorted(item["path"] for item in conflicts
+                    if item.get("code") == "local_upstream_conflict" and isinstance(item.get("path"), str)
+                    and (item["path"] in destinations or item["path"].startswith(folders)))
     if edited:
-        raise DomainError('operation_conflict',
-                          'A file of the retired extension was edited locally and is refused, not kept or deleted: '
-                          + edited[0], details={'paths': edited, 'retired_extensions': list(retired)})
+        raise _conflict("A file of the retired extension was edited locally and is refused, not kept or deleted: " + edited[0],
+                        paths=edited, retired_extensions=list(retired))
     if conflicts:
-        raise DomainError('operation_conflict', 'The retirement plan has unresolved conflicts',
-                          details={'conflicts': conflicts, 'retired_extensions': list(retired)})
+        raise _conflict("The retirement plan has unresolved conflicts", conflicts=conflicts, retired_extensions=list(retired))
 
 
-def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, install_extensions=False,
-            retire_extensions=None):
+def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, install_extensions=False, retire_extensions=None):
+    """The read-only plan of an update; what forbids it is a conflict in the plan, and a wrong request is refused."""
     record, record_sha = read_binding(paths)
-    installed = _installed_selection(record)
-    retired = None
+    installed, retired = _installed_selection(record), None
     if retire_extensions is not None:
         if install_extensions:
-            raise DomainError('operation_conflict', 'An extension install and an extension retirement cannot be one operation')
+            raise _conflict("An extension install and an extension retirement cannot be one operation")
         if selected_extensions is not None:
-            raise DomainError('operation_conflict', 'A retirement defines the new selection; do not request one as well')
+            raise _conflict("A retirement defines the new selection; do not request one as well")
         selected = _retirement(retire_extensions, installed)
         retired = sorted(set(installed) - set(selected))
     else:
         selected = installed if selected_extensions is None else _requested_selection(selected_extensions)
         if selected != installed and not (install_extensions is True and set(installed) < set(selected)):
-            raise DomainError('operation_conflict', 'Changing the installed extension selection requires a separate operation',
-                              details={'selected_extensions': installed, 'requested_extensions': selected})
-    # A recorded selection, or the smaller one a retirement defines, is not a new selection request: the export may
-    # still carry sources of an id the code table retires, and keeping another retired id until its own retirement
-    # must stay possible.
-    prepared = prepare_installation(export_root, selected,
-                                    _historical=selected_extensions is None or retired is not None)
-    if not isinstance(record.get('inventory'), dict) or record['inventory'].get('schema_version') != 2:
-        raise DomainError('agentic_installation_invalid', 'A current schema-2 layout is a separate prerequisite')
-    # The lock implementation opens an existing lock only; it never creates an invalid instance.
+            raise _conflict("Changing the installed extension selection requires a separate operation",
+                            selected_extensions=installed, requested_extensions=selected)
+    # Without a requested selection the ids are recorded ones, of which a retired one may stay until its own retirement.
+    prepared = prepare_installation(export_root, selected, _historical=selected_extensions is None)
+    if not isinstance(record.get("inventory"), dict) or record["inventory"].get("schema_version") != 2:
+        raise DomainError("agentic_installation_invalid", "A current schema-2 layout is a separate prerequisite")
     try:
-        with _validated_installed_binding(paths, timeout=10, offline_read_only=True) as bound:
-            _, locked_sha = read_binding(paths)
-            if bound != record or locked_sha != record_sha:
-                raise ValueError('Binding changed during preparation')
+        with installation._validated_installed_binding(paths, timeout=10, offline_read_only=True) as bound:
+            if bound != record or read_binding(paths)[1] != record_sha:
+                raise ValueError("Binding changed during preparation")
             plan = _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants, retired)
             if retired is not None:
                 _require_retirable(record, retired, plan)
@@ -214,196 +192,173 @@ def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=
     except DomainError:
         raise
     except Exception as exc:
-        raise DomainError('agentic_installation_invalid', 'Current installation is a separate prerequisite: ' + str(exc)) from exc
+        raise DomainError("agentic_installation_invalid", f"Current installation is a separate prerequisite: {exc}") from exc
+
+
+def _native_refs(inventory):
+    """What the catalogue must hold for the enabled bindings, as ``REQUIRED_REFS``."""
+    kinds = {f"{package['id']}/{entry['id']}": entry["kind"] for package in inventory["packages"] for entry in package["entries"]}
+    return {ref: (kinds[ref], None) for binding in inventory["bindings"] if binding["enabled"]
+            for ref in (*binding["entry_refs"], *(skill["canonical_entry"] for skill in binding.get("skills", ())))}
+
+
+def _catalogue_conflicts(record, prepared, target, files, projected):
+    conflicts = []
+    try:
+        states = [("current_catalogue_", record["inventory"], record["selected_extensions"], files),
+                  ("catalogue_", target, prepared["selected_extensions"], projected)]
+        catalogues = [load_memory_catalog(found) for *_, found in states]
+        active = [active_inventory(inventory, catalogue, selected) for (_, inventory, selected, _), catalogue in zip(states, catalogues)]
+        required = [{**REQUIRED_REFS, **_native_refs(inventory)} for inventory in active]
+        for (prefix, *_, found), catalogue, refs in zip(states, catalogues, required):
+            conflicts.extend({"code": prefix + issue["code"], "detail": issue} for issue in catalog_issues(catalogue, found, required_refs=refs))
+        missing_assets(conflicts, "missing_required_projected_asset", active[1], projected)
+    except Exception as exc:
+        conflicts.append({"code": "invalid_projected_catalog", "reason": str(exc)})
+    return conflicts
 
 
 def _content_plan(record, prepared, target, comparison, files, metadata):
-    """Derive reviewed supplier decisions and projected catalog from captured data."""
-    conflicts = []
-    previous = _validate_manifest(record['import_manifest'])
-    desired = _desired(target)
-    # Preferences are never supplier-managed by this updater.
-    managed_previous = {p: sha for p, sha in previous.items() if not p.startswith('user-preferences/')}
-    managed_previous.update({p: sha for p, sha in comparison['files'].items()
-                             if p in managed_previous and not p.startswith('user-preferences/')})
-    managed_desired = {p: body for p, body in desired.items() if not p.startswith('user-preferences/')}
-    changes, preserved, issues = _compare(managed_previous, managed_desired, files, metadata)
-    imported = {'previous_supplier_digest': record['import_manifest']['manifest_digest'],
-                'previous_manifest': deepcopy(record['import_manifest']),
-                'existing_digest': digest({p: digest(files[p]) for p in sorted(set(previous) | set(desired)) if p in files}),
-                'desired_files': {p: digest(body) for p, body in sorted(desired.items())},
-                'bindings': deepcopy(target['bindings']), 'source_digest': target['source_digest'],
-                'changes': list(changes), 'preserved_local_paths': list(preserved), 'conflicts': issues}
-    conflicts.extend(issues)
-    blocks = {}
-    source = next(s for s in prepared['inventory']['sources'] if s['id'] == 'roles')
-    for key, prefix, seed in (('management_seed', 'operations/agentic-management/', prepared['seed']),
-                              ('overseer_seed', 'overseer/overseer/', prepared['overseer_seed'])):
-        prior = record[key]
-        old = {prefix + p: sha for p, sha in prior['files'].items()}
-        old.update({p: sha for p, sha in comparison['files'].items() if p in old})
-        wanted = {prefix + p: body for p, body in seed.items()}
-        edits, local, errors = _compare(old, wanted, files, metadata)
-        provenance = {'source_id': 'roles', 'source_manifest_sha256': prepared['source_manifest_sha256'],
-                      'supplier_commit': source.get('commit'), 'supplier_tree': source.get('tree'),
-                      'resource': prefix.rstrip('/'), 'files': {p: digest(b) for p, b in sorted(seed.items())}}
-        blocks[key] = {'previous_provenance': deepcopy(prior), 'desired': provenance, 'changes': edits,
-                       'preserved_local_paths': local, 'conflicts': errors}
+    """``(previous files, import block, seed blocks, changes, local edits, conflicts)`` from captured data alone."""
+    def supplier_managed(found):
+        return {path: value for path, value in found.items() if not path.startswith("user-preferences/")}
+
+    def rebased(found):
+        return {path: comparison["files"].get(path, sha) for path, sha in found.items()}
+
+    previous, desired, manifest = _validate_manifest(record["import_manifest"]), _desired(target), record["import_manifest"]
+    changes, preserved, issues = _compare(rebased(supplier_managed(previous)), supplier_managed(desired), files, metadata)
+    imported = {"previous_supplier_digest": manifest["manifest_digest"], "previous_manifest": deepcopy(manifest),
+                "existing_digest": digest({path: digest(files[path]) for path in {*previous, *desired} if path in files}),
+                "desired_files": {path: digest(body) for path, body in sorted(desired.items())}, "bindings": deepcopy(target["bindings"]),
+                "source_digest": target["source_digest"], "changes": [*changes], "preserved_local_paths": [*preserved], "conflicts": [*issues]}
+    conflicts, blocks = [*issues], {}
+    source = next(row for row in prepared["inventory"]["sources"] if row["id"] == "roles")
+    for key, (folder, name) in SEED_FOLDERS.items():
+        old = rebased({f"{folder}/{path}": sha for path, sha in record[key]["files"].items()})
+        edits, local, issues = _compare(old, {f"{folder}/{path}": body for path, body in prepared[name].items()}, files, metadata)
+        desired = {"source_id": "roles", "source_manifest_sha256": prepared["source_manifest_sha256"], "supplier_commit": source.get("commit"),
+                   "supplier_tree": source.get("tree"), "resource": folder,
+                   "files": {path: digest(body) for path, body in sorted(prepared[name].items())}}
+        blocks[key] = {"previous_provenance": deepcopy(record[key]), "desired": desired, "changes": edits, "preserved_local_paths": local,
+                       "conflicts": issues}
         changes += edits
         preserved += local
-        conflicts += errors
-    changes.sort(key=lambda item: item['path'])
-    if len({item['path'] for item in changes}) != len(changes):
-        conflicts.append({'code': 'overlapping_supplier_paths'})
+        conflicts += issues
+    changes.sort(key=lambda change: change["path"])
+    if len({change["path"] for change in changes}) != len(changes):
+        conflicts.append({"code": "overlapping_supplier_paths"})
     projected = dict(files)
-    for item in changes:
-        if item['op'] == 'delete':
-            projected.pop(item['path'], None)
+    for change in changes:
+        if change["op"] == "delete":
+            projected.pop(change["path"], None)
         else:
-            projected[item['path']] = base64.b64decode(item['content_base64'])
-    required = {'agentic-management/bootstrap': ('instruction', None), 'agentic-management/manage': ('skill', None),
-                'user-preferences/preferences': ('skill', 'user-preferences/SKILL.md')}
-    required.update({ref: ('workflow' if ref.rsplit('/', 1)[1] in ('extract', 'review', 'apply') else 'instruction', None) for ref in OVERSEER_REFS})
-    try:
-        from .installation import _active_inventory
-        def active_inventory(inventory, catalog, selected):
-            class CatalogView:
-                def validate(self, *, package_ids):
-                    return {'valid': True, 'packages': [{'id': p} for p in package_ids if p in catalog.packages]}
-            class LayerView:
-                catalog = CatalogView()
-            return _active_inventory(LayerView(), inventory, set(selected))
-
-        def native_refs(inventory):
-            entries = {package['id'] + '/' + entry['id']: entry
-                       for package in inventory['packages'] for entry in package['entries']}
-            result = {}
-            for binding in inventory['bindings']:
-                if not binding['enabled']:
-                    continue
-                for ref in binding['entry_refs']:
-                    result[ref] = (entries[ref]['kind'], None)
-                for skill in binding.get('skills', ()):
-                    ref = skill['canonical_entry']
-                    result[ref] = (entries[ref]['kind'], None)
-            return result
-
-        current_catalog = load_memory_catalog(files)
-        target_catalog = load_memory_catalog(projected)
-        current_active = active_inventory(record['inventory'], current_catalog, record['selected_extensions'])
-        target_active = active_inventory(target, target_catalog, prepared['selected_extensions'])
-        current_required = {**required, **native_refs(current_active)}
-        target_required = {**required, **native_refs(target_active)}
-        conflicts.extend({'code': 'current_catalogue_' + issue['code'], 'detail': issue}
-                         for issue in catalog_issues(current_catalog, files, required_refs=current_required))
-        conflicts.extend({'code': 'catalogue_' + issue['code'], 'detail': issue}
-                         for issue in catalog_issues(target_catalog, projected, required_refs=target_required))
-        for asset in target_active['assets']:
-            path = asset.get('destination')
-            if asset.get('enabled') and asset.get('kind') in ('instruction', 'skill', 'manifest', 'metadata') and isinstance(path, str) and path not in projected:
-                conflicts.append({'code': 'missing_required_projected_asset', 'path': path})
-    except Exception as exc:
-        conflicts.append({'code': 'invalid_projected_catalog', 'reason': str(exc)})
+            projected[change["path"]] = body_of(change)
+    conflicts += _catalogue_conflicts(record, prepared, target, files, projected)
     return previous, imported, blocks, changes, preserved, conflicts
 
 
-def _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants, retired=None):
-    conflicts = []
-    from .managed_sources import comparison_baseline, target_inventory
-    comparison = comparison_baseline(paths, record)
-    try:
-        from .installation import REQUIRED_ROLES
-        target = target_inventory(record['inventory'], prepared['inventory'], prepared['selected_extensions'],
-                                  prepared['source_manifest_sha256'], required_roles=REQUIRED_ROLES)
-    except (DomainError, ValueError, KeyError, TypeError) as exc:
-        conflicts.append({'code': 'custom_inventory_conflict', 'reason': str(exc)})
-        target = prepared['inventory']
-    files, metadata = {}, {}
-    for area in _AREAS:
-        if os.path.lexists(paths.agentic_root / area):
-            found, issues = read_legacy_tree(paths.agentic_root, area, metadata=metadata)
-            files.update(found)
-            conflicts.extend(issues)
-    if os.path.lexists(paths.agentic_root / 'packages'):
-        legacy, issues = read_legacy_tree(paths.agentic_root)
+def preservation(metadata, changes, preserved):
+    changed = {change["path"] for change in changes}
+    return {"files": {path: value for path, value in sorted(metadata.items()) if path not in changed}, "local_edits": preserved}
+
+
+def _authored(paths, conflicts):
+    root, metadata = paths.agentic_root, {}
+    files = read_areas(root, conflicts, metadata)
+    if os.path.lexists(root / "packages"):
+        legacy, issues = read_legacy_tree(root)
         conflicts.extend(issues)
         if legacy:
-            conflicts.append({'code': 'legacy_packages_with_current_inventory', 'path': 'packages'})
-    if sum(v['bytes'] for v in metadata.values()) > 96 * 1024 * 1024:
-        conflicts.append({'code': 'authored_limit_exceeded'})
-    identity = {}
-    for name, path in (('root', paths.agentic_root), ('state', paths.agentic_runtime)):
-        try:
-            if not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents)):
-                raise OSError('unsafe instance path')
-            st = path.stat(follow_symlinks=False)
-            identity[name] = {'device': st.st_dev, 'inode': st.st_ino}
-        except OSError as exc:
-            conflicts.append({'code': 'unsafe_instance_identity', 'path': str(path), 'reason': str(exc)})
+            conflicts.append({"code": "legacy_packages_with_current_inventory", "path": "packages"})
+    if sum(item["bytes"] for item in metadata.values()) > MAX_AREA_BYTES:
+        conflicts.append({"code": "authored_limit_exceeded"})
+    return files, metadata
+
+
+def _git(paths, conflicts):
     git = inspect_git(paths.agentic_root, entire_worktree=True)
-    conflicts.extend(git['conflicts'])
-    branch = git.get('branch')
-    if not isinstance(branch, str) or not branch.startswith('refs/heads/') or branch == 'refs/heads/':
-        conflicts.append({'code': 'selected_branch_required', 'branch': branch})
-    if git['dirty']:
-        conflicts.append({'code': 'dirty_git_worktree', 'paths': git['dirty']})
-    if git.get('index_sha256') and not git['conflicts']:
+    conflicts.extend(git["conflicts"])
+    branch = git.get("branch")
+    if not isinstance(branch, str) or not branch.startswith("refs/heads/") or branch == "refs/heads/":
+        conflicts.append({"code": "selected_branch_required", "branch": branch})
+    if git["dirty"]:
+        conflicts.append({"code": "dirty_git_worktree", "paths": git["dirty"]})
+    if git["index_sha256"] and not git["conflicts"]:
         try:
-            from .layout_git import _index_entries
-            from .layout_intent import _read_index
-            entries = _index_entries(_read_index(paths.agentic_root, git['index_sha256']))
-            if any(entry[2] for entry in entries.values()):
-                conflicts.append({'code': 'git_assume_unchanged_unsupported'})
+            if any(unchanged for *_, unchanged in _index_entries(_read_index(paths.agentic_root, git["index_sha256"])).values()):
+                conflicts.append({"code": "git_assume_unchanged_unsupported"})
         except Exception as exc:
-            conflicts.append({'code': 'git_index_inspection_failed', 'reason': str(exc)})
-    state = inspect_runtime(paths.agentic_runtime, paths.agentic_root, record['instance_id'])
+            conflicts.append({"code": "git_index_inspection_failed", "reason": str(exc)})
+    return git
+
+
+def _state(paths, instance_id, files, conflicts):
+    state = inspect_runtime(paths.agentic_runtime, paths.agentic_root, instance_id)
     try:
         _state_evidence(paths, state, files)
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-        state['conflicts'].append({'code': 'runtime_inventory_inspection_failed', 'reason': str(exc)})
-    if state['migration_required']:
-        state['conflicts'].append({'code': 'runtime_migration_required'})
-    conflicts.extend(state['conflicts'])
-    previous, imported, blocks, changes, preserved, content_conflicts = _content_plan(
-        record, prepared, target, comparison, files, metadata)
-    conflicts.extend(content_conflicts)
-    snapshot = history_snapshot(paths, record_sha)
-    if os.path.lexists(snapshot):
+        state["conflicts"].append({"code": "runtime_inventory_inspection_failed", "reason": str(exc)})
+    if state["migration_required"]:
+        state["conflicts"].append({"code": "runtime_migration_required"})
+    conflicts.extend(state["conflicts"])
+    return state
+
+
+def _check_snapshot(path, record_sha, conflicts):
+    if os.path.lexists(path):
         try:
-            if digest(read_private_file(snapshot, max_bytes=96 * 1024 * 1024)) != record_sha:
-                conflicts.append({'code': 'history_snapshot_mismatch', 'path': str(snapshot)})
+            if digest(read_private_file(path, max_bytes=installation.MAX_RECORD)) != record_sha:
+                conflicts.append({"code": "history_snapshot_mismatch", "path": str(path)})
         except Exception as exc:
-            conflicts.append({'code': 'unsafe_history_snapshot', 'path': str(snapshot), 'reason': str(exc)})
+            conflicts.append({"code": "unsafe_history_snapshot", "path": str(path), "reason": str(exc)})
+
+
+def binding_blocks(paths, record, record_sha):
+    """The plan's ``binding`` and ``history``."""
+    return {"binding": {"current_version": record["version"], "target_version": 2, "instance_id": record["instance_id"],
+                        "record_sha256": record_sha, "root": record["root"], "state": record["state"]},
+            "history": {"directory": str(history_directory(paths)), "snapshot": str(history_snapshot(paths, record_sha)),
+                        "sha256": record_sha}}
+
+
+def _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants, retired=None):
+    """The plan for a binding that the caller holds validated under the lock; ``retired`` are the ids a retirement removes."""
+    from .installation import REQUIRED_ROLES
+
+    conflicts, before, after = [], record["selected_extensions"], prepared["selected_extensions"]
+    comparison = managed_sources.comparison_baseline(paths, record)
+    try:
+        target = managed_sources.target_inventory(record["inventory"], prepared["inventory"], after, prepared["source_manifest_sha256"],
+                                                  required_roles=REQUIRED_ROLES)
+    except (DomainError, ValueError, KeyError, TypeError) as exc:
+        conflicts.append({"code": "custom_inventory_conflict", "reason": str(exc)})
+        target = prepared["inventory"]
+    files, metadata = _authored(paths, conflicts)
+    identity = instance_identity(paths, conflicts)
+    git = _git(paths, conflicts)
+    state = _state(paths, record["instance_id"], files, conflicts)
+    previous, imported, blocks, changes, preserved, issues = _content_plan(record, prepared, target, comparison, files, metadata)
+    conflicts.extend(issues)
+    _check_snapshot(history_snapshot(paths, record_sha), record_sha, conflicts)
     provisioning = provision_plan(paths)
-    conflicts.extend(provisioning['conflicts'])
-    supplier_same = (record['inventory'] == target and record['source_manifest_sha256'] == prepared['source_manifest_sha256']
-                     and previous == imported['desired_files']
-                     and all(record[key]['files'] == blocks[key]['desired']['files'] for key in blocks))
-    no_change = supplier_same and not changes and not any(item['state'] == 'missing' for item in provisioning['items'])
-    plan = {'schema_version': 2, 'kind': 'agentic_managed_update_v2',
-            'binding': {'current_version': record['version'], 'target_version': 2, 'instance_id': record['instance_id'],
-                        'record_sha256': record_sha, 'root': record['root'], 'state': record['state']},
-            'history': {'directory': str(history_directory(paths)), 'snapshot': str(history_snapshot(paths, record_sha)), 'sha256': record_sha},
-            'export': {'root': prepared['export_root'], 'source_manifest_sha256': prepared['source_manifest_sha256']},
-            'selected_extensions': prepared['selected_extensions'], 'target_inventory': target, 'import': imported,
-            'comparison_baseline': comparison,
-            **blocks, 'preferences_seed': deepcopy(record['preferences_seed']), 'changes': changes,
-            'preservation': {'files': {p: v for p, v in sorted(metadata.items()) if p not in {c['path'] for c in changes}},
-                             'local_edits': preserved}, 'identity': identity, 'git': git, 'state': state,
-            'provisioning': provisioning, 'grants': _profile_grants(paths, immutable=True), 'acknowledge_grants': bool(acknowledge_grants),
-            'conflicts': conflicts, 'complete': not conflicts, 'no_change': no_change}
+    conflicts.extend(provisioning["conflicts"])
+    no_change = (record["inventory"] == target and record["source_manifest_sha256"] == prepared["source_manifest_sha256"]
+                 and previous == imported["desired_files"] and not changes
+                 and all(record[key]["files"] == block["desired"]["files"] for key, block in blocks.items())
+                 and all(item["state"] != "missing" for item in provisioning["items"]))
+    plan = {"schema_version": 2, "kind": "agentic_managed_update_v2", **binding_blocks(paths, record, record_sha),
+            "export": {"root": prepared["export_root"], "source_manifest_sha256": prepared["source_manifest_sha256"]},
+            "selected_extensions": after, "target_inventory": target, "import": imported, "comparison_baseline": comparison, **blocks,
+            "preferences_seed": deepcopy(record["preferences_seed"]), "changes": changes,
+            "preservation": preservation(metadata, changes, preserved), "identity": identity, "git": git, "state": state,
+            "provisioning": provisioning, "grants": _profile_grants(paths, immutable=True), "acknowledge_grants": bool(acknowledge_grants),
+            "conflicts": conflicts, "complete": not conflicts, "no_change": no_change and retired is None and after == before}
     if retired is not None:
-        plan['extension_retire'] = {'before': record['selected_extensions'], 'removed': sorted(retired)}
-        plan['no_change'] = False
-    elif prepared['selected_extensions'] != record['selected_extensions']:
-        before, after = set(record['selected_extensions']), set(prepared['selected_extensions'])
-        if not before < after:
-            raise DomainError('operation_conflict', 'An extension install can only add selections')
-        plan['extension_install'] = {'before': record['selected_extensions'], 'added': sorted(after - before)}
-        plan['no_change'] = False
-    plan['plan_digest'] = plan_digest(plan)
-    d = history_directory(paths)
-    plan['evidence'] = {'intent': str(d / ('managed-intent-' + plan['plan_digest'] + '.json')),
-                        'journal': str(d / ('managed-journal-' + plan['plan_digest'] + '.json'))}
-    plan['_prepared'] = prepared
-    return plan
+        plan["extension_retire"] = {"before": before, "removed": sorted(retired)}
+    elif after != before:
+        if not set(before) < set(after):
+            raise _conflict("An extension install can only add selections")
+        plan["extension_install"] = {"before": before, "added": sorted(set(after) - set(before))}
+    plan["plan_digest"] = plan_digest(plan)
+    return {**plan, "evidence": _evidence_paths(paths, plan["plan_digest"]), "_prepared": prepared}

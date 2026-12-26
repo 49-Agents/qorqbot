@@ -1,4 +1,3 @@
-"""Unified scheduling engine: single writer thread and bounded due-pass over ``schedules``."""
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -18,11 +17,58 @@ from qorqut.schedules.timing import next_due_slot, parse_instant, stamp, wall_sl
 
 LOG = logging.getLogger(__name__)
 ENGINE_OPERATION = 'schedule_engine.pass'
+_DUE = f"FROM {SCHEDULES} WHERE status='active' AND (next_at IS NULL OR next_at <= ?) ORDER BY created_at, id"
+
+
+def _text(moment):
+    return None if moment is None else stamp(moment)
+
+
+def _exhausted(policy, reason):
+    if policy == 'pause':
+        return 'paused', 'finished'
+    if policy == 'end':
+        return 'ended', reason
+    raise ValueError(f'Unsupported on_exhausted policy: {policy!r}')
+
+
+def _reported(handler, schedule, due):
+    return handler.reported_slot(schedule, due) if hasattr(handler, 'reported_slot') else due
+
+
+def _already_waiting(uow, identity, slot_text):
+    last = uow.connection.execute(
+        f'SELECT slot, claim_outcome FROM {FIRINGS} WHERE schedule_id=? ORDER BY fired_at DESC, rowid DESC LIMIT 1',
+        (identity,)).fetchone()
+    return last is not None and (last[0], last[1]) == (slot_text, 'skipped_overlap')
+
+
+def _record(uow, schedule, slot, wall_slot, fired_at, outcome, skipped=0, produced=None, detail=None):
+    ref_json = None if produced is None else canonical_bytes(produced).decode('utf-8')
+    uow.connection.execute(
+        f'INSERT INTO {FIRINGS}(id,schedule_id,schedule_revision,slot,wall_slot,fired_at,claim_outcome,'
+        'skipped_count,produced_ref_json,detail) VALUES(?,?,?,?,?,?,?,?,?,?)',
+        (new_id(), schedule['id'], schedule['revision'], slot, wall_slot, fired_at, outcome, skipped, ref_json, detail))
+
+
+def _exhaust(uow, identity, policy):
+    status, reason = _exhausted(policy, None)
+    uow.connection.execute(
+        f'UPDATE {SCHEDULES} SET status=?, paused_reason=coalesce(?, paused_reason), next_at=NULL WHERE id=?',
+        (status, reason, identity))
+
+
+def _pause_invalid(uow, schedule, handler, now, reason):
+    now_text = stamp(now)
+    _record(uow, schedule, now_text, None, now_text, 'skipped_invalid', detail=reason)
+    uow.repository(SCHEDULES, project_id=schedule['project_id']).update(
+        schedule['id'], {'status': 'paused', 'paused_reason': reason, 'paused_by': None, 'next_at': None},
+        expected_revision=schedule['revision'])
+    if hasattr(handler, 'on_invalid'):
+        handler.on_invalid(schedule, reason, uow)
 
 
 class ScheduleEngine:
-    """Evaluates active ``schedules`` rows, claims due work via handlers, and records ``schedule_firings``."""
-
     def __init__(self, runtime, *, clock=None, interval: float = 2.0,
                  handlers: HandlerRegistry | None = None, changes=None):
         self.runtime = runtime
@@ -38,11 +84,10 @@ class ScheduleEngine:
             self.attach_changes(changes)
 
     def attach_changes(self, changes) -> None:
-        """Wake early whenever another writer modifies ``schedules``."""
         changes.watch_tables((SCHEDULES,), kind=SCHEDULES)
         changes.add_listener(self._on_change)
 
-    def _on_change(self, event: dict) -> None:
+    def _on_change(self, event):
         if event.get('operation') != ENGINE_OPERATION and SCHEDULES in event.get('kinds', ()):
             self._wake.set()
 
@@ -57,15 +102,14 @@ class ScheduleEngine:
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         self._wake.set()
-        thread = self.thread
-        if thread is None:
+        if self.thread is None:
             return
-        thread.join(timeout)
-        if thread.is_alive():
+        self.thread.join(timeout)
+        if self.thread.is_alive():
             raise TimeoutError('Schedule engine is still draining')
         self.thread = None
 
-    def _loop(self) -> None:
+    def _loop(self):
         while not self._stop.is_set():
             self._wake.clear()
             try:
@@ -80,17 +124,14 @@ class ScheduleEngine:
             self._wake.wait(self.interval)
 
     def tick(self) -> list[dict]:
-        """Run one pass: probe read-only first so idle ticks take no writer lock."""
+        """The read-only probe keeps idle ticks off the writer lock."""
         admission = getattr(self.application, 'writer_admission', None)
-        with admission.writer() if admission is not None else nullcontext():
+        with nullcontext() if admission is None else admission.writer():
             now = self._clock()
-            now_text = stamp(now)
             with self.database.read() as uow:
                 self.application.ensure_writes_open(uow)
-                due = [row for row in uow.connection.execute(
-                    f"SELECT * FROM {SCHEDULES} WHERE status='active' AND (next_at IS NULL OR next_at <= ?) ORDER BY created_at, id",
-                    (now_text,)).fetchall() if not self._waiting(uow, decode_row(row), now)]
-                if not due:
+                rows = uow.connection.execute(f'SELECT * {_DUE}', (stamp(now),)).fetchall()
+                if not [row for row in rows if not self._waiting(uow, decode_row(row), now)]:
                     return []
             with self.database.transaction(operation=ENGINE_OPERATION) as uow:
                 self.application.ensure_writes_open(uow)
@@ -98,28 +139,19 @@ class ScheduleEngine:
         self._after_commit(produced)
         return produced
 
-    def _waiting(self, uow, schedule: dict, now: datetime) -> bool:
-        """A schedule whose handler waits behind a busy job and has already recorded that wait for the slot now due: its pass would
-        only find the same row again, so the read probe skips it and no write unit is opened for it (``_process`` stays correct
-        without this)."""
+    def _waiting(self, uow, schedule, now):
         handler = self.handlers.get(schedule['action_kind'])
-        if handler is None or not getattr(handler, 'waits_while_busy', False) or schedule['next_at'] is None:
+        if not getattr(handler, 'waits_while_busy', False) or schedule['next_at'] is None:
             return False
         try:
-            due_slot = next_due_slot(schedule['when_json'], schedule['last_slot'], schedule['next_at'], now)[0]
-            if due_slot is None or not handler.busy(schedule, uow):
+            due = next_due_slot(schedule['when_json'], schedule['last_slot'], schedule['next_at'], now)[0]
+            if due is None or not handler.busy(schedule, uow):
                 return False
-            reported = handler.reported_slot(schedule, due_slot) if hasattr(handler, 'reported_slot') else due_slot
-            last = uow.connection.execute(
-                f'SELECT slot, claim_outcome FROM {FIRINGS} WHERE schedule_id=? ORDER BY fired_at DESC, rowid DESC LIMIT 1',
-                (schedule['id'],)).fetchone()
-        except Exception:  # noqa: BLE001 - anything unclear is left to the full pass
+            return _already_waiting(uow, schedule['id'], stamp(_reported(handler, schedule, due)))
+        except Exception:  # anything unclear is left to the full pass
             return False
-        return last is not None and (last[0], last[1]) == (stamp(reported), 'skipped_overlap')
 
-    def _after_commit(self, produced: list[dict]) -> None:
-        """Tell each handler that has ``after_commit(produced, runtime)`` what its write unit claimed, once it has committed
-        (never inside the transaction). A failing hook never fails the pass: the claimed work is already stored."""
+    def _after_commit(self, produced):
         if not produced:
             return
         for handler in {id(h): h for h in self.handlers._handlers.values()}.values():
@@ -127,174 +159,86 @@ class ScheduleEngine:
             if hook is not None:
                 try:
                     hook(produced, self.runtime)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     LOG.debug('Schedule handler after-commit hook failed', exc_info=True)
 
     def pass_in_uow(self, uow, *, now: datetime | None = None) -> list[dict]:
-        """Process every active due (or ``next_at IS NULL``) schedule inside ``uow``, isolating each."""
         now = now or self._clock()
-        now_text = stamp(now)
-        rows = uow.connection.execute(
-            f"SELECT id FROM {SCHEDULES} WHERE status='active' AND (next_at IS NULL OR next_at <= ?) ORDER BY created_at, id",
-            (now_text,),
-        ).fetchall()
-        produced: list[dict] = []
-        for row in rows:
-            identity = row['id']
+        produced = []
+        for row in uow.connection.execute(f'SELECT id {_DUE}', (stamp(now),)).fetchall():
             isolated(uow, 'Schedule engine',
-                     lambda identity=identity: produced.extend(self._process(uow, identity, now)),
+                     lambda identity=row['id']: produced.extend(self._process(uow, identity, now)),
                      savepoint='schedule_engine_item')
         return produced
 
-    def _process(self, uow, identity: str, now: datetime) -> list[dict]:
-        row = uow.connection.execute(f'SELECT * FROM {SCHEDULES} WHERE id=?', (identity,)).fetchone()
-        schedule = decode_row(row)
+    def _process(self, uow, identity, now):
+        schedule = decode_row(uow.connection.execute(f'SELECT * FROM {SCHEDULES} WHERE id=?', (identity,)).fetchone())
         if schedule is None or schedule['status'] != 'active':
             return []
         handler = self.handlers.get(schedule['action_kind'])
         if handler is None:
-            self._pause_invalid(uow, schedule, None, now, f"Unsupported action kind: {schedule['action_kind']}")
+            _pause_invalid(uow, schedule, None, now, f"Unsupported action kind: {schedule['action_kind']}")
             return []
         try:
             handler.validate(schedule['action_ref_json'], None, uow)
         except DomainError as error:
-            self._pause_invalid(uow, schedule, handler, now, error.message)
+            _pause_invalid(uow, schedule, handler, now, error.message)
             return []
-
-        when = schedule['when_json']
-        on_exhausted = getattr(handler, 'on_exhausted', 'end')
-        max_occurrences = when.get('max_occurrences')
-        if max_occurrences is not None and schedule['occurrence_count'] >= max_occurrences:
-            self._exhaust(uow, identity, on_exhausted)
+        when, fired_at = schedule['when_json'], stamp(now)
+        policy = getattr(handler, 'on_exhausted', 'end')
+        limit = when.get('max_occurrences')
+        if limit is not None and schedule['occurrence_count'] >= limit:
+            _exhaust(uow, identity, policy)
             return []
-
         try:
             if schedule['next_at'] is None:
-                decision = handler.first_slot(schedule, now)
-                if decision.invalid_detail is not None:
-                    self._record_expired_once(uow, schedule, when, now, decision.invalid_detail, on_exhausted)
+                first = handler.first_slot(schedule, now)
+                if first.invalid_detail is not None:
+                    at = parse_instant(when['at'])
+                    _record(uow, schedule, stamp(at), wall_slot_for(at, when.get('timezone')), fired_at,
+                            'skipped_invalid', detail=first.invalid_detail)
+                    _exhaust(uow, identity, policy)
                     return []
-                if decision.fire_slot is None:
-                    last_text = stamp(decision.last_slot) if decision.last_slot is not None else schedule['last_slot']
-                    next_text = stamp(decision.next_at) if decision.next_at is not None else None
-                    uow.connection.execute(
-                        f'UPDATE {SCHEDULES} SET last_slot=?, next_at=? WHERE id=?',
-                        (last_text, next_text, identity),
-                    )
+                if first.fire_slot is None:
+                    uow.connection.execute(f'UPDATE {SCHEDULES} SET last_slot=?, next_at=? WHERE id=?',
+                                           (_text(first.last_slot) or schedule['last_slot'], _text(first.next_at), identity))
                     return []
-                due_slot, skipped_count, following_dt, should_end = (
-                    decision.fire_slot, 0, decision.next_at, decision.end
-                )
+                due, skipped, following, end = first.fire_slot, 0, first.next_at, first.end
             else:
-                due_slot, skipped_count, following_dt, should_end = next_due_slot(
-                    when, schedule['last_slot'], schedule['next_at'], now
-                )
-                if due_slot is None:
-                    if should_end:
-                        self._exhaust(uow, identity, on_exhausted)
+                due, skipped, following, end = next_due_slot(when, schedule['last_slot'], schedule['next_at'], now)
+                if due is None:
+                    if end:
+                        _exhaust(uow, identity, policy)
                     else:
-                        uow.connection.execute(
-                            f'UPDATE {SCHEDULES} SET next_at=? WHERE id=?',
-                            (stamp(following_dt) if following_dt is not None else None, identity),
-                        )
+                        uow.connection.execute(f'UPDATE {SCHEDULES} SET next_at=? WHERE id=?', (_text(following), identity))
                     return []
         except (RoutineError, ValueError, KeyError, TypeError) as error:
-            self._pause_invalid(uow, schedule, handler, now, f'Its time cannot be read: {error}')
+            _pause_invalid(uow, schedule, handler, now, f'Its time cannot be read: {error}')
             return []
 
-        reported = handler.reported_slot(schedule, due_slot) if hasattr(handler, 'reported_slot') else due_slot
-        slot_text = stamp(reported)
-        wall_slot = wall_slot_for(reported, when.get('timezone'))
-        fired_at = stamp(now)
-
+        reported = _reported(handler, schedule, due)
+        slot_text, wall_slot = stamp(reported), wall_slot_for(reported, when.get('timezone'))
+        produced, detail = None, None
         if handler.busy(schedule, uow):
             if getattr(handler, 'waits_while_busy', False):
-                # The cursor stays: the slot that passed while the job ran fires once when it ends (like downtime). One
-                # skipped_overlap row per distinct slot, not one per pass.
-                last = uow.connection.execute(
-                    f'SELECT slot, claim_outcome FROM {FIRINGS} WHERE schedule_id=? ORDER BY fired_at DESC, rowid DESC LIMIT 1',
-                    (identity,)).fetchone()
-                if last is None or (last[0], last[1]) != (slot_text, 'skipped_overlap'):
-                    self._insert_firing(uow, schedule, slot_text, wall_slot, fired_at, 'skipped_overlap', skipped_count, None, None)
+                # The cursor stays, so the passed slot fires once the job ends; one row per distinct slot.
+                if not _already_waiting(uow, identity, slot_text):
+                    _record(uow, schedule, slot_text, wall_slot, fired_at, 'skipped_overlap', skipped)
                 return []
-            claim_outcome, produced_ref, detail = 'skipped_overlap', None, None
+            outcome = 'skipped_overlap'
         else:
             try:
                 with savepoint(uow, 'schedule_claim'):
-                    produced_ref, claim_outcome = handler.claim(schedule, reported, uow)
-                    detail = None
-            except Exception as error:  # noqa: BLE001 - claim errors record claim_failed and advance cursor
-                claim_outcome, produced_ref = 'claim_failed', None
-                detail = str(error) or type(error).__name__
+                    produced, outcome = handler.claim(schedule, reported, uow)
+            except Exception as error:  # recorded, and the cursor still advances
+                produced, outcome, detail = None, 'claim_failed', str(error) or type(error).__name__
+        _record(uow, schedule, slot_text, wall_slot, fired_at, outcome, skipped, produced, detail)
 
-        self._insert_firing(uow, schedule, slot_text, wall_slot, fired_at,
-                            claim_outcome, skipped_count, produced_ref, detail)
-
-        occurrence_count = schedule['occurrence_count'] + (1 if claim_outcome == 'claimed' else 0)
-        if max_occurrences is not None and occurrence_count >= max_occurrences:
-            should_end = True
-        if should_end:
-            new_status, paused_reason, new_next_at = self._exhausted_fields(on_exhausted, schedule['paused_reason'])
-        else:
-            new_status = 'active'
-            paused_reason = schedule['paused_reason']
-            new_next_at = stamp(following_dt) if following_dt is not None else None
+        count = schedule['occurrence_count'] + (outcome == 'claimed')
+        status, reason, next_at = 'active', schedule['paused_reason'], _text(following)
+        if end or (limit is not None and count >= limit):
+            (status, reason), next_at = _exhausted(policy, reason), None
         uow.connection.execute(
             f'UPDATE {SCHEDULES} SET last_slot=?, next_at=?, occurrence_count=?, status=?, paused_reason=? WHERE id=?',
-            (stamp(due_slot), new_next_at, occurrence_count, new_status, paused_reason, identity),
-        )
-        return [produced_ref] if claim_outcome == 'claimed' and produced_ref is not None else []
-
-    def _insert_firing(self, uow, schedule: dict, slot: str, wall_slot: str | None, fired_at: str,
-                       claim_outcome: str, skipped_count: int, produced_ref: dict | None,
-                       detail: str | None) -> None:
-        ref_json = canonical_bytes(produced_ref).decode('utf-8') if produced_ref is not None else None
-        uow.connection.execute(
-            f'INSERT INTO {FIRINGS}(id,schedule_id,schedule_revision,slot,wall_slot,fired_at,claim_outcome,'
-            'skipped_count,produced_ref_json,detail) VALUES(?,?,?,?,?,?,?,?,?,?)',
-            (new_id(), schedule['id'], schedule['revision'], slot, wall_slot, fired_at,
-             claim_outcome, skipped_count, ref_json, detail),
-        )
-
-    @staticmethod
-    def _exhausted_fields(on_exhausted: str, current_reason: str | None) -> tuple[str, str | None, None]:
-        if on_exhausted == 'pause':
-            return 'paused', 'finished', None
-        if on_exhausted == 'end':
-            return 'ended', current_reason, None
-        raise ValueError(f'Unsupported on_exhausted policy: {on_exhausted!r}')
-
-    def _exhaust(self, uow, identity: str, on_exhausted: str) -> None:
-        if on_exhausted == 'pause':
-            uow.connection.execute(
-                f"UPDATE {SCHEDULES} SET status='paused', paused_reason='finished', next_at=NULL WHERE id=?",
-                (identity,),
-            )
-            return
-        if on_exhausted == 'end':
-            uow.connection.execute(f"UPDATE {SCHEDULES} SET status='ended', next_at=NULL WHERE id=?", (identity,))
-            return
-        raise ValueError(f'Unsupported on_exhausted policy: {on_exhausted!r}')
-
-    def _record_expired_once(self, uow, schedule: dict, when: dict, now: datetime, detail: str,
-                             on_exhausted: str = 'end') -> None:
-        at = parse_instant(when['at'])
-        self._insert_firing(
-            uow, schedule, stamp(at), wall_slot_for(at, when.get('timezone')),
-            stamp(now), 'skipped_invalid', 0, None, detail,
-        )
-        self._exhaust(uow, schedule['id'], on_exhausted)
-
-    def _pause_invalid(self, uow, schedule: dict, handler, now: datetime, reason: str) -> None:
-        now_text = stamp(now)
-        self._insert_firing(uow, schedule, now_text, None, now_text, 'skipped_invalid', 0, None, reason)
-        uow.repository(SCHEDULES, project_id=schedule['project_id']).update(
-            schedule['id'],
-            {'status': 'paused', 'paused_reason': reason, 'paused_by': None, 'next_at': None},
-            expected_revision=schedule['revision'],
-        )
-        if handler is not None and hasattr(handler, 'on_invalid'):
-            handler.on_invalid(schedule, reason, uow)
-
-
-__all__ = ['ENGINE_OPERATION', 'ScheduleEngine']
+            (stamp(due), next_at, count, status, reason, identity))
+        return [produced] if outcome == 'claimed' and produced is not None else []

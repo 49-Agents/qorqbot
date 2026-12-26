@@ -1,5 +1,4 @@
-"""The status of an instruction, derived from owner Signoffs and Overseer publications. An instruction is an approved delta
-proposal; a directive is one captured before the preferences replaced the capture, and only its recorded review remains."""
+"""An instruction is an approved delta proposal; directives remain only as recorded reviews."""
 import copy
 import logging
 from types import SimpleNamespace
@@ -10,6 +9,7 @@ from qorqut_agentic.errors import AgenticError
 from qorqut.catalog.packages import native_skill_frontmatter
 from qorqut.extension_package import package_id as extension_package_id
 from qorqut.management.identity import installation_owner
+
 from .schema import DIRECTIVES, PROPOSALS, RECEIPTS
 
 LOG = logging.getLogger(__name__)
@@ -30,17 +30,14 @@ def latest(uow, kind, identity, *, state=None):
 
 
 def progress(uow, proposal):
-    """A review decision is never evidence of publication."""
-    state = proposal['state']
-    if state != 'approved':
-        return state
+    if proposal['state'] != 'approved':
+        return proposal['state']
     receipt = latest(uow, 'proposal', proposal['id'])
     return receipt['state'] if receipt else 'awaiting_application'
 
 
 def _delivered_skill(runtime, view, key):
-    """The files of the skill a known skill key names in ``view``, as agents receive them. Raises when no agent would
-    be handed that skill, judged by the checks of whoever hands it out."""
+    """The files agents receive for a skill key; raises when no agent would be handed the skill."""
     from qorqut.agentic import skill_rules
     from qorqut.agents import cleanup_workflow
     from qorqut.agents.resolver import retired_skill
@@ -75,12 +72,68 @@ def _delivered_skill(runtime, view, key):
     return files
 
 
+def _enqueue(uow, layer, signoff, subject):
+    from qorqut.overseer.inputs import canonical_response
+    # Stable identities and operation IDs also cover a retry after only the portable store committed.
+    overseer, sid = layer.overseer, signoff['id']
+    proposal, delta = key(sid, 'proposal'), key(sid, 'delta')
+    namespace = {'kind': 'global', 'project_id': None}
+    request = {'provider': 'qorqut_signoff', 'signoff_id': sid, 'proposal_revision': signoff['proposal_revision'],
+               'payload_hash': signoff['payload_hash']}
+    intake = {'schema_version': 1, 'id': key(sid, 'review'), 'run_id': key(sid, 'intake'),
+              'purpose': 'review', 'owner_scope': namespace, 'request_key': signoff['request_key'],
+              'request_ref': request, 'choice_actions': {'approve': 'accept', 'reject': 'reject'},
+              'targets': {'delta_id': delta, 'delta_revision': 1, 'application_id': None, 'plan_revision': None}}
+
+    def resolve(binding, reference):
+        if binding != intake or signoff['decision_json'].get('message_id'):
+            raise DomainError('stale_revision', 'Expected the original unconditional approval')
+        return canonical_response(uow, signoff, binding, reference, None)
+
+    reference = {**request, 'status_revision': signoff['status_revision']}
+    answer = resolve(intake, reference)
+    if answer['selected_choice_ids'] != ['approve']:
+        raise DomainError('invalid_transition', 'Only an approved change may enter the application queue')
+    form = signoff['preview_json']['input']
+    direct = 'scope_hint' in subject
+    location = subject['scope_hint'] if direct else subject['target_name']
+    scope = {'description': location, 'project_ids': [], 'work_types': [], 'workflow_refs': [],
+             'conditions': [], 'exceptions': []}
+    source = {'provider': 'operations', 'kind': 'signoff_response', 'record_id': sid, 'revision': str(reference['status_revision']),
+              'content_hash': request['payload_hash'], 'origin_event_id': sid, 'episode_id': None,
+              'actor_id': answer['owner_principal_id'], 'actor_kind': 'human', 'occurred_at': answer['answered_at'],
+              'locator': {'signoff_id': sid}, 'scope': scope, 'namespace': namespace, 'availability': 'available',
+              'provenance': {'producer_id': answer['owner_principal_id'], 'original_refs': [], 'overseer_origin': False}}
+    change = form['explanation'] if direct else subject['change']
+    common = {'schema_version': 1, 'summary': form['title'], 'change_direction': change, 'scope': scope,
+              'target_refs': [] if direct else [location],
+              'created_at': answer['answered_at'], 'created_by': signoff['proposer_principal_id']}
+    overseer.proposals.record({
+        **common, 'id': proposal, 'extraction_run_id': intake['run_id'],
+        'observed_fact': 'Owner approved this change in Signoff ' + sid, 'interpretation': change,
+        'origin_type': 'direct_instruction' if direct else 'decision',
+        'sources': [{'ref': source, 'role': 'supporting'}]}, key(sid, 'record'))
+    overseer.deltas.create({
+        **common, 'delta_id': delta, 'revision': 1, 'proposal_ids': [proposal], 'uncertainties': [],
+        'ranking_reason': 'Owner approval',
+        'support_summary': {'proposal_count': 1, 'event_count': 1, 'episode_count': 0,
+                            'event_refs': [sid], 'episode_refs': []}}, key(sid, 'create'))
+    overseer.inputs.bind(intake, key(sid, 'bind'))
+    result = overseer.apply_owner_response(intake['id'], {'reference': reference, 'interpretation': None},
+                                           operation_id=key(sid, 'accept'),
+                                           gateway=SimpleNamespace(resolve_response=resolve))
+    if result['status'] != 'applied' or result['action'] != 'accept':
+        raise DomainError('invalid_transition', 'The owner response did not accept this change')
+    return {'instance_id': layer.instance_id, 'application_id': result['application_id'],
+            'delta_id': delta, 'accepted_revision': 1}
+
+
 class Instructions:
     def __init__(self, experience):
         self.experience, self.runtime = experience, experience.runtime
 
     def _subject(self, uow, kind, identity):
-        """Read only the immutable subject for the journal. Never expose it to the publisher."""
+        """The immutable subject, for the journal only; never expose it to the publisher."""
         owner = installation_owner(uow)
         if kind == 'directive':
             row = uow.repository(DIRECTIVES).get(identity)
@@ -89,7 +142,7 @@ class Instructions:
         elif kind == 'proposal':
             row = uow.repository(PROPOSALS).get(identity)
             if row and row['state'] == 'approved' and row['decided_by'] == owner and row['target_kind'] == 'plugin':
-                return {**{k: row[k] for k in FIELDS}, 'links': self.experience.links_of(uow, identity)}
+                return {**{name: row[name] for name in FIELDS}, 'links': self.experience.links_of(uow, identity)}
         raise DomainError('not_found', 'No eligible instruction for this review')
 
     @staticmethod
@@ -103,8 +156,6 @@ class Instructions:
             'recorded_at': when, 'state': state, 'evidence_json': evidence})
 
     def settle(self, uow):
-        """Project committed owner decisions into the existing, dormant application queue."""
-        owner = installation_owner(uow)
         rows = uow.connection.execute("""
             SELECT 'directive' AS kind, r.subject_id AS id, s.id AS signoff_id
             FROM instruction_receipts r JOIN signoffs s ON s.id=json_extract(r.evidence_json,'$.signoff_id')
@@ -115,7 +166,7 @@ class Instructions:
             SELECT 'proposal', p.id, p.signoff_id FROM agentic_delta_proposals p
             WHERE p.state='approved' AND p.target_kind='plugin' AND p.decided_by=?
               AND NOT EXISTS (SELECT 1 FROM instruction_receipts r WHERE r.subject_kind='proposal' AND r.subject_id=p.id)
-            """, (owner,)).fetchall()
+            """, (installation_owner(uow),)).fetchall()
         for row in rows:
             try:
                 self._decide(uow, row)
@@ -140,15 +191,13 @@ class Instructions:
             if pending['subject_hash'] != link['subject_hash'] or signoff['request_key'] != request_key:
                 raise DomainError('stale_revision', 'The instruction changed before approval')
             evidence['replaces_id'] = pending['evidence_json']['replaces_id']
+        state = 'rejected'
         if choice == ('approve',):
             layer = getattr(self.runtime, 'agentic_layer', None)
             if not layer:
                 return
-            from .instruction_queue import enqueue
-            evidence.update(enqueue(uow, layer, signoff, subject))
+            evidence.update(_enqueue(uow, layer, signoff, subject))
             state = 'approved'
-        else:
-            state = 'rejected'
         self._append(uow, link, state, decision['by'], decision['at'], evidence)
 
     @staticmethod
@@ -159,7 +208,6 @@ class Instructions:
         return found and uow.repository(RECEIPTS).get(found['id'])
 
     def require_publishable(self, application):
-        """Refuse before anything is recorded or merged a publication that could not take effect as approved."""
         if application['phase'] != 'prepared' or application['merge']:
             return  # publish itself refuses another phase, and a finished publication is only replayed
         with self.runtime.database.read() as uow:
@@ -210,9 +258,9 @@ class Instructions:
                         raise
                     skipped(path, getattr(error, 'message', str(error)))
             output, statuses = skill_rules.apply_rules(candidate, skills)
-            for key, (_, applied) in output.items():
+            for name, (_, applied) in output.items():
                 if not applied:
-                    skipped(statuses[key]['path'], statuses[key]['reason'])
+                    skipped(statuses[name]['path'], statuses[name]['reason'])
 
         candidate.consistent(check)
         judged_is_published()
@@ -245,7 +293,7 @@ class Instructions:
             return
         evidence = self.publication({'subject_kind': kind, 'application_id': application['id'],
                                      'revision': merge['merged_commit']}, subject)
-        if any(approved[k] != evidence[k] for k in ('instance_id', 'delta_id', 'accepted_revision')):
+        if any(approved[name] != evidence[name] for name in ('instance_id', 'delta_id', 'accepted_revision')):
             return
         with self.runtime.database.transaction(operation='instruction.publication') as uow:
             self.experience.app.ensure_writes_open(uow)
@@ -262,7 +310,7 @@ class Instructions:
                         self._append(uow, old, 'withdrawn', actor, when,
                                      {'replacement_id': identity, 'change_id': evidence['change_id']})
             elif last['state'] != 'published' or any(
-                    last['evidence_json'].get(k) != value for k, value in evidence.items() if k != 'post_merge_checks'):
+                    last['evidence_json'].get(name) != value for name, value in evidence.items() if name != 'post_merge_checks'):
                 return
             if evidence['post_merge_checks'] == 'passed' and evidence.get('behavior_checks'):
                 self._append(uow, approval, 'verified', actor, utc_now(), evidence)
@@ -294,13 +342,12 @@ class Instructions:
                 or app['merge']['merged_commit'] != revision or change['kind'] != 'overseer_publication'
                 or details.get('application_id') != application or details.get('delta_id') != app['delta_id']
                 or details.get('candidate_commit') != revision or change['change_id'] != change_id
-                or not change['files'] or any(f['commit'] != revision for f in change['files'])
-                or {f['path'] for f in change['files']} != {c.get('path') for c in plan['changes']}):
+                or not change['files'] or any(file['commit'] != revision for file in change['files'])
+                or {file['path'] for file in change['files']} != {item.get('path') for item in plan['changes']}):
             raise DomainError('stale_revision', 'Expected a merged, approved application at the stated revision')
         if args['subject_kind'] == 'proposal':
-            self._require_plugin_change(subject, [f['path'] for f in change['files']])
-        # Both checks must be distinct executable cases in the owner-approved plan.
-        # publication_checks_passed already verifies all receipts for this commit and tree.
+            self._require_plugin_change(subject, [file['path'] for file in change['files']])
+        # Two distinct executable cases of the owner-approved plan; their receipts are what `checks` verified.
         cases = {check['id']: (check['kind'], check.get('argv'), check.get('tool_ref'),
                                check['arguments'] if check['kind'] == 'tool' else None)
                  for check in plan.get('checks', ()) if check['phase'] == 'post_merge'

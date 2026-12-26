@@ -1,23 +1,7 @@
-"""Working the steps of a workflow run: the home the step runner needs, the step operations and the read of the steps.
+"""Working the steps of a workflow run through the host's step runner.
 
-The engine run of a workflow run exists from the request (``operations.py``), under the host's actor (``engine.HOST_ACTOR``). The
-agent works it only through host operations, which go through the host's step runner (``agents/step_runner.py``), so a
-step's checks, notices, context and hooks work as follows:
-
-* ``workflow_step_done(run_id, step_id, note?, output?, evidence?)``: the run's agent marks a step done, or hands it in when
-  its check is ``review``; Ordubashy or the owner (the lead) completes or approves it. ``output`` is any JSON value of at most
-  ``OUTPUT_LIMIT`` serialized characters and becomes the step's output in the engine.
-* ``workflow_step_confirm(run_id, step_id, approved, feedback?)`` and ``workflow_step_skip(run_id, step_id, reason)``: the lead
-  only.
-* ``workflow_run_supply(run_id, arguments)``: the run's agent or the lead gives arguments the workflow asks for at a step, or asks
-  the agent to derive. It is not a step action: the engine takes the arguments, and the step that was waiting for them is begun.
-
-A step operation answers ``{run_id, steps, next_step, finished, notes?, hint?}``; ``workflow_run_get`` answers the same step part
-(``WorkflowRunSteps.read``). The run must be ``running``. Identity is proved in each handler, as ``access`` does.
-
-The first step's context and ``started`` hooks are run when the engine run is started (``WorkflowRunSteps.start``), so they are there
-when the agent first reads the run. Notices and the texts hooks hand to the agent are inbox events of the source ``workflow_runs``,
-required for their recipients (``inbox.py``).
+The run's agent marks steps done and supplies arguments; the lead (Ordubashy or the owner) also confirms and skips. The
+first step's context and ``started`` hooks run when the engine run is started.
 """
 from __future__ import annotations
 
@@ -39,64 +23,64 @@ from .engine import HOST_ACTOR, records
 from .schema import RUNS
 
 OUTPUT_LIMIT = 64000
-# What the host does when nobody is acting: the scheduled start of an engine run. It is never told of anything.
-HOST = SimpleNamespace(principal_id=None)
+HOST = SimpleNamespace(principal_id=None)       # the caller of a scheduled start: it is never told of anything
 ACTIONS = {'workflow_step_done': 'done', 'workflow_step_skip': 'skip', 'workflow_step_confirm': 'confirm'}
 LEAD_ONLY = {
-    'workflow_step_skip': "Skipping a step is Ordubashy's or the owner's decision. Ask Ordubashy with agents_message_send, naming "
-                          'the run and the step, and wait for his answer',
-    'workflow_step_confirm': "Confirming a step is Ordubashy's or the owner's decision. Ordubashy was told when the step was handed "
-                             'in; wait for his answer',
+    'workflow_step_skip': ("Skipping a step is Ordubashy's or the owner's decision. Ask Ordubashy with "
+                           'agents_message_send, naming the run and the step, and wait for his answer'),
+    'workflow_step_confirm': ("Confirming a step is Ordubashy's or the owner's decision. Ordubashy was told when the "
+                              'step was handed in; wait for his answer'),
 }
-TITLES = {'workflow_step_done': 'Mark workflow run step done', 'workflow_step_confirm': 'Confirm workflow run step',
-          'workflow_step_skip': 'Skip workflow run step', 'workflow_run_supply': 'Supply workflow run arguments'}
-EFFECTS = {
-    'workflow_step_done': "Records progress on the workflow run's engine run. Ordubashy is told when the step is tagged for it or "
-                          'waits for his confirmation.',
-    'workflow_step_confirm': "Records the decision on a step the agent handed in. The agent is told.",
-    'workflow_step_skip': 'Closes a step of the workflow run without doing it. The agent is told when the step had been handed in.',
-    'workflow_run_supply': "Gives the workflow run's engine run the arguments named.",
+# name -> (plan title, plan effect)
+PLANS = {
+    'workflow_step_done': ('Mark workflow run step done', "Records progress on the workflow run's engine run. Ordubashy "
+                           'is told when the step is tagged for it or waits for his confirmation.'),
+    'workflow_step_confirm': ('Confirm workflow run step',
+                              'Records the decision on a step the agent handed in. The agent is told.'),
+    'workflow_step_skip': ('Skip workflow run step', 'Closes a step of the workflow run without doing it. The agent is '
+                           'told when the step had been handed in.'),
+    'workflow_run_supply': ('Supply workflow run arguments',
+                            "Gives the workflow run's engine run the arguments named."),
 }
 STEP = {'type': 'string', 'minLength': 1, 'maxLength': 40,
         'description': "The step's id as workflow_run_get lists it, such as write-intro."}
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 1000}
 EVIDENCE = {'type': 'object', 'additionalProperties': False,
-            'properties': {name: {'type': 'string', 'minLength': 1, 'maxLength': limit} for name, limit in TARGET_LIMITS.items()},
-            'description': "What shows the step is finished, when the step has a check that does not name it: signoff_id for a "
-                           "signoff check, task_id for a task check, path for a file check."}
+            'properties': {name: {'type': 'string', 'minLength': 1, 'maxLength': limit}
+                           for name, limit in TARGET_LIMITS.items()},
+            'description': ('What shows the step is finished, when the step has a check that does not name it: '
+                            'signoff_id for a signoff check, task_id for a task check, path for a file check.')}
 DESCRIPTIONS = {
     'workflow_step_done': (
-        "Mark one step of a workflow run as done, with an optional short note of what came of it and an optional output: any "
-        "JSON value of at most 64,000 characters when written as JSON, which becomes the step's output (a later step's context "
-        "and the step's check tool read it). The answer lists the run's steps with their states, shows the step in hand with its "
-        "context (the sources handed over with it) and notes (the texts its hooks handed to you), and says whether every step "
-        "is finished; notes at the top of the answer are what this call's hooks handed to you, also for a step that is now "
-        "finished. A step whose check is review is only handed in: Ordubashy is told, the step waits for his confirmation, and "
-        "you are told when it is confirmed, sent back or skipped. A step whose check is signoff, task or file is finished only "
-        "when the owner has responded to that Signoff, that other Task is done, or that file exists in your own agent folder "
-        "and is not empty; name it in evidence when the step does not. A step whose check is tool is finished only when its "
-        "check tool passes it: when it does not, the step stays open and the hint carries the tool's feedback; when the check "
-        "could not run, the hint says why. A step that waits for an argument is finished after workflow_run_supply gives it. "
-        "Ordubashy or the owner completes or approves a step in the same way. When every step is finished, call "
-        "workflow_run_finish with a summary and the output."),
+        'Mark one step of a workflow run as done, with an optional short note of what came of it and an optional output: '
+        'any JSON value of at most 64,000 characters when written as JSON, which becomes the step\'s output (a later '
+        "step's context and the step's check tool read it). The answer lists the run's steps with their states, shows "
+        'the step in hand with its context (the sources handed over with it) and notes (the texts its hooks handed to '
+        'you), and says whether every step is finished; notes at the top of the answer are what this call\'s hooks '
+        'handed to you, also for a step that is now finished. A step whose check is review is only handed in: Ordubashy '
+        'is told, the step waits for his confirmation, and you are told when it is confirmed, sent back or skipped. A '
+        'step whose check is signoff, task or file is finished only when the owner has responded to that Signoff, that '
+        'other Task is done, or that file exists in your own agent folder and is not empty; name it in evidence when the '
+        'step does not. A step whose check is tool is finished only when its check tool passes it: when it does not, the '
+        "step stays open and the hint carries the tool's feedback; when the check could not run, the hint says why. A "
+        'step that waits for an argument is finished after workflow_run_supply gives it. Ordubashy or the owner '
+        'completes or approves a step in the same way. When every step is finished, call workflow_run_finish with a '
+        'summary and the output.'),
     'workflow_step_confirm': (
-        "Decide on a step of a workflow run that its agent handed in for confirmation (workflow_run_get shows it with "
-        "awaiting_review). approved true finishes the step; approved false sends it back with feedback saying what is "
-        "missing, and the agent hands it in again. The agent is told either way. For Ordubashy and the owner."),
+        'Decide on a step of a workflow run that its agent handed in for confirmation (workflow_run_get shows it with '
+        'awaiting_review). approved true finishes the step; approved false sends it back with feedback saying what is '
+        'missing, and the agent hands it in again. The agent is told either way. For Ordubashy and the owner.'),
     'workflow_step_skip': (
-        "Close one unfinished step of a workflow run without doing it, with the reason. The agent is told when the step skipped "
-        "was one it had handed in for confirmation. For Ordubashy and the owner."),
+        'Close one unfinished step of a workflow run without doing it, with the reason. The agent is told when the step '
+        'skipped was one it had handed in for confirmation. For Ordubashy and the owner.'),
     'workflow_run_supply': (
-        "Give the arguments a workflow run asks for: arguments maps each argument name to its value, or to a record {value, "
-        "note?, confirmed?} (an object that has value and no other key than note and confirmed is a record). confirmed true "
-        "confirms an argument the workflow only proposes a default for; a derived argument needs a note saying how it was "
-        "derived. workflow_run_get lists the arguments the run asks for now, with their prompts. The run's agent or Ordubashy "
-        "or the owner gives them; the source is recorded as run agent or run lead."),
+        'Give the arguments a workflow run asks for: arguments maps each argument name to its value, or to a record '
+        '{value, note?, confirmed?} (an object that has value and no other key than note and confirmed is a record). '
+        'confirmed true confirms an argument the workflow only proposes a default for; a derived argument needs a note '
+        "saying how it was derived. workflow_run_get lists the arguments the run asks for now, with their prompts. The "
+        "run's agent or Ordubashy or the owner gives them; the source is recorded as run agent or run lead."),
 }
-
-
-# What the step runner's refusals and notices say for a workflow run: a run has no project folder and no other Task
-# to go on with.
+# What the step runner's refusals and notices say for a run, which has no project folder and no other Task.
 WORDS = {'meanwhile': 'Go on with the other steps of this run, or wait',
          'folders': 'a file in your own agent folder',
          'not_in': 'is not in it',
@@ -110,8 +94,9 @@ def digest(*parts) -> str:
 
 
 def requests_of(view: dict | None, step_id: str | None = None) -> list[dict]:
-    """The arguments the engine run asks for now, as ``{name, prompt}``: of the step ``step_id`` when it is given, else all."""
-    return [{'name': request['name'], 'prompt': request['prompt']} for request in (view or {}).get('argument_requests', ())
+    """The arguments asked for now as ``{name, prompt}``: of ``step_id``, or all."""
+    return [{'name': request['name'], 'prompt': request['prompt']}
+            for request in (view or {}).get('argument_requests', ())
             if step_id is None or request['step'] == step_id]
 
 
@@ -119,32 +104,70 @@ def asked(requests: list[dict]) -> str:
     return '; '.join(f"{request['name']} ({request['prompt']})" for request in requests)
 
 
+def _them(requests) -> str:
+    return 'it' if len(requests) == 1 else 'them'
+
+
 def finish_hint(view: dict | None, *, lead: bool = False) -> str:
-    """What to do when every step is finished: finish the run, naming what the output is when the workflow says."""
-    described = (view or {}).get('output_description')
-    schema = (view or {}).get('output_schema')
-    kind = f' The output is: {described.rstrip(".")}.' if described else (
-        ' The output must match the workflow\'s output schema (workflow_run_get shows it).' if schema is not None else '')
+    view = view or {}
+    described, kind = view.get('output_description'), ''
+    if described:
+        kind = f' The output is: {described.rstrip(".")}.'
+    elif view.get('output_schema') is not None:
+        kind = " The output must match the workflow's output schema (workflow_run_get shows it)."
     if lead:
-        return "Every step is finished. The agent finishes the run with workflow_run_finish, with a summary and the output." + kind
+        return ('Every step is finished. The agent finishes the run with workflow_run_finish, with a summary and the '
+                'output.') + kind
     return 'Every step is finished. Call workflow_run_finish with a summary and the output.' + kind
 
 
-class WorkflowRunHome(Home):
-    """One workflow run, as the step runner needs to know it: its engine run, who is on which side and how a notice is written.
+def _busy() -> DomainError:
+    return DomainError('operation_unavailable', 'The workflow store is busy; call the tool again', retryable=True)
 
-    The engine run is the record's ``engine_run_id``; it is never started here. A ``file`` check looks only in the caller's own
-    agent folder, since a workflow run has no project folder."""
+
+def _conflict(name, arguments, run) -> str | None:
+    """Why the engine refused a step action in the state it is in, when that can be told."""
+    if run and run['state'] == 'completed':
+        return 'Every step of this run is finished. Finish the run with workflow_run_finish'
+    if run and run['state'] in ('paused', 'cancelled'):
+        return f"This run is {run['state']} and takes no changes"
+    states = {step['id']: step for step in (run['steps'] if run else ())}
+    step = states.get(arguments.get('step_id'))
+    if step is None:
+        return None
+    identity = step['id']
+    if step['state'] in FINISHED:
+        return f"Step {identity} is already {step['state']}"
+    awaiting = step.get('verification') == AWAITING
+    if name == 'workflow_step_confirm' and not awaiting:
+        return (f"Step {identity} does not wait for confirmation; a step is confirmed after its agent handed it in with "
+                'workflow_step_done')
+    if name != 'workflow_step_done':
+        return None
+    if awaiting:
+        return f"Step {identity} already waits for Ordubashy's confirmation. Wait for it"
+    before = next((item for item in step.get('depends_on', ()) if states[item]['state'] not in FINISHED), None)
+    if before:
+        return (f"Step {identity} comes after step {before}, which is not finished. Do the steps in order; only "
+                'Ordubashy or the owner can skip one')
+    needed = requests_of(run, identity) or requests_of(run)
+    if needed:
+        return f"Step {identity} waits for {asked(needed)}. Give {_them(needed)} with workflow_run_supply"
+    return None
+
+
+class WorkflowRunHome(Home):
+    """One workflow run as the step runner knows it. Its engine run is never started here; a ``file`` check looks only
+    in the caller's agent folder, a run having no project folder."""
 
     actor = HOST_ACTOR
     confirm_tool = 'workflow_step_confirm'
     words = WORDS
-    # The engine run exists from the request: its first step is begun when it is started, not by the first step action.
-    begins = True
+    begins = True       # the first step is begun when the engine run starts, not by the first step action
 
     def __init__(self, steps, run):
-        self.steps, self.run = steps, run
-        self.title, self.key = ' '.join((run['description'] or run['workflow_ref']).split()), run['id']
+        self.steps, self.run, self.key = steps, run, run['id']
+        self.title = ' '.join((run['description'] or run['workflow_ref']).split())
 
     def open(self, workflows):
         return workflows.get(self.run['engine_run_id'])['run']
@@ -152,25 +175,26 @@ class WorkflowRunHome(Home):
     read = open
 
     def sides(self, uow):
-        coordinator = configured_ordubashy(uow)
+        coordinator, asking = configured_ordubashy(uow), self.run['requested_by']
         coordinators = (coordinator,) if coordinator else ()
-        asking = self.run['requested_by']
-        kind = uow.connection.execute('SELECT kind FROM principals WHERE id=?', (asking,)).fetchone() if asking else None
-        # The agent that asked for the run, which is Ordubashy; the owner and a schedule are no agent: then the coordinator.
-        starters = (asking,) if kind is not None and kind[0] == 'agent' else coordinators
+        starters = coordinators     # the owner and a schedule are no agent
+        if asking:
+            found = uow.connection.execute('SELECT kind FROM principals WHERE id=?', (asking,)).fetchone()
+            if found is not None and found[0] == 'agent':
+                starters = (asking,)
         return Sides(coordinators, (self.run['agent_id'],), starters)
 
     def refusal(self, error, action, arguments, run=None):
-        return self.steps.refusal(error, action, arguments, run if run is not None else self.steps.view(self.run))
+        return self.steps.refusal(error, action, arguments, self.steps.view(self.run) if run is None else run)
 
     def announced(self, uow, marker):
-        return inbox.step_announced(uow, self.run['id'], marker)
+        return inbox.step_announced(uow, self.key, marker)
 
     def announce(self, uow, ctx, kinds, summary, recipients, marker):
-        inbox.tell_step(uow, self.run['id'], kinds, summary, recipients, marker, actor_id=ctx.principal_id)
+        inbox.tell_step(uow, self.key, kinds, summary, recipients, marker, actor_id=ctx.principal_id)
 
     def settle(self, uow, operations):
-        inbox.settle_submissions(uow, self.run['id'], operations, at=timestamp(self.steps.ops.clock))
+        inbox.settle_submissions(uow, self.key, operations, at=timestamp(self.steps.ops.clock))
 
 
 class WorkflowRunSteps:
@@ -179,51 +203,37 @@ class WorkflowRunSteps:
         self.runner = StepRunner(self.runtime)
 
     def register(self, write) -> None:
-        """Register the four operations through ``write``, the registration helper of ``WorkflowRunOperations``."""
-        def current(name):
-            # A saved answer goes only to a caller who may still take the action, however far the run has got since.
-            return lambda ctx, args, saved, uow: self.caller(name, ctx, args, uow, running=False)
+        def declare(name, properties, required, external=self.external, apply=self.apply):
+            write(name, {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, **properties},
+                  ('run_id', *required), lambda ctx, args, options, uow: self.prepare(name, ctx, args, uow), apply,
+                  external=external,
+                  # A saved answer goes only to a caller who may still take the action, however far the run has got.
+                  replay_validator=lambda ctx, args, saved, uow: self.caller(name, ctx, args, uow, running=False))
 
-        write('workflow_step_done',
-              {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
-               'note': {'type': 'string', 'maxLength': 1000, 'description': 'What came of the step, in a sentence.'},
-               'output': {'description': "What the step produced, any JSON value of at most 64,000 characters when written as "
-                                         'JSON.'},
-               'evidence': EVIDENCE},
-              ('run_id', 'step_id'), lambda ctx, args, options, uow: self.prepare('workflow_step_done', ctx, args, uow),
-              self.apply, external=self.external,
-              replay_validator=current('workflow_step_done'))
-        write('workflow_step_confirm',
-              {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
-               'approved': {'type': 'boolean', 'description': 'true finishes the step; false sends it back to the agent.'},
-               'feedback': {**TEXT, 'description': 'What is missing, for the agent. Required when approved is false.'}},
-              ('run_id', 'step_id', 'approved'), lambda ctx, args, options, uow: self.prepare('workflow_step_confirm', ctx, args, uow),
-              self.apply, external=self.external,
-              replay_validator=current('workflow_step_confirm'))
-        write('workflow_step_skip',
-              {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'step_id': STEP,
-               'reason': {**TEXT, 'description': 'Why the step is not needed.'}},
-              ('run_id', 'step_id', 'reason'), lambda ctx, args, options, uow: self.prepare('workflow_step_skip', ctx, args, uow),
-              self.apply, external=self.external,
-              replay_validator=current('workflow_step_skip'))
-        write('workflow_run_supply',
-              {'run_id': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-               'arguments': {'type': 'object', 'minProperties': 1, 'maxProperties': 50,
-                             'description': 'Each argument name with its value, or with a record {value, note?, confirmed?}.'}},
-              ('run_id', 'arguments'), lambda ctx, args, options, uow: self.prepare('workflow_run_supply', ctx, args, uow),
-              self.supply_apply, external=self.supply_external,
-              replay_validator=current('workflow_run_supply'))
-
-    # -- authority ---------------------------------------------------------------------------------------------------
+        declare('workflow_step_done', {
+            'step_id': STEP,
+            'note': {'type': 'string', 'maxLength': 1000, 'description': 'What came of the step, in a sentence.'},
+            'output': {'description': 'What the step produced, any JSON value of at most 64,000 characters when written '
+                                      'as JSON.'},
+            'evidence': EVIDENCE}, ('step_id',))
+        declare('workflow_step_confirm', {
+            'step_id': STEP,
+            'approved': {'type': 'boolean', 'description': 'true finishes the step; false sends it back to the agent.'},
+            'feedback': {**TEXT, 'description': 'What is missing, for the agent. Required when approved is false.'}},
+            ('step_id', 'approved'))
+        declare('workflow_step_skip', {'step_id': STEP,
+                                       'reason': {**TEXT, 'description': 'Why the step is not needed.'}},
+                ('step_id', 'reason'))
+        declare('workflow_run_supply', {'arguments': {
+            'type': 'object', 'minProperties': 1, 'maxProperties': 50,
+            'description': 'Each argument name with its value, or with a record {value, note?, confirmed?}.'}},
+            ('arguments',), self.supply_external, self.supply_apply)
 
     def caller(self, name, ctx, args, uow, *, running=True):
-        """Prove who is calling and that the run is theirs to work: ``(context, lead, run)``.
-
-        The lead is Ordubashy in person or the owner; the run's own agent works its steps. Another agent and a delegated identity
-        are refused. With ``running`` the run's record must be ``running`` and have its engine run."""
+        """``(context, lead, run)``, proving the run is the caller's to work. With ``running`` it must also be running
+        and have its engine run."""
         try:
-            ctx, _ = access.requester(self.app, ctx, uow)
-            lead = True
+            ctx, lead = access.requester(self.app, ctx, uow)[0], True
         except DomainError:
             if name in LEAD_ONLY:
                 raise DomainError('forbidden', LEAD_ONLY[name]) from None
@@ -231,24 +241,29 @@ class WorkflowRunSteps:
         run = self.ops.run(uow, args['run_id'])
         if not lead and run['agent_id'] != ctx.principal_id:
             raise DomainError('forbidden', 'This workflow run was given to another agent')
-        if running and run['state'] != 'running':
-            raise DomainError('invalid_transition', f'This run is {run["state"]}, not running: its steps take no changes'
-                              + (' until it starts' if run['state'] == 'queued' else ''))
-        if running and not run['engine_run_id']:
+        if not running:
+            return ctx, lead, run
+        if run['state'] != 'running':
+            until = ' until it starts' if run['state'] == 'queued' else ''
+            raise DomainError('invalid_transition',
+                              f'This run is {run["state"]}, not running: its steps take no changes{until}')
+        if not run['engine_run_id']:
             raise DomainError('operation_unavailable', 'The workflow engine does not know the run of this workflow run')
         return ctx, lead, run
 
     @staticmethod
     def said(name, args):
-        """Refuse what the input schema cannot: a step sent back without feedback, an output that is too long."""
+        """What the input schema cannot refuse."""
         if name == 'workflow_step_confirm' and not args['approved'] and not (args.get('feedback') or '').strip():
-            raise DomainError('validation_error', 'Send a step back with feedback: say what is missing so the agent can fix it')
-        if args.get('output') is not None and len(json.dumps(args['output'], ensure_ascii=False)) > OUTPUT_LIMIT:
-            raise DomainError('validation_error', f'The output is longer than {OUTPUT_LIMIT:,} characters when written as JSON; '
-                                                  'give a shorter value')
+            raise DomainError('validation_error',
+                              'Send a step back with feedback: say what is missing so the agent can fix it')
+        output = args.get('output')
+        if output is not None and len(json.dumps(output, ensure_ascii=False)) > OUTPUT_LIMIT:
+            raise DomainError('validation_error', f'The output is longer than {OUTPUT_LIMIT:,} characters when written '
+                                                  'as JSON; give a shorter value')
 
     def view(self, run):
-        """The engine run as it stands, or ``None`` when it is not there or cannot be read."""
+        """The engine run, or None when it is not there or cannot be read."""
         if not run['engine_run_id']:
             return None
         try:
@@ -256,32 +271,25 @@ class WorkflowRunSteps:
         except DomainError:
             return None
 
-    # -- the first step ------------------------------------------------------------------------------------------------
-
     def start(self, run) -> list:
-        """Run what the first step needs, now that the engine run exists: its context tools, then its ``started`` hooks. Answers
-        what the hooks fired, for ``tell`` to write in the write transaction that saves the record. Never raises: a step that
-        could not be begun is begun by the call that works it."""
+        """Begin the first step and return what its hooks fired, for ``tell``. Never raises: the call that works a step
+        that could not be begun begins it."""
         try:
             return self.runner.begin_current(WorkflowRunHome(self, run))
         except (AgenticError, DomainError):
             return []
 
     def tell(self, uow, ctx, run, fired) -> None:
-        """Write the ``notify`` actions the first step's hooks fired. A text is not written as an event: the agent reads it as a note
-        of the step in hand (``workflow_run_get``), and the run may still be waiting for its turn. ``ctx`` is the caller, or
-        ``HOST`` for the scheduled start."""
+        # Texts are no events: the agent reads them as notes of the step in hand, and the run may still be waiting.
         self.runner.tell(WorkflowRunHome(self, run), ctx, uow, fired, texts=False)
 
-    # -- the three stages of a step operation --------------------------------------------------------------------------
-
     def prepare(self, name, ctx, args, uow):
-        ctx, lead, run = self.caller(name, ctx, args, uow)
+        ctx, _, run = self.caller(name, ctx, args, uow)
         self.said(name, args)
-        builder = self.ops.builder(ctx, name, args, TITLES[name])
-        # Pinned so the step is recorded against the run the caller saw.
-        builder.expect(ref(RUNS, run['id'], None), run)
-        builder.effects.append(EFFECTS[name])
+        title, effect = PLANS[name]
+        builder = self.ops.builder(ctx, name, args, title)
+        builder.expect(ref(RUNS, run['id'], None), run)      # recorded against the run the caller saw
+        builder.effects.append(effect)
         return builder.build()
 
     def external(self, ctx, plan):
@@ -294,51 +302,50 @@ class WorkflowRunSteps:
 
     def apply(self, ctx, plan, uow):
         outcome, args = self.ops.take(plan), plain(plan.arguments)
-        name = plan.operation_name
-        ctx, lead, run = self.caller(name, ctx, args, uow, running=False)
-        home = WorkflowRunHome(self, run)
-        answer, following = self.runner.apply(home, ctx, outcome, uow)
+        ctx, lead, run = self.caller(plan.operation_name, ctx, args, uow, running=False)
+        answer, following = self.runner.apply(WorkflowRunHome(self, run), ctx, outcome, uow)
         result = {'run_id': run['id'], 'steps': answer['plan_steps'], 'next_step': answer['next_step'],
                   'finished': answer['plan_finished']}
         if 'notes' in answer:
             result['notes'] = answer['notes']
-        hint = ' '.join(filter(None, (skip_warning(outcome), self.hint(uow, run, outcome, following, lead))))
+        hints = (skip_warning(outcome), self.hint(uow, run, outcome, following, lead))
+        hint = ' '.join(filter(None, hints))
         if hint:
             result['hint'] = hint
         return result
 
     def hint(self, uow, run, outcome, following, lead):
-        """What the caller does next, when the answer calls for it: a check that did not pass, a step that waits, or the end."""
         now = outcome.now
         if following is None:
             return finish_hint(now, lead=lead)
-        step = following['id']
+        step, checked, blocked = following['id'], outcome.checked, outcome.blocked
         if unknown_outcome(outcome):
-            return (f'Step {outcome.checked} is not finished: its check tool may have run, but what came of it is unknown '
-                    f'({outcome.blocked}), so it is not run again. Tell Ordubashy what you know of it; he can skip the step.')
-        if outcome.blocked:
-            return (f'Step {outcome.checked} could not be checked, so it is not finished: the check tool could not give a verdict '
-                    f'({outcome.blocked}). Mark the step done again to have it checked again, or ask Ordubashy to skip it.')
+            return (f'Step {checked} is not finished: its check tool may have run, but what came of it is unknown '
+                    f'({blocked}), so it is not run again. Tell Ordubashy what you know of it; he can skip the step.')
+        if blocked:
+            return (f'Step {checked} could not be checked, so it is not finished: the check tool could not give a '
+                    f'verdict ({blocked}). Mark the step done again to have it checked again, or ask Ordubashy to skip '
+                    'it.')
         if outcome.verdict:
-            return (f"Step {outcome.checked} is not finished: its check tool did not pass it. Feedback: "
+            return (f"Step {checked} is not finished: its check tool did not pass it. Feedback: "
                     f"{outcome.verdict[1] or 'none given'} Fix what it names and mark the step done again.")
         if following.get('awaiting_review'):
             handed = next((attempt['operation_id'] for item in now['steps'] if item['id'] == step
                            for attempt in reversed(item.get('attempts', ())) if attempt['status'] == 'submitted'), None)
-            heard = handed is not None and inbox.step_announced(uow, run['id'], f'{handed}:coordinator')
-            return (f"Step {step} waits for Ordubashy's confirmation, "
-                    + ('and he was told. ' if heard else 'and no coordinator could be told: tell Ordubashy or the owner yourself. ')
-                    + 'You are told when the step is confirmed, sent back or skipped.')
+            told = 'and no coordinator could be told: tell Ordubashy or the owner yourself. '
+            if handed is not None and inbox.step_announced(uow, run['id'], f'{handed}:coordinator'):
+                told = 'and he was told. '
+            return (f"Step {step} waits for Ordubashy's confirmation, {told}You are told when the step is confirmed, "
+                    'sent back or skipped.')
         if following.get('feedback'):
-            return (f"Step {step} was sent back: {following['feedback']} "
-                    + ('The agent fixes it and marks the step done again.' if lead else 'Fix it and mark the step done again.'))
+            then = 'The agent fixes it and marks the step done again.' if lead else 'Fix it and mark the step done again.'
+            return f"Step {step} was sent back: {following['feedback']} {then}"
         needed = requests_of(now, step)
-        if needed:
-            return (f"Step {step} waits for {'an argument' if len(needed) == 1 else 'arguments'} before it can be worked: "
-                    f"{asked(needed)}. Give {'it' if len(needed) == 1 else 'them'} with workflow_run_supply.")
-        return None
-
-    # -- supplying arguments ---------------------------------------------------------------------------------------------
+        if not needed:
+            return None
+        what = 'an argument' if len(needed) == 1 else 'arguments'
+        return (f"Step {step} waits for {what} before it can be worked: {asked(needed)}. Give {_them(needed)} with "
+                'workflow_run_supply.')
 
     def supply_external(self, ctx, plan):
         args = plain(plan.arguments)
@@ -347,100 +354,69 @@ class WorkflowRunSteps:
         given = records(args['arguments'], 'run lead' if lead else 'run agent')
         actor = {'actor_id': ctx.principal_id, 'actor_kind': 'agent' if ctx.principal_kind == 'agent' else 'owner'}
         try:
-            self.runner.workflows().supply_arguments(run['engine_run_id'], given, actor, 'supply-' + digest(run['id'], given))
+            self.runner.workflows().supply_arguments(run['engine_run_id'], given, actor,
+                                                     'supply-' + digest(run['id'], given))
         except AgenticError as error:
             raise self.supply_refusal(error) from None
-        # The step that was waiting for them may be ready now: what it needs is run, once.
-        self.ops.keep(plan, {'fired': self.start(run)})
+        self.ops.keep(plan, {'fired': self.start(run)})     # a step that was waiting for them may be ready now
 
     def supply_apply(self, ctx, plan, uow):
         outcome, args = self.ops.take(plan), plain(plan.arguments)
-        ctx, lead, run = self.caller('workflow_run_supply', ctx, args, uow, running=False)
-        home = WorkflowRunHome(self, run)
-        mine = self.runner.tell(home, ctx, uow, outcome['fired'])
+        ctx, _, run = self.caller('workflow_run_supply', ctx, args, uow, running=False)
+        mine = self.runner.tell(WorkflowRunHome(self, run), ctx, uow, outcome['fired'])
         view = self.view(run) or {'steps': [], 'ready_steps': []}
         steps = run_views(view)
         following, shown = hand(steps)
         result = {'run_id': run['id'], 'supplied': sorted(args['arguments']), 'steps': steps, 'next_step': shown,
                   'finished': following is None and bool(steps)}
-        texts = [item for item in outcome['fired'] if item['type'] == 'text']
+        texts = [{key: item[key] for key in ('step_id', 'event', 'text')}
+                 for item in outcome['fired'] if item['type'] == 'text']
         if mine and texts:
-            result['notes'] = [{'step_id': item['step_id'], 'event': item['event'], 'text': item['text']} for item in texts]
+            result['notes'] = texts
         if requests_of(view):
             result['argument_requests'] = requests_of(view)
-        if following is not None:
-            needed = requests_of(view, following['id'])
-            if needed:
-                result['hint'] = (f"Step {following['id']} still waits for {asked(needed)}. Give "
-                                  f"{'it' if len(needed) == 1 else 'them'} with workflow_run_supply.")
+        needed = requests_of(view, following['id']) if following is not None else []
+        if needed:
+            result['hint'] = (f"Step {following['id']} still waits for {asked(needed)}. Give {_them(needed)} with "
+                              'workflow_run_supply.')
         return result
 
     @staticmethod
     def supply_refusal(error):
         if error.code == 'lock_timeout':
-            return DomainError('operation_unavailable', 'The workflow store is busy; call the tool again', retryable=True)
-        issues = error.details.get('issues') if isinstance(error.details, dict) else None
+            return _busy()
         if error.code == 'state_conflict':
             return DomainError('validation_error', f'The run refused these arguments: {error.message}')
+        issues = error.details.get('issues') if isinstance(error.details, dict) else None
         return DomainError('validation_error', error.message + (f': {issues[0]}' if issues else ''))
-
-    # -- the engine's refusals -------------------------------------------------------------------------------------------
 
     @staticmethod
     def refusal(error, name, arguments, run):
-        """The engine's refusal of a step action in words the caller can act on. ``run`` is the engine run as it stands, or ``None``."""
+        """The engine's refusal in words the caller can act on; ``run`` is the engine run, or None."""
         if error.code == 'lock_timeout':
-            return DomainError('operation_unavailable', 'The workflow store is busy; call the tool again', retryable=True)
-        states = {step['id']: step for step in (run['steps'] if run else ())}
-        step = states.get(arguments.get('step_id'))
+            return _busy()
         if error.code == 'not_found':
-            if run is None:
-                return DomainError('not_found', 'The workflow engine does not know the run of this workflow run')
-            return DomainError('not_found', "This run has no such step; workflow_run_get lists the run's steps")
-        if error.code == 'state_conflict':
-            if run and run['state'] == 'completed':
-                return DomainError('validation_error', 'Every step of this run is finished. Finish the run with workflow_run_finish')
-            if run and run['state'] in ('paused', 'cancelled'):
-                return DomainError('validation_error', f"This run is {run['state']} and takes no changes")
-            if step is not None and step['state'] in FINISHED:
-                return DomainError('validation_error', f"Step {step['id']} is already {step['state']}")
-            if name == 'workflow_step_confirm' and step is not None and step['verification'] != AWAITING:
-                return DomainError('validation_error', f"Step {step['id']} does not wait for confirmation; a step is confirmed "
-                                                       'after its agent handed it in with workflow_step_done')
-            if name == 'workflow_step_done' and step is not None and step['verification'] == AWAITING:
-                return DomainError('validation_error', f"Step {step['id']} already waits for Ordubashy's confirmation. Wait for it")
-            if name == 'workflow_step_done' and step is not None:
-                waiting = next((item for item in step.get('depends_on', ()) if states[item]['state'] not in FINISHED), None)
-                if waiting:
-                    return DomainError('validation_error', f"Step {step['id']} comes after step {waiting}, which is not finished. "
-                                                           'Do the steps in order; only Ordubashy or the owner can skip one')
-                needed = requests_of(run, step['id']) or requests_of(run)
-                if needed:
-                    return DomainError('validation_error', f"Step {step['id']} waits for {asked(needed)}. Give "
-                                                           f"{'it' if len(needed) == 1 else 'them'} with workflow_run_supply")
-        return DomainError('validation_error', 'The run refused this change: ' + error.message)
-
-    # -- the read --------------------------------------------------------------------------------------------------------
+            return DomainError('not_found', 'The workflow engine does not know the run of this workflow run'
+                               if run is None else "This run has no such step; workflow_run_get lists the run's steps")
+        why = _conflict(name, arguments, run) if error.code == 'state_conflict' else None
+        return DomainError('validation_error', why or 'The run refused this change: ' + error.message)
 
     def read(self, run, *, lead=False) -> dict:
-        """What ``workflow_run_get`` shows from the engine: the workflow's text, the steps as a step operation answers them (with the
-        context and notes of the step in hand), the arguments the run asks for now, and what to do when every step is finished
-        (told to the agent, or to the lead when ``lead``)."""
         about = {'description': run['description']}
+        unread = {'workflow': about, 'steps': None, 'next_step': None, 'finished': False}
         if not run['engine_run_id']:
-            return {'workflow': about, 'steps': None, 'next_step': None, 'finished': False}
+            return unread
         try:
             view = self.ops.engine.view(run['engine_run_id'])
         except DomainError as error:
-            return {'workflow': about, 'steps': None, 'next_step': None, 'finished': False, 'engine_unavailable': error.message}
+            return {**unread, 'engine_unavailable': error.message}
         if view is None:
-            return {'workflow': about, 'steps': None, 'next_step': None, 'finished': False,
-                    'engine_unavailable': 'The workflow engine does not know the run of this workflow run'}
+            return {**unread, 'engine_unavailable': 'The workflow engine does not know the run of this workflow run'}
         steps = run_views(view)
         following, shown = hand(steps)
-        result = {'workflow': {**about, 'add': view['run'].get('add'), 'output_schema': view['output_schema'],
-                               'output_description': view['output_description']},
-                  'steps': steps, 'next_step': shown, 'finished': following is None}
+        about.update(add=view['run'].get('add'), output_schema=view['output_schema'],
+                     output_description=view['output_description'])
+        result = {'workflow': about, 'steps': steps, 'next_step': shown, 'finished': following is None}
         if requests_of(view):
             result['argument_requests'] = requests_of(view)
         if following is None and run['state'] == 'running':

@@ -1,1163 +1,1232 @@
-"""Existing dashboard response shapes, backed exclusively by typed operations."""
-
-from dataclasses import replace
-from datetime import datetime, timezone, timedelta
 import base64
-from email import policy as email_policy
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from email import policy
 from email.parser import BytesParser
 import json
 from pathlib import PurePosixPath
 
-import anyio
 from markdown_it import MarkdownIt
 from starlette.responses import JSONResponse, Response
 
 from qorqut.composition.locations import project_root
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, new_id, plain
 from qorqut_operations.project_lifecycle import owner_project_ids
-from qorqut_operations.team_channel import is_installation_owner
 from qorqut_operations.storage.repositories import decode_row
-from .http import check_body_length, checked_fields, read_json, revalidated
+from qorqut_operations.team_channel import is_installation_owner
+
+from .http import NO_STORE, check_body_length, checked_fields, forbidden, invalid, not_found, read_json, revalidated
+from .mcp import in_worker
 from .results import response
-from .routine_views import recent_runs, run_view, hourly_runs
+from .routine_views import hourly_runs, recent_runs, run_view
 
 OPTIONS = {"expected_revision", "idempotency_key", "supersedes_signoff_id", "expected_superseded_status_revision"}
-# What the dashboard draws for an agent whose profile chose no icon or color.
-DEFAULT_AGENT_ICON, DEFAULT_AGENT_COLOR = "bot", "#949BA5"
+UPLOADS = {"context_upload", "context_dump"}
+# What a page of notes or Context reads: its filing state comes from the Context queue and the jobs.
+DOCUMENT_KINDS = {"documents", "jobs_routines", "context_queue"}
+# By document kind; every other kind is shown as a note.
+ITEM_KINDS = {"context_topic": "topic", "context_person": "person", "context_upload": "inbox", "context_dump": "dump",
+              "context_map": "map", "pillar": "pillar", "context": "pillar"}
+INLINE_MEDIA = set("image/png image/jpeg image/gif image/webp image/avif video/mp4 video/webm audio/mpeg audio/ogg".split())
+PROGRAM_FIELDS = {"id", "version", "input_schema", "scope_kinds", "timeout_seconds", "unavailable_reason"}
+GLOBAL_ROUTINES = "manage_global_routines"
+NO_BACKGROUND = "Background service is not attached"
+UNKNOWN_ENDPOINT = "Endpoint is not registered"
 
 
 def integer_parameter(value, name, minimum, maximum):
     try:
-        result = int(value)
+        number = int(value)
     except (ValueError, TypeError):
-        raise DomainError("validation_error", name + " must be an integer") from None
-    if isinstance(value, bool) or not minimum <= result <= maximum:
-        raise DomainError("validation_error", f"{name} must be {minimum}-{maximum}")
-    return result
+        raise invalid(f"{name} must be an integer") from None
+    if isinstance(value, bool) or not minimum <= number <= maximum:
+        raise invalid(f"{name} must be {minimum}-{maximum}")
+    return number
 
 
 def project_task_page(tasks, query, project_id):
-    """Keep the dashboard's title/tag/note search and due-date ordering across pages.
-
-    The compatibility reader still gathers the authorized list. This bounds browser
-    payload/rendering without changing domain query semantics or legacy callers.
-    """
+    """One page of the task views, open tasks and early due dates first; the search reads titles, tags and notes."""
     from qorqut_operations.application.plans import page
-    search = query.get("search", "").strip().lower()
-    visibility = query.get("visibility", "active")
-    if visibility not in {"active", "snoozed", "all"}:
-        raise DomainError("validation_error", "Unknown task visibility")
-    args = {"search": search, "visibility": visibility,
-            "limit": integer_parameter(query.get("limit", "50"), "limit", 1, 100)}
+    search, visibility = query.get("search", "").strip().lower(), query.get("visibility", "active")
+    if visibility not in ("active", "snoozed", "all"):
+        raise invalid("Unknown task visibility")
+    # The cursor is bound to these arguments and to the values of ``position``.
+    arguments = {"search": search, "visibility": visibility,
+                 "limit": integer_parameter(query.get("limit", "50"), "limit", 1, 100)}
     if query.get("cursor"):
-        args["cursor"] = query["cursor"]
+        arguments["cursor"] = query["cursor"]
     now = datetime.now(timezone.utc)
+
     def closed(task):
-        return task.get("status") in {"done", "cancelled"}
-    def snoozed(task):
-        return bool(task.get("snoozed_until") and datetime.fromisoformat(task["snoozed_until"].replace("Z", "+00:00")) > now)
-    def matches(task):
-        return not search or search in task["title"].lower() or any(
-            search in str(tag).lower() for tag in task.get("tags", [])) or any(
-            search in str(note.get("text", "")).lower() for note in task.get("notes", []))
-    filtered = [task for task in tasks if matches(task) and (visibility == "all" or
-                not closed(task) and snoozed(task) == (visibility == "snoozed"))]
-    selected, cursor = page(filtered, args, project_id, "dashboard_tasks", reverse=False,
-                            key=lambda task: (int(closed(task)), task.get("due") or "9999", task["title"], task["id"]))
+        return task.get("status") in ("done", "cancelled")
+
+    def found(texts):
+        return any(search in str(text).lower() for text in texts)
+
+    def shown(task):
+        if search and not (search in task["title"].lower() or found(task.get("tags", []))
+                           or found(note.get("text", "") for note in task.get("notes", []))):
+            return False
+        if visibility == "all":
+            return True
+        if closed(task):
+            return False
+        until = task.get("snoozed_until")
+        snoozed = bool(until) and datetime.fromisoformat(until.replace("Z", "+00:00")) > now
+        return snoozed == (visibility == "snoozed")
+
+    def position(task):
+        return int(closed(task)), task.get("due") or "9999", task["title"], task["id"]
+
+    selected, cursor = page(list(filter(shown, tasks)), arguments, project_id, "dashboard_tasks", reverse=False, key=position)
     return {"tasks": selected, "next_cursor": cursor}
 
 
+def _member_label(member):
+    return member["kind"] + ":" + (member.get("name") or member["display_name"])
+
+
+def _by_id(rows):
+    return {row["id"]: row for row in rows}
+
+
+def _stem(path):
+    return PurePosixPath(path).stem
+
+
+def _excerpt(text):
+    return " ".join(text.split())[:200]
+
+
+def _pinned(meta):
+    return meta.get("pinned") in (True, "true")
+
+
+def _global(context):
+    return replace(context, project_id=None, review_project_id=None)
+
+
+def _manages_global(context):
+    return GLOBAL_ROUTINES in context.global_capabilities
+
+
+def _json(data):
+    return JSONResponse(data, headers=NO_STORE)
+
+
+def _done(result, shape, status=200):
+    """``shape`` makes the body of a finished change from its data; any other result is answered as it is."""
+    return JSONResponse(shape(plain(result.data)), status) if result.status == "ok" else response(result)
+
+
+def _ok(data):
+    return {"ok": True, **data}
+
+
+# These take the dashboard as an argument: its public methods also run on a stand-in that has no private ones.
+
+async def _answer(dashboard, context, operation, *arguments):
+    return await in_worker(lambda: response(dashboard.invoke(context, operation, *arguments)))
+
+
+def _watched(dashboard, request, context, kinds, produce):
+    return revalidated(request, dashboard.runtime.changes, kinds, context.project_id, produce)
+
+
+def _slots(dashboard, context, cron, zone):
+    return dashboard.data(context, "schedules_preview", {"when": {"kind": "cron", "cron": cron, "timezone": zone}})["slots"]
+
+
+def _task_views(dashboard, context, tasks):
+    members = _by_id(dashboard.assignees(context)) if tasks else {}
+    return [dashboard.task_view(context, task, members=members) for task in tasks]
+
+
+def _note_views(dashboard, context, rows):
+    with dashboard.runtime.database.read() as uow:
+        uploads = dashboard.journal_uploads(rows, uow)
+        return [dashboard.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in rows]
+
+
+def _routine_names(uow):
+    """The ``projects`` and ``definitions`` of ``recent_runs``."""
+    slugs = {row["id"]: row["slug"] for row in uow.connection.execute("SELECT id,slug FROM projects")}
+    rows = uow.connection.execute("SELECT r.namespace,r.id,r.name,json_extract(s.when_json,'$.timezone') AS timezone "
+                                  "FROM routines r LEFT JOIN schedules s ON s.id=r.id")
+    return slugs, {(row["namespace"], row["id"]): {"name": row["name"], "timezone": row["timezone"]} for row in rows}
+
+
+def _my_tasks(dashboard, context):
+    if context.principal_kind != "human":
+        raise forbidden("Personal tasks require a human principal")
+    with dashboard.runtime.database.read() as uow:
+        rows = uow.connection.execute("SELECT id,slug,name FROM projects WHERE archived_at IS NULL ORDER BY slug")
+        projects = [dict(row) for row in rows if row["id"] in context.allowed_project_ids]
+    found = []
+    for project in projects:
+        selected = context.select_project(project["id"])
+        mine = {"assignee_id": context.principal_id, "include_closed": True, "snooze_filter": "all"}
+        tasks = dashboard.collection(selected, "tasks_list", mine, key="tasks")
+        found += [{**view, "project": project} for view in _task_views(dashboard, selected, tasks)]
+    return {"principal_id": context.principal_id, "tasks": found}
+
+
+def _projects(dashboard, context):
+    with dashboard.runtime.database.read() as uow:
+        reachable = owner_project_ids(uow.connection, context.principal_id)
+        rows = uow.connection.execute("SELECT * FROM projects WHERE archived_at IS NULL ORDER BY slug")
+        rows = _by_id(row for row in rows if row["id"] in reachable)
+    views = []
+    for identity, row in rows.items():
+        config, parent = json.loads(row["config_json"]), row["parent_id"]
+        views.append({
+            "slug": row["slug"], "path": str(project_root(dashboard.runtime.paths, row)), "name": row["name"], "id": identity,
+            "project_id": identity, "parent_id": parent if parent in rows else None,
+            "one_liner": config.get("one_liner", config.get("description", "")), "website": config.get("website"),
+            "owner": context.principal.display_name})
+    return views
+
+
+def _marketplace(dashboard, context):
+    kinds = []
+    if context.allowed_project_ids:
+        selected = context.select_project(min(context.allowed_project_ids))
+        for reference in dashboard.data(selected, "roles_list")["roles"]:
+            role = dashboard.data(selected, "roles_get", {"role": reference})["role"]
+            manifest = role["manifest"]
+            if "project" in manifest["scope_kinds"]:
+                kinds.append({"id": reference["id"], "role": reference, "label": manifest.get("name", reference["id"]),
+                              "description": role["brief"], "available": True, **dashboard.appearance({"role": reference})})
+    return {"v": 2, "kinds": kinds}
+
+
+GLOBAL_READS = {("me", "tasks"): _my_tasks, ("project",): _projects, ("marketplace",): _marketplace,
+                ("sessions",): lambda dashboard, context: []}
+
+
+def _global_read(dashboard, request, context, parts):
+    read = GLOBAL_READS.get(tuple(parts)) if request.method == "GET" else None
+    if read is None:
+        raise not_found(UNKNOWN_ENDPOINT)
+    return JSONResponse(read(dashboard, context))
+
+
+def _tasks(dashboard, request, context):
+    query = request.query_params
+    paged = query.get("paged") == "1"
+
+    def produce():
+        closed = bool(query.get("all") or query.get("closed"))
+        tasks = dashboard.collection(context, "tasks_list", {
+            "include_closed": closed, "snooze_filter": query.get("snooze_filter", "all" if closed else "active")}, key="tasks")
+        views = _task_views(dashboard, context, [task for task in tasks if not query.get("closed") or task["closed"]])
+        return _json(project_task_page(views, query, context.project_id)) if paged else JSONResponse(views)
+
+    # A snooze ends without any write, so no version vouches for a page.
+    return produce() if paged else _watched(dashboard, request, context, {"tasks", "agents"}, produce)
+
+
+def _log(dashboard, request, context):
+    try:
+        limit = int(request.query_params.get("n", "40"))
+    except ValueError:
+        raise invalid("Log limit must be an integer") from None
+
+    def produce():
+        rows = (dashboard.data(context, "actions_list", {"limit": limit})["actions"] if limit
+                else dashboard.collection(context, "actions_list", key="actions"))
+        return JSONResponse([dashboard.log_view(row) for row in rows])
+    return _watched(dashboard, request, context, {"action_logs"}, produce)
+
+
+def _live(dashboard, request, context):
+    def produce():
+        platform, since = dashboard.live_platform_signoffs(context, request.query_params.get("since") or None)
+        signoffs = dashboard.data(context, "signoffs_list", {"limit": 1})
+        learnings = dashboard.data(context, "learnings_list", {"state": "open", "limit": 1})
+        return JSONResponse({
+            "platform_signoffs": platform, "since": since, "learnings_open": learnings["counts"]["open"],
+            "routine_failures": dashboard.live_routine_failures(context, datetime.now(timezone.utc)),
+            "signoffs_pending": signoffs["counts"]["pending"]})
+    return _watched(dashboard, request, context, {"signoffs", "learnings", "jobs_routines"}, produce)
+
+
+def _learnings(dashboard, request, context):
+    def produce():
+        from qorqut.domains.learnings.shared import STATES
+        items = dashboard.collection(context, "learnings_list")
+        counts = {state: sum(row["state"] == state for row in items) for state in STATES}
+        return JSONResponse({"items": items, "counts": counts})
+    return _watched(dashboard, request, context, {"learnings"}, produce)
+
+
+def _change_learning(dashboard, context, learning_id, action, body):
+    revision = dashboard.data(context, "learnings_get", {"learning_id": learning_id})["item"]["revision"]
+    arguments = {"learning_id": learning_id}
+    if action == "keep-both":
+        checked_fields(body, OPTIONS)
+        operation = "learnings_keep_both"
+    elif action == "state":
+        checked_fields(body, {"state", "note"} | OPTIONS, {"state"})
+        operation = "learnings_review"
+        arguments["state"] = body["state"]
+        if "note" in body:
+            arguments["feedback"] = body["note"]
+    else:
+        checked_fields(body, {"text", "tag", "scope", "bucket"} | OPTIONS)
+        operation = "learnings_edit"
+        arguments["changes"] = {key: value for key, value in body.items() if key not in OPTIONS}
+    return _done(dashboard.invoke(context, operation, arguments, dashboard.options(body, revision=revision)), _ok)
+
+
+def _task_fields(dashboard, context, given):
+    """The task's own fields: the owners by assignee id, and an empty due date as none."""
+    fields = {key: value for key, value in given.items() if key not in ("owner", "owners")}
+    if len(fields) < len(given):
+        owners = given.get("owners", [given["owner"]] if given.get("owner") else [])
+        fields["assignee_ids"] = [dashboard.assignee_id(context, owner) for owner in owners]
+    if fields.get("due") == "":
+        fields["due"] = None
+    return fields
+
+
+def _create_task(dashboard, context, body):
+    allowed = {"title", "owner", "owners", "status", "due", "tags", "note", "blocked_by", "fields", "task_type", "overview",
+               "email_conversation_id", "customer_kind", "customer_state", "customer_profile", "status_line", "next_step"}
+    checked_fields(body, allowed | OPTIONS, {"title"})
+    given = {key: value for key, value in body.items() if key not in OPTIONS}
+    arguments = _task_fields(dashboard, context, given)
+    arguments.setdefault("assignee_ids", [])
+    return _done(dashboard.invoke(context, "tasks_create", arguments, dashboard.options(body)),
+                 lambda data: {"task": dashboard.task_view(context, data["task"])}, 201)
+
+
+def _change_task(dashboard, context, task_id, action, body):
+    """``action``: [] or ["done"]."""
+    revision = dashboard.data(context, "tasks_get", {"task_id": task_id})["task"]["revision"]
+    arguments, note = {"task_id": task_id}, {"note": body["note"]} if "note" in body else {}
+    if action == ["done"]:
+        checked_fields(body, {"note"} | OPTIONS)
+        operation = "tasks_complete"
+        arguments.update(note)
+    elif action:
+        raise not_found("Task endpoint is not registered")
+    else:
+        checked_fields(body, {"set", "note"} | OPTIONS)
+        changes = _task_fields(dashboard, context, dict(body.get("set", {})))
+        operation = "tasks_update" if changes else "tasks_comment"
+        arguments.update({"changes": changes, **note} if changes else {"text": body.get("note", "")})
+    return _done(dashboard.invoke(context, operation, arguments, dashboard.options(body, revision=revision)),
+                 lambda data: {"task": dashboard.task_view(context, data["task"])})
+
+
+def _notes(dashboard, request, context):
+    query = request.query_params
+    tag, target = query.get("tag"), dashboard.project_target(context, query.get("target_project_id"))
+    rows = dashboard.collection(context, "notes_list", {**({"tag": tag} if tag else {}), **target})
+    if "limit" not in query:
+        return JSONResponse(_note_views(dashboard, context, rows))
+    limit = integer_parameter(query["limit"], "limit", 1, dashboard.NOTE_PAGE_LIMIT)
+    left = dashboard.note_page_rows(rows, dashboard.note_page_after(query.get("cursor")))
+    shown = left[:limit]
+    more = len(left) > limit
+    return JSONResponse({"items": _note_views(dashboard, context, shown), "total": len(rows),
+                         "next_cursor": dashboard.note_page_cursor(dashboard.note_page_key(shown[-1])) if more else None})
+
+
+def _note(dashboard, request, context, selector):
+    target = dashboard.project_target(context, request.query_params.get("target_project_id"))
+    row = dashboard.document_selector(context, selector, "notes_list", arguments=target)
+    return JSONResponse(_note_views(dashboard, context, [row])[0])
+
+
+def _write_note(dashboard, context, tail, body):
+    """``tail``: [], [note] or [note, "delete" | "upload" | "restore"]."""
+    checked_fields(body, {"title", "content", "pinned", "date", "statuses", "ordubashy_visible", "expected_content_hash",
+                          "task_ids", "tags", "target_project_id"} | OPTIONS)
+    target, revision = dashboard.project_target(context, body.get("target_project_id")), None
+
+    def given(*names):
+        return {name: body[name] for name in names if name in body}
+
+    if not tail:
+        operation = "notes_create"
+        arguments = {"title": body.get("title") or "Daily", "body": body.get("content", ""),
+                     **given("pinned", "date", "task_ids", "tags"), **target}
+    else:
+        # The list leaves archived notes out, so the one to bring back is read by its id, with the same access rules.
+        note = (dashboard.data(context, "notes_get", {"document_id": tail[0]})["document"] if tail[1:] == ["restore"]
+                else dashboard.document_selector(context, tail[0], "notes_list", arguments=target))
+        revision = note["revision"]
+        arguments = {"document_id": note["id"],
+                     "expected_content_hash": body.get("expected_content_hash", note["content_hash"]),
+                     **(target if note["kind"] == "project_owned_note" else {})}
+        match tail[1:]:
+            case []:
+                operation = "notes_update"
+                if "content" in body:
+                    arguments["body"] = body["content"]
+                arguments["metadata"] = given("title", "pinned", "tags", "statuses", "ordubashy_visible")
+            case ["upload"] if context.project_id is None:
+                operation = "journal_upload_to_filer"
+            case ["restore"]:
+                operation, arguments["restore"] = "notes_delete", True
+            case ["delete" | "upload" as action]:
+                operation = "notes_" + action
+            case _:
+                raise not_found("Document action is not registered")
+        if operation == "notes_upload":
+            arguments.update(given("task_ids"))
+        elif "task_ids" in body:
+            raise invalid("Use relationship operations to change associations on an existing note")
+
+    def shape(data):
+        if not data.get("document"):
+            return _ok(data)
+        saved = dashboard.data(context, "notes_get", {"document_id": data["document"]["id"]})["document"]
+        return dashboard.page_view(saved, context=context)
+    return _done(dashboard.invoke(context, operation, arguments, dashboard.options(body, revision=revision)), shape)
+
+
+def _write_context(dashboard, context, action, body):
+    if action == "upload":
+        arguments = dashboard.context_upload_args(body)
+        return dashboard.context_upload_response(
+            dashboard.invoke(context, "context_upload", arguments, dashboard.options(body)))
+    if action == "save":
+        checked_fields(body, {"path", "text", "expected_content_hash"} | OPTIONS, {"path", "text"})
+        document = dashboard.document_selector(context, body["path"], prefix="context")
+        operation = "context_document_update"
+        arguments = {"document_id": document["id"], "body": body["text"],
+                     "expected_content_hash": body.get("expected_content_hash", document["content_hash"])}
+    elif action == "retry":
+        checked_fields(body, {"id"} | OPTIONS, {"id"})
+        document = dashboard.document_selector(context, body["id"], kinds=UPLOADS)
+        operation, arguments = "context_retry", {"upload_id": document["id"]}
+    else:
+        raise not_found("Context action is not registered")
+    result = dashboard.invoke(context, operation, arguments, dashboard.options(body, revision=document["revision"]))
+    return _done(result, lambda data: {**_ok(data), "id": (data.get("document") or {}).get("id", document["id"])})
+
+
+def _label_action(dashboard, context, action_id, body):
+    checked_fields(body, {"add", "remove"} | OPTIONS)
+    current = dashboard.data(context, "actions_get", {"action_id": action_id})["action"]
+    removed = {label.casefold() for label in body.get("remove", [])}
+    kept = [label for label in current["tags"] if label.casefold() not in removed]
+    present = {label.casefold() for label in kept}
+    tags = kept + [label for label in body.get("add", []) if label.casefold() not in present]
+    return response(dashboard.invoke(context, "actions_correct", {"action_id": action_id, "tags": tags},
+                                     dashboard.options(body, revision=current.get("revision"))))
+
+
+def _assets(dashboard, context):
+    groups = {"polished": [], "drafted": []}
+    for row in dashboard.collection(context, "assets_list"):
+        meta, folder = row["metadata"], PurePosixPath(row["path"]).parts[1]
+        groups.setdefault(meta.get("group", folder), []).append({**row, **meta})
+    return JSONResponse(groups)
+
+
+def _asset(dashboard, context, selector):
+    asset_id = dashboard.document_selector(context, selector, "assets_list")["id"]
+    asset, store = dashboard.data(context, "assets_get", {"asset_id": asset_id})["asset"], dashboard.runtime.domains.documents.store
+    with dashboard.runtime.database.read() as uow:
+        content = store.read_bytes(store.get(context, asset["id"], uow, kinds={"asset"}), uow)
+    media, disposition = asset["metadata"].get("media_type", "application/octet-stream"), "inline"
+    if media not in INLINE_MEDIA:
+        media, disposition = "application/octet-stream", "attachment"
+    return Response(content, media_type=media, headers={
+        "Content-Disposition": f'{disposition}; filename="{PurePosixPath(asset["path"]).name}"',
+        "Cache-Control": "private, no-store"})
+
+
+def _context_file(dashboard, request, context):
+    path = request.query_params.get("p", "")
+    document = dashboard.document_selector(context, path, "context_list", prefix="context")
+    material = {key: document[key] for key in ("material_type", "origin", "tags") if key in document}
+    return JSONResponse({
+        "path": path, "dir": "context", "text": document["body"], "document_id": document["id"],
+        "revision": document["revision"], "content_hash": document["content_hash"], "material": material,
+        **({"filing": document["filing"]} if "filing" in document else {})})
+
+
+def _context_search(dashboard, request, context):
+    query = request.query_params.get("q", "").strip()
+    rows = dashboard.collection(context, "context_search", {"query": query}) if len(query) >= 2 else []
+    return JSONResponse({"q": query, "hits": [
+        {**dashboard.context_item(row), "snippet": row["body"][:180],
+         "n": max(1, row["body"].casefold().count(query.casefold()))} for row in rows]})
+
+
+def _context_map(dashboard, request, context):
+    """An upload's map and the trace of what its filing made."""
+    upload = dashboard.document_selector(context, request.query_params.get("id", ""), kinds=UPLOADS)
+    upload_id, name = upload["id"], _stem(upload["path"])
+    maps = dashboard.collection(context, "context_maps_get", {"upload_id": upload_id})
+    documents = _by_id(dashboard.collection(context, "context_list"))
+
+    def made_here(row):
+        return row["kind"] == "context_note" and (row["metadata"].get("from") in {name, upload_id} or any(
+            ref.get("resource_type") == "documents" and ref.get("resource_id") == upload_id
+            for ref in row.get("source_refs", [])))
+
+    filed = upload["metadata"].get("result")
+    if not isinstance(filed, dict):
+        filed = {"notes": [row["id"] for row in documents.values() if made_here(row)]}
+    notes = [dashboard.context_item(documents[key]) for key in filed.get("notes", []) if key in documents]
+    topics = {str(PurePosixPath(documents[key]["path"]).parent).removeprefix("context/")
+              for key in filed.get("topics", []) if key in documents}
+    topics.update(str(PurePosixPath(note["path"]).parent) for note in notes)
+    known = {key: row for row in documents.values() if row["kind"] == "context_person"
+             for key in (row["id"], _stem(row["path"]))}
+    named = [*filed.get("people", []), *(key for note in notes for key in note.get("people", []))]
+    people = _by_id(known[key] for key in named if key in known)
+    return JSONResponse({
+        "id": name, "document_id": upload_id,
+        "map": dashboard.map_view(max(maps, key=lambda row: row["created_at"]), upload) if maps else None,
+        "trace": {
+            "id": name, "document_id": upload_id, "where": "_dumps" if upload["kind"] == "context_dump" else "_inbox",
+            "notes": notes, "topics": sorted(topics),
+            "people": [{"slug": _stem(row["path"]), "name": row["metadata"].get("name", "")} for row in people.values()],
+            "map": bool(maps)},
+        # A map is no longer made by a job of its own; the dashboard still reads both keys.
+        "mapping": False, "error": ""})
+
+
+def _multipart_asset(content_type, body):
+    """``(metadata, file arguments)`` of an upload form."""
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode()
+    message = BytesParser(policy=policy.default).parsebytes(header + body)
+    if not message.is_multipart() or message.defects:
+        raise DomainError("invalid_request", "Malformed multipart upload")
+    limits = {"group": 4096, "topic": 4096, "notes": 4096, "batch": 4096, "task_ids": 16384}
+    fields, file = {}, None
+    for part in message.iter_parts():
+        name, payload = part.get_param("name", header="content-disposition"), part.get_payload(decode=True)
+        if part.get_content_disposition() != "form-data" or payload is None or part.defects:
+            raise DomainError("invalid_request", "Malformed multipart field")
+        if name == "file" and file is None and part.get_filename():
+            file = {"filename": part.get_filename(), "content_b64": base64.b64encode(payload).decode(),
+                    "media_type": part.get_content_type()}
+        elif name in fields or len(payload) > limits.get(name, -1):
+            raise DomainError("invalid_request", "Unknown or repeated upload field")
+        else:
+            try:
+                fields[name] = json.loads(payload) if name == "task_ids" else payload.decode("utf-8")
+            except ValueError:
+                raise DomainError("invalid_request", "Upload metadata must be UTF-8") from None
+    if file is None:
+        raise DomainError("invalid_request", "One asset file is required")
+    return {name: value for name, value in fields.items() if value}, file
+
+
 class DashboardCompatibility:
+    LEARNING_HISTORY_LIMIT = 50
+    LEARNING_CURSOR_MAX = 2000
+    NOTE_PAGE_LIMIT = 100
+    # What older filers stored beside an upload's summary; the current ``filing`` replaces it.
+    UPLOAD_BOOKKEEPING = ("context_base", "context_filing", "result", "error", "attempts", "last_attempt", "processed", "filed_by")
+
+    run_view = staticmethod(run_view)
+
     def __init__(self, runtime, *, terminals=None, background=None, local_files=None):
-        # ``terminals`` is only kept for composition; every terminal route is answered by ``TerminalService.route``.
-        self.runtime, self.terminals, self.background = runtime, terminals, background
         if local_files is None:
             from qorqut.service.local import LocalFiles
             local_files = LocalFiles(runtime)
-        self.local_files = local_files
+        self.runtime, self.terminals, self.background, self.local_files = runtime, terminals, background, local_files
 
     def invoke(self, context, operation, arguments=None, options=None):
         result = self.runtime.application.invoke(context, operation, arguments or {}, options)
-        if result.status == "error":
-            error = plain(result.error)
-            raise DomainError(error.pop("code"), error.pop("message"), **error)
-        return result
+        if result.status != "error":
+            return result
+        details = plain(result.error)
+        code, message = details.pop("code"), details.pop("message")
+        raise DomainError(code, message, **details)
 
     def data(self, context, operation, arguments=None):
         return plain(self.invoke(context, operation, arguments).data)
 
     def collection(self, context, operation, arguments=None, *, key="items"):
-        args, found = {"limit": 200, **(arguments or {})}, []
+        """Every row, read in at most 100 pages."""
+        rows, arguments = [], {"limit": 200, **(arguments or {})}
         for _ in range(100):
-            page = self.data(context, operation, args)
-            found.extend(page[key])
+            page = self.data(context, operation, arguments)
+            rows.extend(page[key])
             if not page.get("next_cursor"):
-                return found
-            args["cursor"] = page["next_cursor"]
+                return rows
+            arguments["cursor"] = page["next_cursor"]
         raise DomainError("collection_too_large", "Use the paginated operation endpoint for this collection")
 
-    # The retained history routes page like the operations do; each request is one bounded page and the browser
-    # follows the cursor itself, so this router never loops over the archive.
-    LEARNING_HISTORY_LIMIT = 50
-    LEARNING_CURSOR_MAX = 2000
-
     def learning_page(self, context, operation, arguments):
-        """A bounded archive page is served directly: its own completeness fields are the contract, not a result envelope."""
         return plain(self.invoke(context, operation, arguments).data)
 
     @staticmethod
     def learning_page_tag(request, context, data):
-        """The conditional tag proves the *authorized current* page, not a version counter.
-
-        These routes read scope-authorized historical source content; a learning-only change counter cannot
-        prove that visibility is unchanged (a revoked grant, access change or redacted source can return the
-        same counter). The tag hashes the bytes the current read just produced with the scope, path and
-        normalized query selection.
-        """
-        return 'W/"' + canonical_hash({"path": request.url.path, "query": sorted(request.query_params.items()),
-            "scope": context.project_id, "data": data}) + '"'
+        """Over the content itself: no change counter shows that a grant was revoked or a source redacted."""
+        state = {"path": request.url.path, "query": sorted(request.query_params.items()), "scope": context.project_id,
+                 "data": data}
+        return f'W/"{canonical_hash(state)}"'
 
     def learning_revalidated(self, request, context, operation, arguments):
-        """Recheck authority and selected content on every request, then decide a conditional 304.
-
-        Unlike the ordinary `revalidated` helper this never skips the operation: the domain read is what
-        rechecks authority and produces the current (possibly redacted) page. A matching If-None-Match still
-        returns 304 only after that same authorized read succeeds and its bytes equal the earlier page.
-        """
+        """Always reads, which is what checks the authority, also before a 304."""
         data = self.learning_page(context, operation, arguments)
-        tag = self.learning_page_tag(request, context, data)
-        headers = {"ETag": tag, "Cache-Control": "no-store"}
-        if request.headers.get("if-none-match") == tag:
+        headers = {"ETag": self.learning_page_tag(request, context, data), **NO_STORE}
+        if request.headers.get("if-none-match") == headers["ETag"]:
             return Response(status_code=304, headers=headers)
         return JSONResponse(data, headers=headers)
 
     @classmethod
     def learning_cursor(cls, request, name):
-        value = request.query_params.get(name)
-        if value is None:
-            return None
-        if not value or len(value) > cls.LEARNING_CURSOR_MAX:
-            raise DomainError("validation_error", name + " must be a non-empty cursor under 2,000 characters")
-        return value
+        cursor = request.query_params.get(name)
+        if cursor is not None and not 0 < len(cursor) <= cls.LEARNING_CURSOR_MAX:
+            raise invalid(f"{name} must be a non-empty cursor under 2,000 characters")
+        return cursor
 
     def learning_history_arguments(self, request):
-        limit = request.query_params.get("limit")
-        cursor = self.learning_cursor(request, "cursor")
-        return {"limit": self.LEARNING_HISTORY_LIMIT if limit in (None, "") else integer_parameter(limit, "limit", 1, 200),
-                **({"cursor": cursor} if cursor is not None else {})}
+        cursor, limit = self.learning_cursor(request, "cursor"), request.query_params.get("limit")
+        arguments = {"limit": integer_parameter(limit, "limit", 1, 200) if limit else self.LEARNING_HISTORY_LIMIT}
+        return arguments if cursor is None else {**arguments, "cursor": cursor}
 
     def learning_review_arguments(self, request, learning_id):
-        arguments = {"learning_id": learning_id}
-        for name in ("content_cursor", "evidence_cursor", "history_cursor"):
-            cursor = self.learning_cursor(request, name)
-            if cursor is not None:
-                arguments[name] = cursor
-        return arguments
+        cursors = {name: self.learning_cursor(request, name) for name in ("content_cursor", "evidence_cursor", "history_cursor")}
+        return {"learning_id": learning_id, **{name: cursor for name, cursor in cursors.items() if cursor is not None}}
 
     @staticmethod
     def options(body, *, revision=None):
-        values = {key: value for key, value in body.items() if key in OPTIONS}
-        values.setdefault("idempotency_key", new_id())
+        automatic = {"idempotency_key": new_id()}
         if revision is not None:
-            values.setdefault("expected_revision", revision)
-        return InvocationOptions.from_mapping(values)
+            automatic["expected_revision"] = revision
+        return InvocationOptions.from_mapping({**automatic, **{key: body[key] for key in OPTIONS & body.keys()}})
 
     @staticmethod
     def appearance(profile):
-        presentation = profile.get("presentation", {})
-        return {"icon": presentation.get("icon", DEFAULT_AGENT_ICON), "color": presentation.get("color", DEFAULT_AGENT_COLOR),
+        shown = profile.get("presentation", {})
+        return {"icon": shown.get("icon", "bot"), "color": shown.get("color", "#949BA5"),
                 "kind": profile.get("role", {}).get("id", "")}
 
     def assignees(self, context):
         return self.data(context, "assignees_list")["assignees"]
 
     def assignee_id(self, context, value):
+        """``value`` is an id or "kind:name"."""
         if value in (None, ""):
             return None
-        candidates = self.assignees(context)
-        matches = [row for row in candidates if value == row["id"] or value == row["kind"] + ":" + (row.get("name") or row["display_name"])]
+        matches = [row["id"] for row in self.assignees(context) if value == row["id"] or value == _member_label(row)]
         if len(matches) != 1:
             raise DomainError("invalid_assignee", "Select one active assignee of this project")
-        return matches[0]["id"]
+        return matches[0]
 
     def task_view(self, context, task, *, members=None):
-        members = members if members is not None else {row["id"]: row for row in self.assignees(context)}
-        assignees = [members[identity] for identity in task.get("assignee_ids", []) if identity in members]
-        owners = [assignee["kind"] + ":" + (assignee.get("name") or assignee["display_name"]) for assignee in assignees]
+        """``members``: the assignees by id, read here when not given."""
+        if members is None:
+            members = _by_id(self.assignees(context))
+        owners = [_member_label(members[key]) for key in task.get("assignee_ids", []) if key in members]
         creator = members.get(task.get("created_by"))
+        notes = [{**note, "at": note.get("created_at"), "by": note.get("created_by"),
+                  "text": note.get("text", note.get("body", ""))} for note in task.get("notes", [])]
         return {**task, "created_by_name": (creator.get("name") or creator.get("display_name")) if creator else "",
-            "created_by_kind": creator.get("kind") if creator else "", "owners": owners, "owner": owners[0] if owners else "", "created": task.get("created_at"), "updated": task.get("updated_at"),
-            "notes": [{**note, "at": note.get("created_at"), "by": note.get("created_by"), "text": note.get("text", note.get("body", ""))} for note in task.get("notes", [])]}
+                "created_by_kind": creator.get("kind") if creator else "", "owners": owners,
+                "owner": owners[0] if owners else "", "created": task.get("created_at"), "updated": task.get("updated_at"),
+                "notes": notes}
 
     async def global_route(self, request, context, parts):
-        if len(parts) == 4 and parts[:2] == ['root', 'context-library'] and parts[3] in ('retry', 'retract') and request.method == 'POST':
-            body = await read_json(request)
-            # Both operations take exactly {upload_id}; the revision precondition and the idempotency key are invocation options.
-            # An unsupported field is refused, never reinterpreted (retraction has no force).
-            checked_fields(body, {'expected_revision', 'idempotency_key'})
-            options = self.options(body)
-            operation = 'context_retry' if parts[3] == 'retry' else 'context_retract'
-            return await anyio.to_thread.run_sync(lambda: response(self.invoke(context, operation, {'upload_id': parts[2]}, options)))
-        if parts == ['root', 'context'] and request.method == 'GET':
-            return await anyio.to_thread.run_sync(lambda: self.global_context_get(request, context))
-        if parts[:2] == ['root', 'context-library'] and request.method == 'GET':
-            if len(parts) == 2:
-                args = {'scope': 'shared', 'limit': 50, 'kind': request.query_params.get('kind', 'context_note')}
-                if request.query_params.get('cursor'):
-                    args['cursor'] = request.query_params['cursor']
-                return await anyio.to_thread.run_sync(lambda: response(self.invoke(context, 'context_list', args)))
-            if len(parts) == 3:
-                args = {'scope': 'shared', 'document_id': parts[2], 'max_chars': 12000}
-                if request.query_params.get('cursor'):
-                    args['cursor'] = request.query_params['cursor']
-                return await anyio.to_thread.run_sync(lambda: response(self.invoke(context, 'context_get', args)))
-        if parts == ["root", "context", "upload"] and request.method == "POST":
-            body = await read_json(request)
-            args = self.context_upload_args(body)
-            return await anyio.to_thread.run_sync(lambda: self.context_upload_response(self.invoke(context, "context_upload", args, self.options(body))))
-        if parts == ["root", "context", "people"] and request.method == "POST":
-            body = await read_json(request)
-            checked_fields(body, {"query", "limit"} | OPTIONS)
-            args = {key: body[key] for key in ("query", "limit") if key in body}
-            return await anyio.to_thread.run_sync(lambda: response(self.invoke(context, "context_people_list", args, self.options(body))))
-        if parts[:2] in (["root", "learnings"], ["root", "notes"]):
-            tail = parts[1:]
-            if request.method == "POST":
+        def page(**arguments):
+            cursor = request.query_params.get("cursor")
+            return {"scope": "shared", **arguments, **({"cursor": cursor} if cursor else {})}
+
+        match [request.method, *parts]:
+            case ["POST", "root", "context-library", upload_id, "retry" | "retract" as action]:
                 body = await read_json(request)
-                return await anyio.to_thread.run_sync(lambda: self.project_post(request, context, None, tail, body))
-            if request.method == "GET":
-                return await anyio.to_thread.run_sync(lambda: self.project_get(request, context, None, tail))
-            raise DomainError("not_found", "Endpoint is not registered")
-        if parts == ["root", "env"]:
-            if request.method == "GET":
-                data = await anyio.to_thread.run_sync(lambda: self.local_files.environment_settings(context))
-            elif request.method == "POST":
+                checked_fields(body, {"expected_revision", "idempotency_key"})
+                return await _answer(self, context, "context_" + action, {"upload_id": upload_id}, self.options(body))
+            case ["GET", "root", "context"]:
+                return await in_worker(self.global_context_get, request, context)
+            case ["GET", "root", "context-library"]:
+                kind = request.query_params.get("kind", "context_note")
+                return await _answer(self, context, "context_list", page(limit=50, kind=kind))
+            case ["GET", "root", "context-library", document_id]:
+                return await _answer(self, context, "context_get", page(document_id=document_id, max_chars=12000))
+            case ["POST", "root", "context", "upload"]:
+                body = await read_json(request)
+                arguments = self.context_upload_args(body)
+                return await in_worker(lambda: self.context_upload_response(
+                    self.invoke(context, "context_upload", arguments, self.options(body))))
+            case ["POST", "root", "context", "people"]:
+                body = await read_json(request)
+                checked_fields(body, {"query", "limit"} | OPTIONS)
+                arguments = {key: body[key] for key in ("query", "limit") if key in body}
+                return await _answer(self, context, "context_people_list", arguments, self.options(body))
+            case ["POST", "root", "learnings" | "notes", *_]:
+                return await in_worker(self.project_post, request, context, None, parts[1:], await read_json(request))
+            case ["GET", "root", "learnings" | "notes", *_]:
+                return await in_worker(self.project_get, request, context, None, parts[1:])
+            case ["GET", "root", "env"]:
+                return _json(await in_worker(self.local_files.environment_settings, context))
+            case ["POST", "root", "env"]:
                 body = await read_json(request)
                 checked_fields(body, {"pairs"}, {"pairs"})
-                data = await anyio.to_thread.run_sync(lambda: self.local_files.replace_environment(context, body["pairs"]))
-            else:
-                raise DomainError("not_found", "Endpoint is not registered")
-            return JSONResponse(data, headers={"Cache-Control": "no-store"})
-        if parts[:1] == ["routines"] or parts[:2] == ["root", "routines"] or parts in (["filer"], ["bridge", "status"]):
-            body = await read_json(request) if request.method == "POST" else {}
-            return await anyio.to_thread.run_sync(lambda: self.background_global(request, context, parts, body))
-        return await anyio.to_thread.run_sync(lambda: self._global_get(request, context, parts))
-
-    def _global_get(self, request, context, parts):
-        if request.method != "GET":
-            raise DomainError("not_found", "Endpoint is not registered")
-        if parts == ["me", "tasks"]:
-            if context.principal_kind != "human":
-                raise DomainError("forbidden", "Personal tasks require a human principal")
-            with self.runtime.database.read() as uow:
-                projects = [dict(row) for row in uow.connection.execute(
-                    "SELECT id,slug,name FROM projects WHERE archived_at IS NULL ORDER BY slug")
-                    if row["id"] in context.allowed_project_ids]
-            tasks = []
-            for project in projects:
-                selected = context.select_project(project["id"])
-                rows = self.collection(selected, "tasks_list", {"assignee_id": context.principal_id, "include_closed": True, "snooze_filter": "all"}, key="tasks")
-                members = {row["id"]: row for row in self.assignees(selected)} if rows else {}
-                tasks.extend({**self.task_view(selected, task, members=members), "project": project} for task in rows)
-            return JSONResponse({"principal_id": context.principal_id, "tasks": tasks})
-        if parts == ["project"]:
-            with self.runtime.database.read() as uow:
-                reachable = owner_project_ids(uow.connection, context.principal_id)
-                registered = [row for row in uow.connection.execute("SELECT * FROM projects WHERE archived_at IS NULL ORDER BY slug") if row["id"] in reachable]
-            projects = []
-            # A subproject names its parent; the dashboard nests it under the parent and shows its path (49 › Z).
-            listed = {row["id"] for row in registered}
-            for row in registered:
-                metadata = json.loads(row["config_json"])
-                projects.append({"slug": row["slug"], "path": str(project_root(self.runtime.paths, row)), "name": row["name"], "id": row["id"], "project_id": row["id"],
-                    "parent_id": row["parent_id"] if row["parent_id"] in listed else None,
-                    "one_liner": metadata.get("one_liner", metadata.get("description", "")), "website": metadata.get("website"),
-                    "owner": context.principal.display_name})
-            return JSONResponse(projects)
-        if parts == ["marketplace"]:
-            if not context.allowed_project_ids:
-                return JSONResponse({"v": 2, "kinds": []})
-            selected = context.select_project(sorted(context.allowed_project_ids)[0])
-            references = self.data(selected, "roles_list")["roles"]
-            kinds = []
-            for reference in references:
-                role = self.data(selected, "roles_get", {"role": reference})["role"]
-                if "project" not in role["manifest"]["scope_kinds"]:
-                    continue
-                display = self.appearance({"role": reference})
-                kinds.append({"id": reference["id"], "role": reference, "label": role["manifest"].get("name", reference["id"]),
-                    "description": role["brief"], "available": True, **display})
-            return JSONResponse({"v": 2, "kinds": kinds})
-        if parts == ["sessions"]:
-            return JSONResponse([])
-        raise DomainError("not_found", "Endpoint is not registered")
+                return _json(await in_worker(self.local_files.replace_environment, context, body["pairs"]))
+            case [_, "routines", *_] | [_, "root", "routines", *_] | [_, "filer"] | [_, "bridge", "status"]:
+                body = await read_json(request) if request.method == "POST" else {}
+                return await in_worker(self.background_global, request, context, parts, body)
+        return await in_worker(_global_read, self, request, context, parts)
 
     async def project_route(self, request, context, project, tail):
         if request.method == "GET":
-            return await anyio.to_thread.run_sync(lambda: self.project_get(request, context, project, tail))
-        if request.method == "POST":
-            if tail == ["assets", "upload"]:
-                return await self.asset_upload(request, context)
-            body = await read_json(request)
-            return await anyio.to_thread.run_sync(lambda: self.project_post(request, context, project, tail, body))
-        raise DomainError("not_found", "Endpoint is not registered")
+            return await in_worker(self.project_get, request, context, project, tail)
+        if request.method != "POST":
+            raise not_found(UNKNOWN_ENDPOINT)
+        if tail == ["assets", "upload"]:
+            return await self.asset_upload(request, context)
+        return await in_worker(self.project_post, request, context, project, tail, await read_json(request))
 
     def project_get(self, request, context, project, tail):
-        if tail == ["env"]:
-            return JSONResponse(self.local_files.environment_settings(context), headers={"Cache-Control": "no-store"})
-        if tail == ["git"]:
-            return JSONResponse(self.local_files.git_recent(context.project_id))
-        if len(tail) == 2 and tail[0] == "task":
-            task = self.data(context, "tasks_get", {"task_id": tail[1]})["task"]
-            return JSONResponse({"task": self.task_view(context, task)})
-        if tail == ["tasks"]:
-            def produce():
-                closed = bool(request.query_params.get("all") or request.query_params.get("closed"))
-                tasks = self.collection(context, "tasks_list", {"include_closed": closed,
-                    "snooze_filter": request.query_params.get("snooze_filter", "all" if closed else "active")}, key="tasks")
-                tasks = [task for task in tasks if not request.query_params.get("closed") or task["closed"]]
-                members = {row["id"]: row for row in self.assignees(context)} if tasks else {}
-                views = [self.task_view(context, task, members=members) for task in tasks]
-                if request.query_params.get("paged") == "1":
-                    return JSONResponse(project_task_page(views, request.query_params, context.project_id), headers={"Cache-Control": "no-store"})
-                return JSONResponse(views)
-            # assignees_list (agents kind) only actually runs when tasks is
-            # non-empty, but the declared kind set must cover every request
-            # this branch could make, not just this one's.
-            # Snooze expiry changes page membership with time, even without a write event.
-            if request.query_params.get("paged") == "1":
-                return produce()
-            return revalidated(request, self.runtime.changes, {"tasks", "agents"}, context.project_id, produce)
-        if tail == ["log"]:
-            try:
-                limit = int(request.query_params.get("n", "40"))
-            except ValueError:
-                raise DomainError("validation_error", "Log limit must be an integer") from None
-            def produce():
-                entries = self.collection(context, "actions_list", key="actions") if limit == 0 else self.data(context, "actions_list", {"limit": limit})["actions"]
-                return JSONResponse([self.log_view(row) for row in entries])
-            return revalidated(request, self.runtime.changes, {"action_logs"}, context.project_id, produce)
-        if tail == ["live"]:
-            def produce():
-                platform, since = self.live_platform_signoffs(context, request.query_params.get("since") or None)
-                signoffs = self.data(context, "signoffs_list", {"limit": 1})
-                learnings = self.data(context, "learnings_list", {"state": "open", "limit": 1})
-                return JSONResponse({"platform_signoffs": platform, "since": since,
-                    "learnings_open": learnings["counts"]["open"],
-                    "routine_failures": self.live_routine_failures(context, datetime.now(timezone.utc)),
-                    "signoffs_pending": signoffs["counts"]["pending"]})
-            return revalidated(request, self.runtime.changes, {"signoffs", "learnings", "jobs_routines"}, context.project_id, produce)
-        if tail[:1] == ["routines"]:
-            return self.routine_get(request, context, tail[1:])
-        if tail == ["learnings"]:
-            def produce():
-                items = self.collection(context, "learnings_list")
-                from qorqut.domains.learnings.shared import STATES
-                counts = {state: sum(row["state"] == state for row in items) for state in STATES}
-                return JSONResponse({"items": items, "counts": counts})
-            return revalidated(request, self.runtime.changes, {"learnings"}, context.project_id, produce)
-        # The literal history inventory is matched before the generic candidate-ID route: "history" is not an ID.
-        if tail == ["learnings", "history"]:
-            args = self.learning_history_arguments(request)
-            return self.learning_revalidated(request, context, "learnings_legacy_pending", args)
-        if len(tail) == 3 and tail[0] == "learnings" and tail[2] == "review":
-            args = self.learning_review_arguments(request, tail[1])
-            return self.learning_revalidated(request, context, "learnings_review_get", args)
-        if len(tail) == 2 and tail[0] == "learnings":
-            return response(self.invoke(context, "learnings_get", {"learning_id": tail[1]}))
-        if len(tail) == 3 and tail[0] == "learnings" and tail[2] == "intake":
-            return response(self.invoke(context, "learnings_intake_status", {"learning_id": tail[1]}))
-        if len(tail) == 2 and tail[0] == "jobs":
-            return response(self.invoke(context, "jobs_get", {"job_id": tail[1]}))
+        match tail:
+            case ["env"]:
+                return _json(self.local_files.environment_settings(context))
+            case ["git"]:
+                return JSONResponse(self.local_files.git_recent(context.project_id))
+            case ["task", task_id]:
+                task = self.data(context, "tasks_get", {"task_id": task_id})["task"]
+                return JSONResponse({"task": self.task_view(context, task)})
+            case ["tasks"]:
+                return _tasks(self, request, context)
+            case ["log"]:
+                return _log(self, request, context)
+            case ["live"]:
+                return _live(self, request, context)
+            case ["routines", *rest]:
+                return self.routine_get(request, context, rest)
+            case ["learnings"]:
+                return _learnings(self, request, context)
+            case ["learnings", "history"]:
+                return self.learning_revalidated(request, context, "learnings_legacy_pending",
+                                                 self.learning_history_arguments(request))
+            case ["learnings", learning_id, "review"]:
+                return self.learning_revalidated(request, context, "learnings_review_get",
+                                                 self.learning_review_arguments(request, learning_id))
+            case ["learnings", learning_id]:
+                return response(self.invoke(context, "learnings_get", {"learning_id": learning_id}))
+            case ["learnings", learning_id, "intake"]:
+                return response(self.invoke(context, "learnings_intake_status", {"learning_id": learning_id}))
+            case ["jobs", job_id]:
+                return response(self.invoke(context, "jobs_get", {"job_id": job_id}))
         return self.document_get(request, context, tail)
 
     def project_post(self, request, context, project, tail, body):
-        if tail == ["env"]:
-            checked_fields(body, {"pairs"}, {"pairs"})
-            return JSONResponse({"ok": True, **self.local_files.replace_environment(context, body["pairs"])}, headers={"Cache-Control": "no-store"})
-        if tail[:1] == ["routines"]:
-            return self.routine_refused()
-        if len(tail) == 4 and tail[0] == "learnings" and tail[2:] == ["intake", "retry"]:
-            checked_fields(body, set())
-            result = self.runtime.background.learnings.resume_intake(context, tail[1])
-            return response(result) if hasattr(result, "status") else JSONResponse({"ok": True, **plain(result)})
-        if len(tail) == 3 and tail[0] == "learnings" and tail[2] in {"state", "edit", "keep-both"}:
-            before = self.data(context, "learnings_get", {"learning_id": tail[1]})["item"]
-            if tail[2] == 'keep-both':
-                checked_fields(body, OPTIONS)
-                args = {'learning_id':tail[1]}
-                operation = 'learnings_keep_both'
-            elif tail[2] == "state":
-                checked_fields(body, {"state", "note"} | OPTIONS, {"state"})
-                args = {"learning_id": tail[1], "state": body["state"]}
-                if "note" in body:
-                    args["feedback"] = body["note"]
-                operation = "learnings_review"
-            else:
-                checked_fields(body, {"text", "tag", "scope", "bucket"} | OPTIONS)
-                args = {"learning_id": tail[1], "changes": {key: value for key, value in body.items() if key not in OPTIONS}}
-                operation = "learnings_edit"
-            result = self.invoke(context, operation, args, self.options(body, revision=before["revision"]))
-            return response(result) if result.status != "ok" else JSONResponse({"ok": True, **plain(result.data)})
-        if tail == ["task"]:
-            checked_fields(body, {"title", "owner", "owners", "status", "due", "tags", "note", "blocked_by", "fields", "task_type", "overview", "email_conversation_id",
-                                  "customer_kind", "customer_state", "customer_profile", "status_line", "next_step"} | OPTIONS, {"title"})
-            args = {key: value for key, value in body.items() if key not in OPTIONS and key not in {"owner", "owners"}}
-            args["assignee_ids"] = [self.assignee_id(context, value) for value in body.get("owners", [body["owner"]] if body.get("owner") else [])]
-            if args.get("due") == "":
-                args["due"] = None
-            result = self.invoke(context, "tasks_create", args, self.options(body))
-            return response(result) if result.status != "ok" else JSONResponse({"task": self.task_view(context, plain(result.data["task"]))}, status_code=201)
-        if len(tail) in (2, 3) and tail[0] == "task":
-            current = self.data(context, "tasks_get", {"task_id": tail[1]})["task"]
-            if len(tail) == 3 and tail[2] == "done":
-                checked_fields(body, {"note"} | OPTIONS)
-                args = {"task_id": tail[1], **({"note": body["note"]} if "note" in body else {})}
-                operation = "tasks_complete"
-            elif len(tail) == 2:
-                checked_fields(body, {"set", "note"} | OPTIONS)
-                changes = dict(body.get("set", {}))
-                if "owners" in changes:
-                    changes["assignee_ids"] = [self.assignee_id(context, value) for value in changes.pop("owners")]
-                    changes.pop("owner", None)
-                elif "owner" in changes:
-                    owner = changes.pop("owner")
-                    changes["assignee_ids"] = [self.assignee_id(context, owner)] if owner else []
-                if changes.get("due") == "":
-                    changes["due"] = None
-                if not changes:
-                    operation, args = "tasks_comment", {"task_id": tail[1], "text": body.get("note", "")}
-                else:
-                    operation, args = "tasks_update", {"task_id": tail[1], "changes": changes, **({"note": body["note"]} if "note" in body else {})}
-            else:
-                raise DomainError("not_found", "Task endpoint is not registered")
-            result = self.invoke(context, operation, args, self.options(body, revision=current["revision"]))
-            return response(result) if result.status != "ok" else JSONResponse({"task": self.task_view(context, plain(result.data["task"]))})
+        match tail:
+            case ["env"]:
+                checked_fields(body, {"pairs"}, {"pairs"})
+                return _json(_ok(self.local_files.replace_environment(context, body["pairs"])))
+            case ["routines", *_]:
+                return self.routine_refused()
+            case ["learnings", learning_id, "intake", "retry"]:
+                checked_fields(body, ())
+                result = self.runtime.background.learnings.resume_intake(context, learning_id)
+                return response(result) if hasattr(result, "status") else JSONResponse(_ok(plain(result)))
+            case ["learnings", learning_id, "state" | "edit" | "keep-both" as action]:
+                return _change_learning(self, context, learning_id, action, body)
+            case ["task"]:
+                return _create_task(self, context, body)
+            case ["task", task_id] | ["task", task_id, _]:
+                return _change_task(self, context, task_id, tail[2:], body)
         return self.document_post(context, tail, body)
 
     @staticmethod
     def journal_uploads(documents, uow):
-        """Load submission rows once per page, after the note list has passed its access checks."""
+        """The uploads made from each journal page among ``documents``, by its id. The caller has checked the access."""
         from qorqut_operations.documents.journal_access import JOURNAL_KINDS
         found = {row["id"]: [] for row in documents if row.get("kind") in JOURNAL_KINDS}
-        identities = list(found)
-        for offset in range(0, len(identities), 200):
-            batch = identities[offset:offset + 200]
-            placeholders = ",".join("?" for _ in batch)
-            saved = uow.connection.execute(
-                "SELECT * FROM documents WHERE kind='context_upload' "
-                f"AND json_extract(metadata_json, '$.journal_source_id') IN ({placeholders}) ORDER BY created_at, id",
-                batch)
-            for row in saved:
+        pages = list(found)
+        while pages:
+            batch, pages = pages[:200], pages[200:]
+            for row in uow.connection.execute(
+                    "SELECT * FROM documents WHERE kind='context_upload' AND json_extract(metadata_json, '$.journal_source_id') "
+                    f"IN ({','.join('?' * len(batch))}) ORDER BY created_at, id", batch):
                 upload = decode_row(row)
                 found[upload["metadata_json"]["journal_source_id"]].append(upload)
         return found
 
-    # The Journal navigation's page order: pinned pages first, then the newest edit, then the id. A cursor names the
-    # last row a page returned, so the next page continues exactly where the previous one stopped.
-    NOTE_PAGE_LIMIT = 100
-
     @staticmethod
     def note_page_key(document):
+        """``(pinned, last edit, id)``: pinned pages come first, then the newest edit, then the lowest id."""
         meta = document["metadata"]
-        return (meta.get("pinned") in (True, "true"), str(meta.get("updated") or document.get("updated_at") or ""), document["id"])
+        return _pinned(meta), str(meta.get("updated") or document.get("updated_at") or ""), document["id"]
 
     @staticmethod
     def note_page_cursor(key):
-        return base64.urlsafe_b64encode(json.dumps(list(key)).encode("utf-8")).decode("ascii")
+        """Names the last row of a page by its key."""
+        return base64.urlsafe_b64encode(json.dumps(list(key)).encode()).decode()
 
     @staticmethod
     def note_page_after(cursor):
-        """The decoded cursor position, or None without one. A cursor this route did not write is refused, never guessed."""
         if not cursor:
             return None
         try:
-            pinned, updated, identity = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
-            if not isinstance(pinned, bool) or not isinstance(updated, str) or not isinstance(identity, str):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError):
-            raise DomainError("validation_error", "Invalid notes page cursor") from None
-        return (pinned, updated, identity)
+            key = tuple(json.loads(base64.urlsafe_b64decode(cursor.encode("ascii"))))
+            if tuple(map(type, key)) == (bool, str, str):
+                return key
+        except (ValueError, TypeError):
+            pass
+        raise invalid("Invalid notes page cursor")
 
     @staticmethod
     def note_page_follows(key, after):
-        if key[0] != after[0]:
-            return key[0] < after[0]        # a pinned page comes before every unpinned one
-        if key[1] != after[1]:
-            return key[1] < after[1]        # newest edit first
-        return key[2] > after[2]            # ties by id, ascending
+        (pinned, edited, identity), (last_pinned, last_edited, last_identity) = key, after
+        if pinned != last_pinned:
+            return last_pinned
+        return edited < last_edited or edited == last_edited and identity > last_identity
 
     @classmethod
     def note_page_rows(cls, rows, after=None):
-        """Every row in the navigation's order, from the one after a cursor on (all of them without one)."""
-        ordered = sorted(rows, key=lambda row: row["id"])
-        ordered.sort(key=lambda row: cls.note_page_key(row)[1], reverse=True)   # stable: equal edits keep the id order
-        ordered.sort(key=lambda row: not cls.note_page_key(row)[0])              # stable: pinned pages first
-        return ordered if after is None else [row for row in ordered if cls.note_page_follows(cls.note_page_key(row), after)]
+        ordered = sorted(sorted(rows, key=lambda row: row["id"]), key=lambda row: cls.note_page_key(row)[:2], reverse=True)
+        return [row for row in ordered if after is None or cls.note_page_follows(cls.note_page_key(row), after)]
 
     def page_view(self, document, uow=None, context=None, *, journal_uploads=None):
-        """A note or journal entry. Its ``filing`` (and each journal submission's) is the one current-source projection of the
-        upload it references, taken from the document operations; ``context`` is the caller (it decides error redaction)."""
-        from qorqut_operations.documents.note_snapshot import snapshot_hash
+        """``context`` is the caller, who decides what a filing's error shows; ``journal_uploads`` are read when not given."""
         from qorqut_operations.documents.journal_access import JOURNAL_KINDS
-        meta = document["metadata"]
-        documents = self.runtime.domains.documents
-        def resolve_filing(uow):
-            upload = uow.repository("documents", project_id=document["project_id"]).get(meta["upload_id"])
-            return documents.source_filing(uow, context, upload) if upload and upload["kind"] in {"context_upload", "context_dump"} else None
-        filing = None
-        if meta.get("upload_id"):
-            if uow is not None:
-                filing = resolve_filing(uow)
-            else:
-                with self.runtime.database.read() as uow:
-                    filing = resolve_filing(uow)
-        def submissions(uow):
-            if document.get("kind") not in JOURNAL_KINDS:
-                return []
-            found = journal_uploads
-            if found is None:
-                found = self.journal_uploads([document], uow)[document["id"]]
-            result = []
-            for upload in found:
-                upload_meta = upload["metadata_json"]
-                result.append({"uploadId": upload["id"], "sourceRevision": upload_meta.get("journal_source_revision"),
-                    "sourceHash": upload_meta.get("journal_source_hash"), "sourceDate": upload_meta.get("journal_source_date"),
-                    "createdAt": upload_meta.get("journal_uploaded_at"),
-                    "changedSinceSubmission": (upload_meta.get("journal_source_revision") != document.get("revision")
-                        or upload_meta.get("journal_source_hash") != document.get("content_hash")),
-                    "filing": documents.source_filing(uow, context, upload)})
-            return result
+        from qorqut_operations.documents.note_snapshot import snapshot_hash
+        meta, body, documents = document["metadata"], document.get("body", ""), self.runtime.domains.documents
+        created, updated, upload_id = document.get("created_at", ""), document.get("updated_at", ""), meta.get("upload_id")
+        filing, submissions = None, []
 
-        if uow is not None:
-            submissions_for_note = submissions(uow)
-        else:
-            with self.runtime.database.read() as uow:
-                submissions_for_note = submissions(uow)
-        return {**{key: value for key, value in document.items() if key != "body"}, "filing": filing,
-            "filerSubmissions": submissions_for_note,
-            "changedSinceUpload": bool(meta.get("upload_id")) and meta.get("upload_snapshot_hash") != snapshot_hash(document.get("body", ""), meta),
-            "title": meta.get("title", ""), "content": document.get("body", ""),
-            "ordubashyVisible": meta.get("ordubashy_visible", True) is True,
-            "tags": list(meta.get("tags", [])), "authorId": meta.get("author_id", ""),
-            "date": meta.get("date", document.get("created_at", "")[:10]), "pinned": meta.get("pinned") in (True, "true"),
-            "statuses": meta.get("statuses", {}), "createdAt": meta.get("created", document.get("created_at", "")),
-            "updatedAt": meta.get("updated", document.get("updated_at", "")),
-            "uploaded": meta.get("uploaded", ""), "uploadId": meta.get("upload_id", "")}
+        def reading():
+            return self.runtime.database.read() if uow is None else nullcontext(uow)
+
+        if upload_id:
+            with reading() as unit:
+                upload = unit.repository("documents", project_id=document["project_id"]).get(upload_id)
+                if upload and upload["kind"] in UPLOADS:
+                    filing = documents.source_filing(unit, context, upload)
+        with reading() as unit:
+            if document.get("kind") in JOURNAL_KINDS:
+                if journal_uploads is None:
+                    journal_uploads = self.journal_uploads([document], unit)[document["id"]]
+                for upload in journal_uploads:
+                    source = upload["metadata_json"]
+                    revision, content = source.get("journal_source_revision"), source.get("journal_source_hash")
+                    submissions.append({
+                        "uploadId": upload["id"], "sourceRevision": revision, "sourceHash": content,
+                        "sourceDate": source.get("journal_source_date"), "createdAt": source.get("journal_uploaded_at"),
+                        "changedSinceSubmission": (revision, content) != (document.get("revision"), document.get("content_hash")),
+                        "filing": documents.source_filing(unit, context, upload)})
+        return {
+            **{key: value for key, value in document.items() if key != "body"}, "filing": filing,
+            "filerSubmissions": submissions,
+            "changedSinceUpload": bool(upload_id) and meta.get("upload_snapshot_hash") != snapshot_hash(body, meta),
+            "title": meta.get("title", ""), "content": body, "ordubashyVisible": meta.get("ordubashy_visible", True) is True,
+            "tags": list(meta.get("tags", [])), "authorId": meta.get("author_id", ""), "date": meta.get("date", created[:10]),
+            "pinned": _pinned(meta), "statuses": meta.get("statuses", {}), "createdAt": meta.get("created", created),
+            "updatedAt": meta.get("updated", updated), "uploaded": meta.get("uploaded", ""),
+            "uploadId": meta.get("upload_id", "")}
 
     @staticmethod
     def project_target(context, supplied):
-        """The explicit Project UUID a Project-note request carries, forwarded unchanged. The route slug only selects the route; the
-        operation compares this value with the selected Project and the stored note owner. A Project route without it is refused."""
-        if supplied is not None:
-            return {"target_project_id": supplied}
-        if context.project_id is not None and context.agent_id is None:
-            raise DomainError("validation_error", "Project notes require target_project_id")
-        return {}
+        """The project id a note request states itself; the operation compares it with the selected project."""
+        if supplied is None and context.project_id is not None and context.agent_id is None:
+            raise invalid("Project notes require target_project_id")
+        return {} if supplied is None else {"target_project_id": supplied}
 
     def document_selector(self, context, selector, operation="context_list", *, prefix=None, kinds=None, arguments=None):
-        if not isinstance(selector, str) or not selector or "\\" in selector or ".." in PurePosixPath(selector).parts or selector.startswith("/"):
-            raise DomainError("validation_error", "A registered document selector is required")
-        path = prefix + "/" + selector if prefix else selector
-        documents = self.collection(context, operation, arguments)
-        matches = [row for row in documents if (kinds is None or row["kind"] in kinds) and
-            (row["id"] == selector or row["path"] == path or (prefix is None and PurePosixPath(row["path"]).stem == selector))]
+        """The one document with this id or path (below ``prefix``), or without a prefix with this file stem."""
+        if (not isinstance(selector, str) or not selector or selector.startswith("/") or "\\" in selector
+                or ".." in PurePosixPath(selector).parts):
+            raise invalid("A registered document selector is required")
+        path = f"{prefix}/{selector}" if prefix else selector
+
+        def named(row):
+            return selector == row["id"] or path == row["path"] or prefix is None and selector == _stem(row["path"])
+
+        rows = self.collection(context, operation, arguments)
+        matches = [row for row in rows if (kinds is None or row["kind"] in kinds) and named(row)]
         if len(matches) != 1:
-            raise DomainError("not_found", "Registered document was not found unambiguously in this project")
+            raise not_found("Registered document was not found unambiguously in this project")
         return matches[0]
 
-    # Stored document bookkeeping that older filers wrote beside the derived summary. The current-source ``filing`` is the evidence;
-    # these never stand beside it in an upload's item.
-    UPLOAD_BOOKKEEPING = ("context_base", "context_filing", "result", "error", "attempts", "last_attempt", "processed", "filed_by")
-
     def context_item(self, document):
-        meta, path = document["metadata"], PurePosixPath(document["path"])
-        if document["kind"] in {"context_upload", "context_dump"} and "filing" in document:
-            meta = {**{key: value for key, value in meta.items() if key not in self.UPLOAD_BOOKKEEPING}, "filing": document["filing"]}
-        relative = str(path.relative_to(path.parts[0]))
-        kind = {"context_topic": "topic", "context_person": "person", "context_note": "note", "context_upload": "inbox",
-            "context_dump": "dump", "context_map": "map", "pillar": "pillar", "context": "pillar"}.get(document["kind"], "note")
-        return {**meta, "id": path.stem if kind in {"inbox", "dump"} else document["id"], "document_id": document["id"], "path": relative, "kind": kind,
-            "title": meta.get("title", path.stem), "revision": document["revision"], "content_hash": document["content_hash"],
-            "summary": meta.get("summary", ""), "text": document.get("body", ""), "chars": len(document.get("body", "")),
-            "preview": " ".join(document.get("body", "").split())[:200], "at": meta.get("at", document.get("created_at", ""))}
+        meta, body, path = document["metadata"], document.get("body", ""), PurePosixPath(document["path"])
+        kind = ITEM_KINDS.get(document["kind"], "note")
+        upload = kind in ("inbox", "dump")
+        if upload and "filing" in document:
+            meta = {key: value for key, value in meta.items() if key not in self.UPLOAD_BOOKKEEPING}
+            meta["filing"] = document["filing"]
+        return {**meta, "id": path.stem if upload else document["id"], "document_id": document["id"],
+                "path": str(PurePosixPath(*path.parts[1:])), "kind": kind, "title": meta.get("title", path.stem),
+                "revision": document["revision"], "content_hash": document["content_hash"],
+                "summary": meta.get("summary", ""), "text": body, "chars": len(body), "preview": _excerpt(body),
+                "at": meta.get("at", document.get("created_at", ""))}
 
     @staticmethod
     def map_view(document, upload):
-        outline = document["metadata"].get("outline")
+        """The stored outline, or without one the body's nested lists below its last main heading."""
+        meta = document["metadata"]
+        title, outline = meta.get("title", "Map"), meta.get("outline")
+
+        def node(text):
+            return {"text": text, "children": []}
+
         if outline is None:
-            root = {"text": document["metadata"].get("title", "Map"), "children": []}
-            stack = [root]
-            tokens = MarkdownIt("commonmark").parse(document.get("body", ""))
-            for index, token in enumerate(tokens):
-                if token.type == "heading_open" and token.tag == "h1" and len(stack) == 1:
-                    root["text"] = tokens[index + 1].content
-                elif token.type == "list_item_open":
-                    node = {"text": "", "children": []}
-                    stack[-1]["children"].append(node)
-                    stack.append(node)
+            outline = [node(title)]
+            open_nodes, heading = outline[:], False
+            for token in MarkdownIt("commonmark").parse(document.get("body", "")):
+                current = open_nodes[-1]
+                if token.type == "list_item_open":
+                    open_nodes.append(node(""))
+                    current["children"].append(open_nodes[-1])
                 elif token.type == "list_item_close":
-                    stack.pop()
-                elif token.type == "inline" and len(stack) > 1:
-                    stack[-1]["text"] = (stack[-1]["text"] + " " + token.content).strip()
-            outline = [root]
+                    open_nodes.pop()
+                elif token.type == "inline":
+                    if len(open_nodes) > 1:
+                        current["text"] = f"{current['text']} {token.content}".strip()
+                    elif heading:
+                        current["text"] = token.content
+                heading = token.type == "heading_open" and token.tag == "h1"
+
         def count(nodes):
-            return sum(1 + count(node.get("children", [])) for node in nodes)
-        return {**document["metadata"], "document_id": document["id"], "id": PurePosixPath(upload["path"]).stem,
-            "at": document["metadata"].get("at", document["metadata"].get("created", document.get("created_at", ""))), "nodes": count(outline),
-            "tree": outline[0] if len(outline) == 1 else {"text": document["metadata"].get("title", "Map"), "children": outline}}
+            return len(nodes) + sum(count(child.get("children", [])) for child in nodes)
+
+        return {**meta, "document_id": document["id"], "id": _stem(upload["path"]),
+                "at": meta.get("at", meta.get("created", document.get("created_at", ""))), "nodes": count(outline),
+                "tree": outline[0] if len(outline) == 1 else {"text": title, "children": outline}}
 
     @staticmethod
     def person_notes(document):
+        """The Notes section; without one the body less its Summary sections, except for a legacy person."""
         body = document.get("body", "")
         lines, tokens = body.splitlines(), MarkdownIt("commonmark").parse(body)
-        headings = [(token, tokens[index + 1].content) for index, token in enumerate(tokens) if token.type == "heading_open"]
+        headings = [(int(token.tag[1:]), text.content, *token.map) for token, text in zip(tokens, tokens[1:])
+                    if token.type == "heading_open"]
         summaries = []
-        for index, (heading, title) in enumerate(headings):
-            if heading.tag != "h2" or title not in {"Notes", "Summary"}:
+        for place, (level, title, start, below) in enumerate(headings, 1):
+            if level != 2 or title not in ("Notes", "Summary"):
                 continue
-            end = next((following.map[0] for following, _ in headings[index + 1:] if int(following.tag[1:]) <= 2), len(lines))
+            end = next((later[2] for later in headings[place:] if later[0] <= 2), len(lines))
             if title == "Notes":
-                return "\n".join(lines[heading.map[1]:end]).strip()
-            summaries.append((heading.map[0], end))
+                return "\n".join(lines[below:end]).strip()
+            summaries.append(slice(start, end))
         if document["metadata"].get("legacy_source"):
             return ""
-        for start, end in reversed(summaries):
-            del lines[start:end]
+        for section in reversed(summaries):
+            del lines[section]
         return "\n".join(lines).strip()
 
     def context_queue(self, context):
-        """The read-only ``context_queue`` object of the caller's namespace (the project, or Global when none is selected)."""
         from qorqut_context.integration.filing.queue_status import context_queue_summary
         with self.runtime.database.read() as uow:
             return context_queue_summary(uow.connection, context.project_id)
 
     def context_processes_view(self, context):
-        """The processes view: only the namespace's Context queue summary, read from the queue's own rows.
-
-        No count comes from generic job activity (a deferred Context job is not a model that is running), and no read initializes
-        Context or starts work. Missing queue composition is an explicit error from the summary, not an empty answer."""
         return {"context_queue": self.context_queue(context)}
 
     def global_context_get(self, request, context):
-        """``GET /api/root/context?view=processes``: the owner's read of Global-owned Context work (not a union of projects)."""
         checked_fields(dict(request.query_params), {"view"}, {"view"})
         if request.query_params["view"] != "processes":
-            raise DomainError("validation_error", "Only the processes view is available for Global Context")
+            raise invalid("Only the processes view is available for Global Context")
         if context.project_id is not None:
             raise DomainError("scope_required", "The Global Context process view is read without a selected project")
         with self.runtime.database.read() as uow:
             if context.principal_kind != "human" or not is_installation_owner(context, uow):
-                raise DomainError("forbidden", "Global Context process state is an owner view")
-        return JSONResponse(self.context_processes_view(context), headers={"Cache-Control": "no-store"})
+                raise forbidden("Global Context process state is an owner view")
+        return _json(self.context_processes_view(context))
 
     def context_view(self, context):
         documents = self.collection(context, "context_list")
-        nodes = {"": {"path": "", "slug": "", "children": []}}
-        items = [self.context_item(row) for row in documents if row["path"].startswith("context/")]
-        people = [{**item, "slug": PurePosixPath(item["path"]).stem, "name": item.get("name", item["title"]), "mentions": []}
-            for item in items if item["kind"] == "person"]
-        people_by_ref = {key: person for person in people for key in (person["document_id"], person["slug"])}
-        for item in sorted(items, key=lambda row: (len(PurePosixPath(row["path"]).parts), row["path"])):
-            if item["kind"] != "topic":
-                continue
-            path = str(PurePosixPath(item["path"]).parent)
-            node = {**item, "path": path, "slug": PurePosixPath(path).name, "children": [], "notes": [], "titles": {}, "paths": {},
-                "previews": {}, "summaries": {}, "also": {}, "people": {}, "from": {}, "meta": {}}
-            nodes[path] = node
-            nodes[""]["children"].append(node)
-        topics_by_ref = {key: node["path"] for node in nodes.values() if node.get("document_id")
-            for key in (node["document_id"], node["path"])}
-        for node in nodes[""]["children"]:
-            node["related_topics"] = [{key: value for key, value in child.items() if key != "related_topics"}
-                for child in nodes[""]["children"] if node["document_id"] in child.get("parent_ids", [])]
-        for item in items:
-            if item["kind"] != "note":
-                continue
-            related = {people_by_ref[key]["slug"]: people_by_ref[key] for key in item.get("people", []) if key in people_by_ref}
+        shelves = {kind: [] for kind in ("topic", "person", "note", "inbox", "dump", "map", "pillar")}
+        for document in documents:
+            if document["path"].startswith("context/"):
+                item = self.context_item(document)
+                shelves[item["kind"]].append(item)
+        people = [{**item, "slug": _stem(item["path"]), "name": item.get("name", item["title"]), "mentions": []}
+                  for item in shelves["person"]]
+        people_by_ref = {ref: person for person in people for ref in (person["document_id"], person["slug"])}
+        topics, by_path = [], {}
+        for item in sorted(shelves["topic"], key=lambda item: (len(PurePosixPath(item["path"]).parts), item["path"])):
+            folder = PurePosixPath(item["path"]).parent
+            topic = {**item, "path": str(folder), "slug": folder.name, "children": [], "notes": [], "titles": {}, "paths": {},
+                     "previews": {}, "summaries": {}, "also": {}, "people": {}, "from": {}, "meta": {}}
+            topics.append(topic)
+            by_path[topic["path"]] = topic
+        path_by_ref = {ref: path for path, topic in by_path.items() for ref in (topic["document_id"], path)}
+        # Copies, so that no topic holds itself; they share the lists the notes fill below.
+        copies = [{key: value for key, value in topic.items() if key != "related_topics"} for topic in topics]
+        for topic in topics:
+            topic["related_topics"] = [copy for copy in copies if topic["document_id"] in copy.get("parent_ids", [])]
+        for item in shelves["note"]:
+            name = item["document_id"]
+            mentioned = [people_by_ref[ref] for ref in item.get("people", []) if ref in people_by_ref]
+            related = {person["slug"]: person for person in mentioned}
             for person in related.values():
                 person["mentions"].append(item["path"])
-            name = item["document_id"]
-            related_topics = list(dict.fromkeys(topics_by_ref[key]
-                for key in [*item.get("also", []), *item.get("also_topic_ids", [])] if key in topics_by_ref))
-            for topic_id in item.get("topic_ids", []):
-                node = nodes.get(topics_by_ref.get(topic_id))
-                if not node: continue
-                node["notes"].append(name)
-                for key, value in (("titles", item["title"]), ("paths", item["path"]), ("previews", " ".join(item["text"].split())[:200]),
-                    ("summaries", item["summary"]), ("also", related_topics), ("people", list(related)),
-                    ("from", item.get("from", "")), ("meta", item)):
-                    node[key][name] = value
-        by_id = {document["id"]: document for document in documents}
+            also = [path_by_ref[ref] for ref in (*item.get("also", []), *item.get("also_topic_ids", [])) if ref in path_by_ref]
+            shown = {"titles": item["title"], "paths": item["path"], "previews": item["preview"], "summaries": item["summary"],
+                     "also": list(dict.fromkeys(also)), "people": list(related), "from": item.get("from", ""), "meta": item}
+            for ref in item.get("topic_ids", []):
+                if ref in path_by_ref:
+                    topic = by_path[path_by_ref[ref]]
+                    topic["notes"].append(name)
+                    for key, value in shown.items():
+                        topic[key][name] = value
+        by_id = _by_id(documents)
         maps = [self.map_view(document, by_id[document["metadata"]["upload_id"]]) for document in documents
-            if document["kind"] == "context_map" and document["metadata"].get("upload_id") in by_id]
+                if document["kind"] == "context_map" and document["metadata"].get("upload_id") in by_id]
         mapped = {item["id"] for item in maps}
-        result = {"tree": nodes[""], "pillars": [item["path"] for item in items if item["kind"] == "pillar"],
-            "inbox": [item for item in items if item["kind"] == "inbox"],
-            "dumps": [{**item, "map": item["id"] in mapped} for item in items if item["kind"] == "dump"], "maps": maps,
-            "people": people}
-        result["context_queue"] = self.context_queue(context)
-        result["graph"] = self.data(context, "context_graph_get", {})
-        return result
+        return {"tree": {"path": "", "slug": "", "children": topics}, "pillars": [item["path"] for item in shelves["pillar"]],
+                "inbox": shelves["inbox"], "dumps": [{**item, "map": item["id"] in mapped} for item in shelves["dump"]],
+                "maps": maps, "people": people, "context_queue": self.context_queue(context),
+                "graph": self.data(context, "context_graph_get", {})}
 
     def document_get(self, request, context, tail):
-        if tail == ["notes"]:
-            def produce():
-                tag = request.query_params.get("tag")
-                target = self.project_target(context, request.query_params.get("target_project_id"))
-                rows = self.collection(context, tail[0] + "_list", {**({"tag": tag} if tag else {}), **target})
-                # Without a limit the whole list is answered exactly as before; with one, the navigation's own page order
-                # and a cursor. Only the rows actually returned are turned into views (and given their submissions).
-                if "limit" not in request.query_params:
-                    with self.runtime.database.read() as uow:
-                        uploads = self.journal_uploads(rows, uow)
-                        return JSONResponse([self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in rows])
-                limit = integer_parameter(request.query_params["limit"], "limit", 1, self.NOTE_PAGE_LIMIT)
-                ordered = self.note_page_rows(rows, self.note_page_after(request.query_params.get("cursor")))
-                selected = ordered[:limit]
-                with self.runtime.database.read() as uow:
-                    uploads = self.journal_uploads(selected, uow)
-                    items = [self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in selected]
-                return JSONResponse({"items": items, "total": len(rows),
-                    "next_cursor": self.note_page_cursor(self.note_page_key(selected[-1])) if len(ordered) > limit else None})
-            # page_view()'s filing status reads the Context queue's rows (coarse, global-only context_queue) and `jobs` directly
-            # (coarse jobs_routines).
-            return revalidated(request, self.runtime.changes, {"documents", "jobs_routines", "context_queue"}, context.project_id, produce)
-        if len(tail) == 2 and tail[0] == "notes":
-            # One page in the same row shape as the list: the dashboard reads a page the loaded navigation pages do
-            # not hold (a remembered one). It is selected through the same authorized notes_list, so the project
-            # target is bound exactly as it is there, and a note outside this scope is simply not found.
-            def produce():
-                target = self.project_target(context, request.query_params.get("target_project_id"))
-                row = self.document_selector(context, tail[1], tail[0] + "_list", arguments=target)
-                with self.runtime.database.read() as uow:
-                    uploads = self.journal_uploads([row], uow)
-                    return JSONResponse(self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())))
-            return revalidated(request, self.runtime.changes, {"documents", "jobs_routines", "context_queue"}, context.project_id, produce)
-        if tail == ["assets"]:
-            groups = {"polished": [], "drafted": []}
-            for row in self.collection(context, "assets_list"):
-                meta = row["metadata"]
-                groups.setdefault(meta.get("group", PurePosixPath(row["path"]).parts[1]), []).append({**row, **meta})
-            return JSONResponse(groups)
-        if len(tail) >= 2 and tail[0] == "asset":
-            asset = self.document_selector(context, "/".join(tail[1:]), "assets_list")
-            asset = self.data(context, "assets_get", {"asset_id": asset["id"]})["asset"]
-            store = self.runtime.domains.documents.store
-            with self.runtime.database.read() as uow:
-                row = store.get(context, asset["id"], uow, kinds={"asset"})
-                data = store.read_bytes(row, uow)
-            media = asset["metadata"].get("media_type", "application/octet-stream")
-            inline = media in {"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "video/mp4", "video/webm", "audio/mpeg", "audio/ogg"}
-            return Response(data, media_type=media if inline else "application/octet-stream",
-                headers={"Content-Disposition": ("inline" if inline else "attachment") + "; filename=\"" + PurePosixPath(asset["path"]).name + "\"", "Cache-Control": "private, no-store"})
-        if tail == ["context"]:
-            def produce():
-                if request.query_params.get("view") == "graph":
-                    return JSONResponse({"graph_only": True, "graph": self.data(context, "context_graph_get", {})})
-                if request.query_params.get("view") == "processes":
-                    return JSONResponse(self.context_processes_view(context))
-                return JSONResponse(self.context_view(context))
-            # One declared kind set for all three ?view= variants: graph/default
-            # read context_list (documents) and the queue summary (coarse, global-only context_queue), processes/default read
-            # `jobs` directly (coarse jobs_routines); the query string is already part
-            # of the ETag's own identity, so the three variants never collide.
-            return revalidated(request, self.runtime.changes, {"documents", "jobs_routines", "context_queue"}, context.project_id, produce)
-        if tail == ["context", "file"]:
-            doc = self.document_selector(context, request.query_params.get("p", ""), "context_list", prefix="context")
-            return JSONResponse({"path": request.query_params["p"], "dir": "context", "text": doc["body"], "document_id": doc["id"], "revision": doc["revision"], "content_hash": doc["content_hash"],
-                "material": {key: doc[key] for key in ("material_type", "origin", "tags") if key in doc},
-                **({"filing": doc["filing"]} if "filing" in doc else {})})
-        if tail == ["context", "search"]:
-            query = request.query_params.get("q", "").strip()
-            docs = self.collection(context, "context_search", {"query": query}) if len(query) >= 2 else []
-            return JSONResponse({"q": query, "hits": [{**self.context_item(row), "snippet": row["body"][:180], "n": max(1, row["body"].casefold().count(query.casefold()))} for row in docs]})
-        if len(tail) == 3 and tail[:2] == ["context", "person"]:
-            doc = self.document_selector(context, tail[2], "context_people_list")
-            return JSONResponse({**self.context_item(doc), "slug": PurePosixPath(doc["path"]).stem, "body": doc["body"], "notes_text": self.person_notes(doc)})
-        if tail == ["context", "map"]:
-            upload = self.document_selector(context, request.query_params.get("id", ""), kinds={"context_upload", "context_dump"})
-            maps = self.collection(context, "context_maps_get", {"upload_id": upload["id"]})
-            documents = {row["id"]: row for row in self.collection(context, "context_list")}
-            identity = PurePosixPath(upload["path"]).stem
-            filed = upload["metadata"].get("result")
-            if not isinstance(filed, dict):
-                filed = {"notes": [row["id"] for row in documents.values() if row["kind"] == "context_note" and
-                    (row["metadata"].get("from") in {identity, upload["id"]} or any(
-                        ref.get("resource_type") == "documents" and ref.get("resource_id") == upload["id"] for ref in row.get("source_refs", [])))]}
-            notes = [self.context_item(documents[identity]) for identity in filed.get("notes", []) if identity in documents]
-            topics = sorted({str(PurePosixPath(documents[key]["path"]).parent).removeprefix("context/") for key in filed.get("topics", []) if key in documents}
-                | {str(PurePosixPath(note["path"]).parent) for note in notes})
-            person_refs = {key: row for row in documents.values() if row["kind"] == "context_person" for key in (row["id"], PurePosixPath(row["path"]).stem)}
-            people = {person_refs[key]["id"]: {"slug": PurePosixPath(person_refs[key]["path"]).stem, "name": person_refs[key]["metadata"].get("name", "")}
-                for key in [*filed.get("people", []), *(key for note in notes for key in note.get("people", []))] if key in person_refs}
-            current = None      # mapping is no longer a background job
-            identity = PurePosixPath(upload["path"]).stem
-            return JSONResponse({"id": identity, "document_id": upload["id"], "map": self.map_view(max(maps, key=lambda row: row["created_at"]), upload) if maps else None,
-                "trace": {"id": identity, "document_id": upload["id"], "where": "_dumps" if upload["kind"] == "context_dump" else "_inbox",
-                    "notes": notes, "topics": topics, "people": list(people.values()), "map": bool(maps)},
-                "mapping": bool(current and current["state"] in {"queued", "running", "applying", "waiting_signoff"}),
-                "error": (current.get("error_json") or {}).get("message", "") if current else ""})
-        raise DomainError("not_found", "Endpoint is not registered")
+        match tail:
+            case ["notes"]:
+                return _watched(self, request, context, DOCUMENT_KINDS, lambda: _notes(self, request, context))
+            case ["notes", selector]:
+                return _watched(self, request, context, DOCUMENT_KINDS, lambda: _note(self, request, context, selector))
+            case ["assets"]:
+                return _assets(self, context)
+            case ["asset", _, *_]:
+                return _asset(self, context, "/".join(tail[1:]))
+            case ["context"]:
+                def produce():
+                    view = request.query_params.get("view")
+                    if view == "graph":
+                        return JSONResponse({"graph_only": True, "graph": self.data(context, "context_graph_get", {})})
+                    return JSONResponse(self.context_processes_view(context) if view == "processes" else self.context_view(context))
+                return _watched(self, request, context, DOCUMENT_KINDS, produce)
+            case ["context", "file"]:
+                return _context_file(self, request, context)
+            case ["context", "search"]:
+                return _context_search(self, request, context)
+            case ["context", "map"]:
+                return _context_map(self, request, context)
+            case ["context", "person", selector]:
+                person = self.document_selector(context, selector, "context_people_list")
+                return JSONResponse({**self.context_item(person), "slug": _stem(person["path"]), "body": person["body"],
+                                     "notes_text": self.person_notes(person)})
+        raise not_found(UNKNOWN_ENDPOINT)
 
     @staticmethod
     def context_upload_args(body):
-        """The context_upload field mapping shared by the project and Global routes."""
         checked_fields(body, {"text", "notes", "topic", "task_ids", "transcript"} | OPTIONS, {"text"})
-        args = {"body": body["text"], "title": body.get("topic") or body.get("notes") or "Context upload",
-                "source": "dashboard", "task_ids": body.get("task_ids", [])}
-        if "transcript" in body:
-            args["transcript"] = body["transcript"]
-        return args
+        arguments = {"body": body["text"], "title": body.get("topic") or body.get("notes") or "Context upload",
+                     "source": "dashboard", "task_ids": body.get("task_ids", [])}
+        return {**arguments, "transcript": body["transcript"]} if "transcript" in body else arguments
 
     @staticmethod
     def context_upload_response(result):
-        """The shared 202 shape for both context_upload routes; other statuses pass through unchanged."""
         if result.status != "accepted":
             return response(result)
         document = plain(result.data["document"])
-        return JSONResponse({**result.to_dict(), "ok": True, "id": PurePosixPath(document["path"]).stem,
-            "document_id": document["id"], "path": document["path"].removeprefix("context/")}, status_code=202)
+        return JSONResponse({**result.to_dict(), "ok": True, "id": _stem(document["path"]), "document_id": document["id"],
+                             "path": document["path"].removeprefix("context/")}, 202)
 
     def document_post(self, context, tail, body):
-        if tail[:1] == ["notes"]:
-            domain = tail[0]
-            checked_fields(body, {"title", "content", "pinned", "date", "statuses", "ordubashy_visible", "expected_content_hash", "task_ids", "tags",
-                                  "target_project_id"} | OPTIONS)
-            target = self.project_target(context, body.get("target_project_id"))
-            if len(tail) == 1:
-                args = {"title": body.get("title") or "Daily", "body": body.get("content", "")}
-                args.update({key: body[key] for key in ("pinned", "date", "task_ids", "tags") if key in body})
-                args.update(target)
-                operation, revision = domain + "_create", None
-            else:
-                # The list leaves archived notes out, so the one to bring back is read by its id, with the same access rules.
-                restore = tail[2:] == ["restore"]
-                doc = (self.data(context, domain + "_get", {"document_id": tail[1]})["document"] if restore
-                       else self.document_selector(context, tail[1], domain + "_list", arguments=target))
-                revision = doc["revision"]
-                args = {"document_id": doc["id"], "expected_content_hash": body.get("expected_content_hash", doc["content_hash"]),
-                        **(target if doc["kind"] == "project_owned_note" else {})}
-                if len(tail) == 2:
-                    operation = domain + "_update"
-                    if "content" in body:
-                        args["body"] = body["content"]
-                    args["metadata"] = {key: body[key] for key in ("title", "pinned", "tags", "statuses", "ordubashy_visible") if key in body}
-                elif restore:
-                    operation, args["restore"] = domain + "_delete", True
-                elif len(tail) == 3 and tail[2] in {"delete", "upload"}:
-                    operation = ("journal_upload_to_filer" if context.project_id is None and tail[2] == "upload"
-                                 else domain + "_" + tail[2])
-                else:
-                    raise DomainError("not_found", "Document action is not registered")
-            if "task_ids" in body and operation == "notes_upload":
-                args["task_ids"] = body["task_ids"]
-            elif "task_ids" in body and operation != "notes_create":
-                raise DomainError("validation_error", "Use relationship operations to change associations on an existing note")
-            result = self.invoke(context, operation, args, self.options(body, revision=revision))
-            if result.status != "ok":
-                return response(result)
-            result_data = plain(result.data)
-            if result_data.get("document"):
-                doc = self.data(context, domain + "_get", {"document_id": result_data["document"]["id"]})["document"]
-                return JSONResponse(self.page_view(doc, context=context))
-            return JSONResponse({"ok": True, **result_data})
-        if len(tail) == 2 and tail[0] == "context":
-            action, revision = tail[1], None
-            if action == "upload":
-                operation, args = "context_upload", self.context_upload_args(body)
-            elif action == "save":
-                checked_fields(body, {"path", "text", "expected_content_hash"} | OPTIONS, {"path", "text"})
-                doc = self.document_selector(context, body["path"], prefix="context")
-                operation, args, revision = "context_document_update", {"document_id": doc["id"], "body": body["text"], "expected_content_hash": body.get("expected_content_hash", doc["content_hash"])}, doc["revision"]
-            elif action == "retry":
-                checked_fields(body, {"id"} | OPTIONS, {"id"})
-                doc = self.document_selector(context, body["id"], kinds={"context_upload", "context_dump"})
-                operation, args, revision = "context_retry", {"upload_id": doc["id"]}, doc["revision"]
-            else:
-                raise DomainError("not_found", "Context action is not registered")
-            result = self.invoke(context, operation, args, self.options(body, revision=revision))
-            if action == "upload":
-                return self.context_upload_response(result)
-            if result.status != "ok":
-                return response(result)
-            data = plain(result.data)
-            return JSONResponse({"ok": True, **data, "id": (data.get("document") or {}).get("id", args.get("upload_id", args.get("document_id")))})
-        if len(tail) == 3 and tail[0] == "log" and tail[2] == "labels":
-            checked_fields(body, {"add", "remove"} | OPTIONS)
-            current = self.data(context, "actions_get", {"action_id": tail[1]})["action"]
-            removed = {label.casefold() for label in body.get("remove", [])}
-            kept = [label for label in current["tags"] if label.casefold() not in removed]
-            tags = kept + [label for label in body.get("add", []) if label.casefold() not in {kept_label.casefold() for kept_label in kept}]
-            return response(self.invoke(context, "actions_correct", {"action_id": tail[1], "tags": tags}, self.options(body, revision=current.get("revision"))))
-        raise DomainError("not_found", "Endpoint is not registered")
+        match tail:
+            case ["notes", *rest]:
+                return _write_note(self, context, rest, body)
+            case ["context", action]:
+                return _write_context(self, context, action, body)
+            case ["log", action_id, "labels"]:
+                return _label_action(self, context, action_id, body)
+        raise not_found(UNKNOWN_ENDPOINT)
 
     async def asset_upload(self, request, context):
         from qorqut_operations.assets.operations import MAX_BYTES
-        check_body_length(request, MAX_BYTES + 65536)
-        content_type = request.headers.get("content-type", "")
+        limit, content_type = MAX_BYTES + 65536, request.headers.get("content-type", "")
+        check_body_length(request, limit)
         if not content_type.lower().startswith("multipart/form-data;"):
             raise DomainError("invalid_request", "Asset upload requires multipart/form-data")
         body = bytearray()
         async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > MAX_BYTES + 65536:
+            body += chunk
+            if len(body) > limit:
                 raise DomainError("payload_too_large", "Asset exceeds the upload size limit")
-        message = BytesParser(policy=email_policy.default).parsebytes(("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode() + body)
-        if not message.is_multipart() or message.defects:
-            raise DomainError("invalid_request", "Malformed multipart upload")
-        fields, file = {}, None
-        for part in message.iter_parts():
-            name = part.get_param("name", header="content-disposition")
-            payload = part.get_payload(decode=True)
-            if part.get_content_disposition() != "form-data" or payload is None or part.defects:
-                raise DomainError("invalid_request", "Malformed multipart field")
-            if name == "file" and file is None and part.get_filename():
-                file = {"filename": part.get_filename(), "content_b64": base64.b64encode(payload).decode(), "media_type": part.get_content_type()}
-            elif name in {"group", "topic", "notes", "batch", "task_ids"} and name not in fields and len(payload) <= (16384 if name == "task_ids" else 4096):
-                try:
-                    fields[name] = json.loads(payload) if name == "task_ids" else payload.decode("utf-8")
-                except (UnicodeError, ValueError):
-                    raise DomainError("invalid_request", "Upload metadata must be UTF-8") from None
-            else:
-                raise DomainError("invalid_request", "Unknown or repeated upload field")
-        if file is None:
-            raise DomainError("invalid_request", "One asset file is required")
-        fields = {key: value for key, value in fields.items() if value}
-        result = await anyio.to_thread.run_sync(lambda: self.invoke(context, "assets_upload", {**fields, **file}, self.options({})))
-        if result.status != "ok":
-            return response(result)
-        asset = plain(result.data)["asset"]
-        return JSONResponse({"ok": True, **asset, **asset.get("metadata", {})})
+        fields, file = _multipart_asset(content_type, body)
+        result = await in_worker(lambda: self.invoke(context, "assets_upload", {**fields, **file}, self.options({})))
+        return _done(result, lambda data: {**_ok(data["asset"]), **data["asset"].get("metadata", {})})
 
     @staticmethod
     def log_view(row):
-        """The dashboard's log entry over an Action view: the Action's one text is the summary, its tags the labels."""
-        occurred = row["occurred"]
-        instant = occurred.get("instant") or occurred.get("date") or ""
+        when, text = row["occurred"], row["text"]
+        instant = when.get("instant") or when.get("date") or ""
         actor = (row.get("performed_by") or row.get("recorded_by") or {}).get("id", "")
-        return {**row, "id": row["action_id"], "detail": "" if row["text"] == row["summary"] else row["text"], "labels": row["tags"],
-            "occurred_at": instant, "occurred_date": occurred.get("date"), "ts": instant, "refs_json": row["refs"],
-            "occurred_hour": occurred.get("hour"), "time_precision": occurred.get("precision"), "time_zone": occurred.get("time_zone"),
-            "refs": row["refs"], "actor_id": actor, "actor": actor}
+        return {**row, "id": row["action_id"], "detail": "" if text == row["summary"] else text, "labels": row["tags"],
+                "occurred_at": instant, "occurred_date": when.get("date"), "ts": instant, "refs_json": row["refs"],
+                "occurred_hour": when.get("hour"), "time_precision": when.get("precision"),
+                "time_zone": when.get("time_zone"), "refs": row["refs"], "actor_id": actor, "actor": actor}
 
     def select_project(self, context, selector):
+        """The caller's context for reviewing the project with this id or slug."""
         if not isinstance(selector, str) or not selector:
             raise DomainError("scope_required", "Select an explicit review project")
         with self.runtime.database.read() as uow:
             row = uow.connection.execute("SELECT id FROM projects WHERE id=? OR slug=?", (selector, selector)).fetchone()
             if row is None or row["id"] not in context.allowed_project_ids:
-                raise DomainError("not_found", "Selected project is not available to this principal")
+                raise not_found("Selected project is not available to this principal")
             return self.runtime.policy.context_for(context.principal_id, project_id=row["id"], review_project_id=row["id"], uow=uow)
 
     def routine_view(self, context, row):
-        """One script schedule as the dashboard's routine row: the program view over the schedule's own timing and status."""
-        scope = "global" if row["scope"] == "global" else "project"
-        next_at = row.get("next_at") if row["status"] == "active" else None
-        if row["status"] == "active" and not next_at and row.get("schedule"):
-            slots = self.data(context, "schedules_preview", {"when": {"kind": "cron", "cron": row["schedule"],
-                "timezone": row["timezone"]}})["slots"]
-            next_at = slots[0]["utc"] if slots else None
-        return {**row, "scope": scope, "key": row["namespace"] + "/" + row["id"],
-            "location": "global" if scope == "global" else "project:" + context.project_id,
-            "review_scope": {"kind": "global"} if scope == "global" else {"kind": "project", "project_id": context.project_id}, "when": row["schedule"], "tz": row["timezone"], "zone": row["timezone"],
-            "next": next_at, "timeout": row["timeout_seconds"],
-            "why": row.get("why", ""), "run": [row["program"]], "commit": []}
+        cron, zone, due = row["schedule"], row["timezone"], None
+        if row["status"] == "active":
+            due = row.get("next_at")
+            if not due and cron:
+                slots = _slots(self, context, cron, zone)
+                due = slots[0]["utc"] if slots else None
+        if row["scope"] == "global":
+            scope, location, review = "global", "global", {"kind": "global"}
+        else:
+            project_id = context.project_id
+            scope, location, review = "project", "project:" + project_id, {"kind": "project", "project_id": project_id}
+        return {**row, "scope": scope, "key": f"{row['namespace']}/{row['id']}", "location": location, "review_scope": review,
+                "when": cron, "tz": zone, "zone": zone, "next": due, "timeout": row["timeout_seconds"],
+                "why": row.get("why", ""), "run": [row["program"]], "commit": []}
 
     def script_rows(self, context, *, global_scope):
-        """The script schedules the dashboard lists (ended ones are not shown), as old-shaped routine rows."""
-        def listed(ctx, scope):
-            found = self.collection(ctx, "schedules_list", {"kind": "script"}, key="schedules")
-            return [item["routine"] for item in found if item.get("routine") and item["status"] != "ended" and item["scope"] == scope]
+        """The routines of the script schedules that have not ended."""
+        def listed(place, scope):
+            schedules = self.collection(place, "schedules_list", {"kind": "script"}, key="schedules")
+            return [row["routine"] for row in schedules
+                    if row.get("routine") and row["status"] != "ended" and row["scope"] == scope]
         if global_scope:
             return listed(context, "global")
-        rows = listed(context, "project")
-        if "manage_global_routines" in context.global_capabilities:
-            rows.extend(listed(replace(context, project_id=None, review_project_id=None), "global"))
-        return rows
-
-    run_view = staticmethod(run_view)
-
-    @staticmethod
-    def _routine_context(uow):
-        projects = {row["id"]: row["slug"] for row in uow.connection.execute("SELECT id,slug FROM projects")}
-        definitions = {(row["namespace"], row["id"]): {"name": row["name"], "timezone": row["timezone"]}
-            for row in uow.connection.execute("SELECT r.namespace,r.id,r.name,json_extract(s.when_json,'$.timezone') AS timezone "
-                                              "FROM routines r LEFT JOIN schedules s ON s.id=r.id")}
-        return projects, definitions
+        return listed(context, "project") + (listed(_global(context), "global") if _manages_global(context) else [])
 
     def routine_history(self, context, *, limit=50, global_scope=False, routine_id=None, hourly=False):
-        args = {"schedule_id": routine_id} if routine_id else {}
-        args.update(runs=True, view="hourly" if hourly else "recent", limit=limit or 200)
-        records = [] if global_scope else self.data(context, "schedules_history", args)["runs"]
-        if global_scope or "manage_global_routines" in context.global_capabilities:
-            records.extend(self.data(context, "schedules_history", {**args, "scope": "global"})["runs"])
-        # A project history read may contain this project's global executions.
-        # Global aggregation requires the explicit capability above; never label
-        # a partial project-only cost as the total for a global routine.
-        if not global_scope and "manage_global_routines" not in context.global_capabilities:
-            records = [row for row in records if row["namespace"] != "global"]
+        arguments = {"schedule_id": routine_id} if routine_id else {}
+        arguments |= {"runs": True, "view": "hourly" if hourly else "recent", "limit": limit or 200}
+        rows = [] if global_scope else self.data(context, "schedules_history", arguments)["runs"]
+        if global_scope or _manages_global(context):
+            rows += self.data(context, "schedules_history", {**arguments, "scope": "global"})["runs"]
+        else:
+            # A project's history may hold its share of a global routine, which would pass for the whole cost.
+            rows = [row for row in rows if row["namespace"] != "global"]
         if hourly:
-            return records
+            return rows
         with self.runtime.database.read() as uow:
-            projects, definitions = self._routine_context(uow)
-        return recent_runs(records, limit=limit, projects=projects, definitions=definitions)
+            projects, definitions = _routine_names(uow)
+        return recent_runs(rows, limit=limit, projects=projects, definitions=definitions)
 
     def live_routine_failures(self, context, now):
-        """Failed-routine groups from the last 24h, without routine_history()'s
-        exhaustive scan: an index-backed time window, queried directly for
-        state='failed' rows only (not decoded and discarded like every other
-        state in the window would be), fed through the same recent_runs()
-        grouping the Routines page itself uses so identities match and
-        js/routines.js's rtFailureToasts never double-toasts. A project row
-        groups singly and a global row's group key needs no sibling row, so
-        both group identity and the group's "failed" state are already fully
-        determined by the failed row alone -- filtering to it here changes
-        neither.
-        """
+        """The failed groups of the last 24 hours, with the identities ``routine_history`` gives them."""
         since = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        queries = [("project_id IS ? AND namespace!='global'", (context.project_id, since))]
+        if _manages_global(context):
+            queries.append(("namespace='global'", (since,)))
         with self.runtime.database.read() as uow:
-            rows = [decode_row(row) for row in uow.connection.execute(
-                "SELECT * FROM routine_runs WHERE project_id IS ? AND namespace!='global' AND started_at>=? AND state='failed'",
-                (context.project_id, since))]
-            if "manage_global_routines" in context.global_capabilities:
-                rows.extend(decode_row(row) for row in uow.connection.execute(
-                    "SELECT * FROM routine_runs WHERE namespace='global' AND started_at>=? AND state='failed'", (since,)))
-            projects, definitions = self._routine_context(uow)
+            rows = [decode_row(row) for scope, values in queries for row in uow.connection.execute(
+                f"SELECT * FROM routine_runs WHERE {scope} AND started_at>=? AND state='failed'", values)]
+            projects, definitions = _routine_names(uow)
         return recent_runs(rows, limit=None, projects=projects, definitions=definitions)
 
     def live_platform_signoffs(self, context, since):
-        """Pending platform_action signoffs, always, plus -- once the client has
-        a cursor from a prior call -- rows that changed since then, any state,
-        so a pending-to-applied/rejected transition still reaches the client.
+        """``(rows, cursor)``: every pending platform action and, after a cursor, whatever changed since, in any state.
 
-        The pending set and the change stream are deliberately two different
-        filter sets, not one shared no-"states" browse the way this used to
-        work: SignoffService._list_operation's updated_cursor is bound to the
-        exact filter set it was minted under and rejects any other set on
-        redemption, so a cursor minted under {"states": ["pending"]} can never
-        be redeemed by a no-"states" updated_after call or vice versa. The
-        pending half is therefore its own bounded {"states": ["pending"]} call
-        -- cheap, since it only ever reads and enriches actually-pending rows,
-        never the resolved remainder of a project's full signoff history.
-        The change-stream half keeps the old no-"states" filter set for its
-        whole life so a pending-to-resolved transition is still visible to it:
-        with no prior cursor, mint one with a throwaway limit:1 call (only
-        updated_cursor is used, not its items); once minted, redeem it with
-        updated_after exactly as before. Cost per call is pending rows plus
-        changed rows only, never a full browse page of mostly-resolved rows.
-        """
-        args = {"category": "platform_action", "states": ["pending"], "limit": 100}
-        pending = []
+        A cursor is bound to the filter it came from, so the two reads cannot share one."""
+        def read(**filters):
+            return self.data(context, "signoffs_list", {"category": "platform_action", **filters})
+
+        rows, position = [], {}
         for _ in range(100):
-            page = self.data(context, "signoffs_list", args)
-            pending.extend(page["items"])
+            page = read(states=["pending"], limit=100, **position)
+            rows += page["items"]
             if not page.get("has_more"):
                 break
-            args = {**args, "cursor": page["next_cursor"]}
+            position = {"cursor": page["next_cursor"]}
         else:
             raise DomainError("collection_too_large", "Use the paginated signoffs endpoint for this project")
-        merged = {row["id"]: row for row in pending}
+        changed = read(updated_after=since, limit=100) if since else read(limit=1)
         if since:
-            changed = self.data(context, "signoffs_list", {"category": "platform_action", "updated_after": since, "limit": 100})
-            cursor = changed["updated_cursor"]
-            for row in changed["items"]:
-                merged[row["id"]] = row
-        else:
-            seed = self.data(context, "signoffs_list", {"category": "platform_action", "limit": 1})
-            cursor = seed["updated_cursor"]
-        return list(merged.values()), cursor
+            rows += changed["items"]
+        return list(_by_id(rows).values()), changed["updated_cursor"]
 
     def routine_processes_view(self, context, *, global_scope):
-        """current/queued/invalid only, straight from BackgroundService.status():
-        no schedules_list, no routine_history(), no schedule previews. Root asks
-        for the global-scoped job pool (project_id=None); a project asks for
-        its own. Unlike routine_status(), status() is not routine-linked-jobs-
-        only -- current/recent can be any job kind for that scope -- which is
-        why this is a distinct view rather than a trimmed routine_status().
-        """
         if not self.background:
-            return {"current": None, "queued": 0, "invalid": [], "error": "Background service is not attached"}
+            return {"current": None, "queued": 0, "invalid": [], "error": NO_BACKGROUND}
         status = self.background.status(None if global_scope else context.project_id)
         return {key: status[key] for key in ("current", "running", "queues", "queued", "invalid")}
 
     def routine_get(self, request, context, tail, *, global_scope=False):
-        scope = {"scope": "global"} if global_scope else {}
-        if not tail:
-            if request.query_params.get("view") == "processes":
-                return revalidated(request, self.runtime.changes, {"jobs_routines"}, context.project_id,
-                    lambda: JSONResponse(self.routine_processes_view(context, global_scope=global_scope)))
-            rows = self.script_rows(context, global_scope=global_scope)
-            status = self.background.routine_status(context) if self.background else {"current": None, "queued": [], "invalid": [], "error": "Background service is not attached"}
-            current = status["current"]
-            programs = [{key: value for key, value in program.definition.items() if key in {"id", "version", "input_schema", "scope_kinds", "timeout_seconds", "unavailable_reason"}}
-                for program in self.background.programs] if self.background else []
-            return JSONResponse({"enabled": self.background is not None, "routines": [self.routine_view(context, row) for row in rows],
-                "current": current, "queued": status["queued"], "error": status["error"],
-                "root": "manage_global_routines" in context.global_capabilities, "invalid": status["invalid"], "programs": programs,
-                "hourly": hourly_runs(self.routine_history(context, global_scope=global_scope, hourly=True))})
-        if tail == ["next"]:
-            args = {**scope, "schedule": request.query_params.get("when", request.query_params.get("schedule", "")),
-                "timezone": request.query_params.get("tz") or request.query_params.get("timezone") or "UTC"}
-            return JSONResponse({"next": self.data(context, "schedules_preview", {"when": {"kind": "cron", "cron": args["schedule"],
-                "timezone": args["timezone"]}})["slots"]})
-        if tail == ["runs"] or len(tail) == 2 and tail[1] == "runs":
-            limit = integer_parameter(request.query_params.get("n", "50"), "Run limit", 1, 200)
-            return JSONResponse(self.routine_history(context, limit=limit, global_scope=global_scope,
-                routine_id=tail[0] if len(tail) == 2 else None))
-        if len(tail) == 1:
-            found = self.data(context, "schedules_get", {"schedule_id": tail[0]})["schedule"]
-            if found["kind"] != "script" or not found.get("routine"):
-                raise DomainError("not_found", "Routine does not exist in this scope")
-            return JSONResponse({"routine": found["routine"]})
-        raise DomainError("not_found", "Routine endpoint is not registered")
+        match tail:
+            case [] if request.query_params.get("view") == "processes":
+                return _watched(self, request, context, {"jobs_routines"}, lambda: JSONResponse(
+                    self.routine_processes_view(context, global_scope=global_scope)))
+            case []:
+                rows, background = self.script_rows(context, global_scope=global_scope), self.background
+                status = (background.routine_status(context) if background
+                          else {"current": None, "queued": [], "invalid": [], "error": NO_BACKGROUND})
+                programs = [{key: value for key, value in program.definition.items() if key in PROGRAM_FIELDS}
+                            for program in (background.programs if background else ())]
+                return JSONResponse({
+                    "enabled": background is not None, "routines": [self.routine_view(context, row) for row in rows],
+                    "current": status["current"], "queued": status["queued"], "error": status["error"],
+                    "root": _manages_global(context), "invalid": status["invalid"], "programs": programs,
+                    "hourly": hourly_runs(self.routine_history(context, global_scope=global_scope, hourly=True))})
+            case ["next"]:
+                query = request.query_params
+                cron = query.get("when", query.get("schedule", ""))
+                return JSONResponse({"next": _slots(self, context, cron, query.get("tz") or query.get("timezone") or "UTC")})
+            case ["runs"] | [_, "runs"]:
+                limit = integer_parameter(request.query_params.get("n", "50"), "Run limit", 1, 200)
+                return JSONResponse(self.routine_history(context, limit=limit, global_scope=global_scope,
+                                                         routine_id=tail[0] if len(tail) == 2 else None))
+            case [schedule_id]:
+                schedule = self.data(context, "schedules_get", {"schedule_id": schedule_id})["schedule"]
+                if schedule["kind"] != "script" or not schedule.get("routine"):
+                    raise not_found("Routine does not exist in this scope")
+                return JSONResponse({"routine": schedule["routine"]})
+        raise not_found("Routine endpoint is not registered")
 
     def routine_refused(self):
-        """The dashboard only reads routines (script schedules): they are created, changed, paused, run and stopped through the
-        ``schedules_*`` tools, so no route here writes them."""
-        raise DomainError("not_found", "Routines are read-only here; Ordubashy and the owner manage them as script schedules")
+        raise not_found("Routines are read-only here; Ordubashy and the owner manage them as script schedules")
 
     def background_global(self, request, context, parts, body):
+        """The routines, filer and bridge of Global or of the review project the request names."""
         if self.background is None:
-            raise DomainError("operation_unavailable", "Background service is not attached")
-        location = body.get("location", "")
+            raise DomainError("operation_unavailable", NO_BACKGROUND)
+        query, location = request.query_params, body.get("location", "")
         if not isinstance(location, str):
-            raise DomainError("validation_error", "Routine location must be a string")
-        global_scope = parts[:2] == ["root", "routines"] or location == "global" or location.startswith("global:")
-        if global_scope:
-            if any(key in body or key in request.query_params for key in ("review_project_id", "project")) or location.startswith("global:"):
-                raise DomainError("validation_error", "Global routines no longer accept a review project; use the Global workspace")
-            context = replace(context, project_id=None, review_project_id=None)
-        selector = body.get("review_project_id") or request.query_params.get("review_project_id") or request.query_params.get("project")
-        if location.startswith(("project:", "global:")):
-            selected = location.split(":", 1)[1]
-            if selector and selector != selected:
-                raise DomainError("validation_error", "Routine location and review project disagree")
-            selector = selected
-        if not global_scope:
+            raise invalid("Routine location must be a string")
+        root = parts[:2] == ["root", "routines"]
+        place, _, named = location.partition(":")
+        if root or place == "global":
+            if location.startswith("global:") or any(key in given for key in ("review_project_id", "project")
+                                                     for given in (body, query)):
+                raise invalid("Global routines no longer accept a review project; use the Global workspace")
+            context = _global(context)
+        else:
+            selector = body.get("review_project_id") or query.get("review_project_id") or query.get("project")
+            if location.startswith("project:"):
+                if selector and selector != named:
+                    raise invalid("Routine location and review project disagree")
+                selector = named
             context = self.select_project(context, selector)
-        if parts[:2] == ["root", "routines"]:
-            if "manage_global_routines" not in context.global_capabilities:
-                raise DomainError("forbidden", "Global routines require the registered global capability")
-            return self.routine_get(request, context, parts[2:], global_scope=True) if request.method == "GET" else self.routine_refused()
+        if root:
+            if not _manages_global(context):
+                raise forbidden("Global routines require the registered global capability")
+            if request.method != "GET":
+                return self.routine_refused()
+            return self.routine_get(request, context, parts[2:], global_scope=True)
         if parts[:1] == ["routines"] and request.method == "POST":
             self.routine_refused()
-        if parts == ["routines", "costs"] and request.method == "GET":
-            args = {}
-            if request.query_params.get("days"):
-                days = integer_parameter(request.query_params["days"], "Cost interval", 1, 3660)
-                args["since"] = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-            elif request.query_params.get("since"):
-                args["since"] = request.query_params["since"]
-            return JSONResponse(self.data(context, "schedules_script_costs", args))
-        if parts == ["routines"] and request.method == "GET":
-            return self.routine_get(request, context, [])
-        if parts in (["filer"], ["bridge", "status"]) and request.method == "GET":
-            status = self.background.status(context.project_id)
-            kinds = {"context.file"} if parts == ["filer"] else {"platform.dispatch", "platform.reconcile", "platform.cancel"}
-            status["recent"] = [row for row in status["recent"] if row["kind"] in kinds]
-            if status["current"] and status["current"]["kind"] not in kinds:
-                status["current"] = None
-            status["queued"] = sum(row["state"] == "queued" for row in status["recent"])
-            return JSONResponse(status)
-        raise DomainError("not_found", "Background endpoint is not registered")
+        match [request.method, *parts]:
+            case ["GET", "routines", "costs"]:
+                since = query.get("since")
+                if query.get("days"):
+                    days = integer_parameter(query["days"], "Cost interval", 1, 3660)
+                    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+                return JSONResponse(self.data(context, "schedules_script_costs", {"since": since} if since else {}))
+            case ["GET", "routines"]:
+                return self.routine_get(request, context, [])
+            case ["GET", "filer"]:
+                kinds = {"context.file"}
+            case ["GET", "bridge", "status"]:
+                kinds = {"platform.dispatch", "platform.reconcile", "platform.cancel"}
+            case _:
+                raise not_found("Background endpoint is not registered")
+        status = self.background.status(context.project_id)
+        status["recent"] = [row for row in status["recent"] if row["kind"] in kinds]
+        if status["current"] and status["current"]["kind"] not in kinds:
+            status["current"] = None
+        status["queued"] = sum(row["state"] == "queued" for row in status["recent"])
+        return JSONResponse(status)

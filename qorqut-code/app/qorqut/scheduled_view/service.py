@@ -1,253 +1,157 @@
-"""Grouping and assembly for the read-only Scheduled view."""
-
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .broadcasts import read_broadcasts
+from .broadcasts import read_broadcasts, read_reminders
 from .common import (
-    ENDED_WINDOW,
-    HISTORY_LIMIT,
-    UPCOMING_WINDOW,
-    load_principals,
-    load_projects,
-    operational_timezone_name,
-    parse_utc,
-    stamp_utc,
-)
-from .reminders import read_reminders
-from .routines import read_routines
+    ENDED_WINDOW, HISTORY_LIMIT, UPCOMING_WINDOW, load_principals, load_projects, operational_timezone_name,
+    parse_utc, stamp_utc)
+from .routines import read_routines, read_system
 from .sends import read_sends
-from .system import read_system
-from .tasks import read_tasks
-from .workflows import read_workflows
+from .workflows import read_tasks, read_workflows
 
 
-def _in_upcoming(next_dt: datetime | None, now: datetime) -> bool:
-    return next_dt is not None and next_dt <= now + UPCOMING_WINDOW
+def _seconds(value, missing=float('inf')):
+    moment = parse_utc(value)
+    return missing if moment is None else moment.timestamp()
 
 
-def _in_later(next_dt: datetime | None, now: datetime) -> bool:
-    return next_dt is not None and next_dt > now + UPCOMING_WINDOW
+def _ordered(entries, first):
+    return sorted(entries, key=lambda entry: (first(entry), entry.get('kind', ''), entry.get('id', '')))
 
 
-def _in_ended(ended_dt: datetime | None, now: datetime) -> bool:
-    return ended_dt is not None and ended_dt >= now - ENDED_WINDOW
+def _facets(groups):
+    agents, projects, kinds = {}, {}, set()
+    for entry in (entry for entries in groups.values() for entry in entries):
+        if entry.get('kind'):
+            kinds.add(entry['kind'])
+        for who in entry.get('who') or []:
+            if who.get('id') and who.get('name'):
+                agents[who['id']] = who['name']
+        project = entry.get('project')
+        if project and project.get('id'):
+            identity = project['id']
+            projects[identity] = {'id': identity, 'slug': project.get('slug') or identity,
+                                  'name': project.get('name') or identity}
+
+    def by_name(values):
+        return sorted(values, key=lambda value: value['name'].lower())
+
+    return {'agents': by_name({'id': key, 'name': name} for key, name in agents.items()),
+            'projects': by_name(projects.values()), 'kinds': sorted(kinds)}
 
 
-def _sort_by_next_at(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def key(item: dict[str, Any]):
-        dt = parse_utc(item.get("next_at"))
-        return (dt.timestamp() if dt is not None else float("inf"), item.get("kind", ""), item.get("id", ""))
-
-    return sorted(items, key=key)
-
-
-def _sort_due_now(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def key(item: dict[str, Any]):
-        raw = item.get("when_raw") or {}
-        dt = parse_utc(raw.get("due_at") or item.get("next_at"))
-        return (dt.timestamp() if dt is not None else float("inf"), item.get("kind", ""), item.get("id", ""))
-
-    return sorted(items, key=key)
-
-
-def _sort_by_ended_at(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    def key(item: dict[str, Any]):
-        dt = parse_utc(item.get("ended_at"))
-        return (-(dt.timestamp() if dt is not None else 0.0), item.get("kind", ""), item.get("id", ""))
-
-    return sorted(items, key=key)
-
-
-def _collect_facets(groups: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, str]]]:
-    agents: dict[str, str] = {}
-    projects: dict[str, dict[str, str]] = {}
-    kinds: set[str] = set()
-    for entries in groups.values():
-        for entry in entries:
-            kind = entry.get("kind")
-            if kind:
-                kinds.add(kind)
-            for who in entry.get("who") or []:
-                if who.get("id") and who.get("name"):
-                    agents[who["id"]] = who["name"]
-            proj = entry.get("project")
-            if proj and proj.get("id"):
-                projects[proj["id"]] = {"id": proj["id"], "slug": proj.get("slug") or proj["id"], "name": proj.get("name") or proj["id"]}
-    return {
-        "agents": sorted(({"id": k, "name": v} for k, v in agents.items()), key=lambda x: x["name"].lower()),
-        "projects": sorted(projects.values(), key=lambda x: x["name"].lower()),
-        "kinds": sorted(kinds),
-    }
-
-
-def build_scheduled_view(
-    uow,
-    *,
-    now: datetime | None = None,
-    operational_timezone: str | None = None,
-    runtime_directory: Path | str | None = None,
-    environ: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Build the complete read-only Scheduled payload from one read unit of work."""
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    op_tz = operational_timezone_name(operational_timezone)
+def build_scheduled_view(uow, *, now: datetime | None = None, operational_timezone: str | None = None,
+                         runtime_directory: Path | str | None = None,
+                         environ: dict[str, str] | None = None) -> dict[str, Any]:
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    tz_name = operational_timezone_name(operational_timezone)
     connection = uow.connection
     principals = load_principals(connection)
-    projects = load_projects(connection)
+    shared = {'now': now, 'principals': principals}
+    scoped = {**shared, 'projects': load_projects(connection)}
+    sessions, session_history = read_workflows(connection, operational_tz=tz_name, **scoped)
+    broadcasts, broadcast_history = read_broadcasts(connection, **scoped)
+    reminders, reminder_history = read_reminders(connection, runtime_directory=runtime_directory, **scoped)
+    routines, routine_history = read_routines(connection, **scoped)
+    snoozes, due_dates, wake_history = read_tasks(connection, operational_tz=tz_name, **scoped)
+    timers, timer_history = read_system(connection, operational_tz=tz_name, environ=environ, **shared)
+    due_now, upcoming, later, recurring, ended, system = [], [], [], [], [], list(timers)
 
-    wf_items, wf_history = read_workflows(
-        connection, now=current, operational_tz=op_tz, principals=principals, projects=projects
-    )
-    bc_items, bc_history = read_broadcasts(
-        connection, now=current, principals=principals, projects=projects
-    )
-    rem_items, rem_history = read_reminders(
-        connection,
-        now=current,
-        principals=principals,
-        projects=projects,
-        runtime_directory=runtime_directory,
-    )
-    rt_items, rt_history = read_routines(
-        connection, now=current, principals=principals, projects=projects
-    )
-    snooze_items, due_date_items, wake_history = read_tasks(
-        connection,
-        now=current,
-        operational_tz=op_tz,
-        principals=principals,
-        projects=projects,
-    )
-    sys_items, sys_history = read_system(
-        connection,
-        now=current,
-        operational_tz=op_tz,
-        principals=principals,
-        environ=environ,
-    )
+    def soon(item):
+        """Also true for an overdue time."""
+        moment = parse_utc(item['next_at'])
+        return moment is not None and moment <= now + UPCOMING_WINDOW
 
-    due_now: list[dict[str, Any]] = []
-    upcoming: list[dict[str, Any]] = []
-    later: list[dict[str, Any]] = []
-    recurring: list[dict[str, Any]] = []
-    ended: list[dict[str, Any]] = []
-    system: list[dict[str, Any]] = list(sys_items)
+    def place_once(item):
+        if soon(item):
+            upcoming.append(item)
+        elif parse_utc(item['next_at']) is not None:
+            later.append(item)
 
-    for item in wf_items:
-        when_kind = item["when_raw"].get("kind")
-        status = item["status"]
-        if status == "ended":
-            if _in_ended(parse_utc(item.get("ended_at")), current):
+    def recently_ended(item):
+        moment = parse_utc(item.get('ended_at'))
+        return moment is not None and moment >= now - ENDED_WINDOW
+
+    for item in sessions:
+        kind, status = item['when_raw'].get('kind'), item['status']
+        if status == 'ended':
+            if recently_ended(item):
                 ended.append(item)
             continue
-        if when_kind in ("cron", "interval"):
+        if kind in ('cron', 'interval'):
             recurring.append(item)
-        next_dt = parse_utc(item["next_at"])
-        if when_kind == "once":
-            if _in_upcoming(next_dt, current):
-                upcoming.append(item)
-            elif _in_later(next_dt, current):
-                later.append(item)
-        elif status == "active" and _in_upcoming(next_dt, current):
+        if kind == 'once':
+            place_once(item)
+        elif status == 'active' and soon(item):
             upcoming.append(item)
 
-    for item in bc_items:
-        when_kind = item["when_raw"].get("kind")
-        status = item["status"]
-        if status in ("cancelled", "ended"):
-            if _in_ended(parse_utc(item.get("ended_at")), current):
+    for item in broadcasts:
+        kind, status = item['when_raw'].get('kind'), item['status']
+        if status in ('cancelled', 'ended'):
+            if recently_ended(item):
                 ended.append(item)
             continue
-        if when_kind in ("interval", "cron"):
+        if kind in ('cron', 'interval'):
             recurring.append(item)
-        next_dt = parse_utc(item["next_at"])
-        if status == "active" or (status == "paused" and when_kind == "once"):
-            if _in_upcoming(next_dt, current):
+        if status == 'active' or (status == 'paused' and kind == 'once'):
+            if kind == 'once':
+                place_once(item)
+            elif soon(item):
                 upcoming.append(item)
-            elif when_kind == "once" and _in_later(next_dt, current):
-                later.append(item)
 
-    for item in rem_items:
-        status = item["status"]
-        is_recurring = item["when_raw"].get("kind") == "cron"
-        if status == "due":
+    for item in reminders:
+        status, repeats = item['status'], item['when_raw'].get('kind') == 'cron'
+        live = status in ('scheduled', 'due')
+        if status == 'due':
             due_now.append(item)
-        if status in ("scheduled", "due"):
-            if is_recurring:
-                recurring.append(item)
-            next_dt = parse_utc(item["next_at"])
-            if _in_upcoming(next_dt, current):
+        if repeats and (live or status == 'paused'):
+            recurring.append(item)
+        if live:
+            if not repeats:
+                place_once(item)
+            elif soon(item):
                 upcoming.append(item)
-            elif not is_recurring and _in_later(next_dt, current):
-                later.append(item)
-        elif status == "paused":
-            # A paused reminder (new with the engine) stays listed with its repeats; it has no next time while paused.
-            if is_recurring:
-                recurring.append(item)
-        elif status in ("dismissed", "cancelled"):
-            if _in_ended(parse_utc(item.get("ended_at")), current):
-                ended.append(item)
+        elif status in ('dismissed', 'cancelled') and recently_ended(item):
+            ended.append(item)
+        if item.get('system_kind') in ('browser_cleanup', 'calendar_alert') and (live or recently_ended(item)):
+            system.append(item)
 
-        # System also surfaces browser cleanups and calendar alerts (collapsed in the UI).
-        if item.get("system_kind") == "browser_cleanup":
-            if status in ("scheduled", "due") or _in_ended(parse_utc(item.get("ended_at")), current):
-                system.append(item)
-        elif item.get("system_kind") == "calendar_alert":
-            if status in ("scheduled", "due") or _in_ended(parse_utc(item.get("ended_at")), current):
-                system.append(item)
-
-    for item in rt_items:
-        if item["status"] in ("retired", "ended"):
-            if _in_ended(parse_utc(item.get("ended_at")), current):
+    for item in routines:
+        if item['status'] in ('retired', 'ended'):
+            if recently_ended(item):
                 ended.append(item)
             continue
         recurring.append(item)
-        next_dt = parse_utc(item["next_at"])
-        if item["status"] == "active" and not item["archived_project"] and _in_upcoming(next_dt, current):
+        if item['status'] == 'active' and not item['archived_project'] and soon(item):
             upcoming.append(item)
 
-    for item in [*snooze_items, *read_sends(connection, now=current, principals=principals)]:
-        next_dt = parse_utc(item["next_at"])
-        if _in_upcoming(next_dt, current):
-            upcoming.append(item)
-        elif _in_later(next_dt, current):
-            later.append(item)
+    for item in [*snoozes, *read_sends(connection, **shared)]:
+        place_once(item)
+    upcoming += [item for item in timers if item['status'] == 'active' and soon(item)]
 
-    for item in sys_items:
-        next_dt = parse_utc(item["next_at"])
-        if item["status"] == "active" and _in_upcoming(next_dt, current):
-            upcoming.append(item)
-
-    all_history = [*wf_history, *bc_history, *rem_history, *rt_history, *wake_history, *sys_history]
-    all_history.sort(
-        key=lambda row: (-(parse_utc(row.get("fired_at")).timestamp() if parse_utc(row.get("fired_at")) else 0.0), row.get("kind", ""), row.get("id", ""))
-    )
-    history = all_history[:HISTORY_LIMIT]
-
+    history = [*session_history, *broadcast_history, *reminder_history, *routine_history, *wake_history,
+               *timer_history]
     groups = {
-        "due_now": _sort_due_now(due_now),
-        "upcoming": _sort_by_next_at(upcoming),
-        "later": _sort_by_next_at(later),
-        "recurring": sorted(recurring, key=lambda item: (item["kind"], (item["name"] or "").lower(), item["id"])),
-        "ended": _sort_by_ended_at(ended),
-        "due_dates": due_date_items,
-        "system": system,
-        "history": history,
+        'due_now': _ordered(due_now, lambda item: _seconds(
+            (item.get('when_raw') or {}).get('due_at') or item.get('next_at'))),
+        'upcoming': _ordered(upcoming, lambda item: _seconds(item.get('next_at'))),
+        'later': _ordered(later, lambda item: _seconds(item.get('next_at'))),
+        'recurring': sorted(recurring, key=lambda item: (item['kind'], (item['name'] or '').lower(), item['id'])),
+        'ended': _ordered(ended, lambda item: -_seconds(item.get('ended_at'), 0.0)),
+        'due_dates': due_dates,
+        'system': system,
+        'history': _ordered(history, lambda row: -_seconds(row.get('fired_at'), 0.0))[:HISTORY_LIMIT],
     }
-    return {
-        "generated_at": stamp_utc(current),
-        "operational_timezone": op_tz,
-        "groups": groups,
-        "facets": _collect_facets(groups),
-    }
+    return {'generated_at': stamp_utc(now), 'operational_timezone': tz_name, 'groups': groups,
+            'facets': _facets(groups)}
 
 
-def scheduled_view(runtime, *, now: datetime | None = None, environ: dict[str, str] | None = None) -> dict[str, Any]:
-    """Read-only entrypoint called by ``GET /api/root/scheduled``."""
-    runtime_dir = getattr(getattr(runtime, "paths", None), "runtime", None)
+def scheduled_view(runtime, *, now: datetime | None = None,
+                   environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Behind ``GET /api/root/scheduled``."""
+    runtime_directory = getattr(getattr(runtime, 'paths', None), 'runtime', None)
     with runtime.database.read() as uow:
-        return build_scheduled_view(uow, now=now, runtime_directory=runtime_dir, environ=environ)
+        return build_scheduled_view(uow, now=now, runtime_directory=runtime_directory, environ=environ)

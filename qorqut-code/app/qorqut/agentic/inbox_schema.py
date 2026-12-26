@@ -1,9 +1,3 @@
-"""Host-owned transport cursor in the same Operations store as inbox delivery.
-
-This is receiver metadata, not a copy of the module's change history. Binding is
-permanent: replacing the module store requires future explicit reconciliation.
-"""
-
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 

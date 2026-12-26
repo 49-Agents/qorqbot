@@ -1,7 +1,3 @@
-"""What a managed session needs from the service before its host starts.
-
-``prepare_managed`` prepares an agent's workspace and builds its launch environment (the managed runtime calls it on every open)."""
-
 from contextlib import nullcontext
 from threading import Lock
 
@@ -16,64 +12,64 @@ from qorqut_operations.contracts import DomainError, Principal
 class ManagedLaunch:
     def __init__(self, runtime, *, service_url, environment=None, version_provider=None, preparation=prepare_agent,
                  capture_transcripts=True, global_environment=None, agent_environment=None):
-        self.runtime, self.service_url = runtime, service_url
-        self.environment = environment or (lambda project: {})
-        self.global_environment = global_environment or (lambda: {})
-        self.agent_environment = agent_environment
-        self.version_provider = version_provider or installed_versions
-        self._versions = None
-        self._versions_lock = Lock()
-        self.preparation = preparation
         if type(capture_transcripts) is not bool:
             raise ValueError("Transcript capture selection must be a boolean")
+        self.runtime, self.service_url, self.preparation = runtime, service_url, preparation
+        self.environment = environment or (lambda project: {})
+        self.global_environment = global_environment or dict
+        self.agent_environment = agent_environment
+        self.version_provider = version_provider or installed_versions
         self.capture_transcripts = capture_transcripts
+        self._versions, self._versions_lock = None, Lock()
 
     def _environment(self, profile, project):
-        if profile is not None and self.agent_environment:
+        if self.agent_environment and profile is not None:
             return self.agent_environment(project, profile)
         return self.environment(project) if project else self.global_environment()
 
+    def _profile(self, agent_id, uow):
+        return self.runtime.resolver.profile(Principal(agent_id, "agent"), connection=uow.connection)
+
     def agent(self, context, selector):
-        """The registered active agent ``selector`` (id or name) of this context's workspace, for the installation owner."""
+        """``(profile, indexed)`` of the active agent with this id or name."""
         self.runtime.require_authority()
         with self.runtime.database.read() as uow:
-            current = self.runtime.application.current_context(context, uow)
+            caller = self.runtime.application.current_context(context, uow)
             installation = uow.repository("installation").get("service")
-            if current.principal_kind != "human" or not installation or installation["owner_principal_id"] != current.principal_id:
+            if (caller.principal_kind != "human" or not installation
+                    or installation["owner_principal_id"] != caller.principal_id):
                 raise DomainError("forbidden", "Preparing a global agent requires the installation owner")
-            row = None if current.project_id is not None else uow.connection.execute(
-                "SELECT * FROM agent_profiles WHERE (agent_id=? OR name=?) AND status='active'", (selector, selector)).fetchone()
-            if row is None:
+            found = caller.project_id is None and uow.connection.execute(
+                "SELECT * FROM agent_profiles WHERE (agent_id=? OR name=?) AND status='active'",
+                (selector, selector)).fetchone()
+            if not found:
                 raise DomainError("not_found", "Registered active agent was not found in this workspace")
-            require_protected_control(uow, current.principal_id, current.principal_kind, [row["agent_id"]])
-            profile, indexed = self.runtime.resolver.profile(Principal(row["agent_id"], "agent"), connection=uow.connection)
-            return profile, indexed
+            require_protected_control(uow, caller.principal_id, caller.principal_kind, [found["agent_id"]])
+            return self._profile(found["agent_id"], uow)
 
     def prepare(self, agent_id, versions=None):
-        """Write the agent's prepared workspace (instructions, settings, hooks, Codex configuration) for the installed CLIs."""
+        """``versions``: one Claude Code version or ``{client: version}``."""
+        def by_client(found):
+            return {"claude-code": found} if isinstance(found, str) else dict(found)
+
         if versions is None:
             with self._versions_lock:
                 if self._versions is None:
-                    found = self.version_provider()
-                    self._versions = {"claude-code": found} if isinstance(found, str) else dict(found)
-                versions = dict(self._versions)
-        if isinstance(versions, str):
-            versions = {"claude-code": versions}
-        return self.preparation(self.runtime.resolver, Principal(agent_id, "agent"), endpoint=self.service_url, versions=versions,
-                                capture_transcripts=self.capture_transcripts)
+                    self._versions = by_client(self.version_provider())
+                versions = self._versions
+        return self.preparation(self.runtime.resolver, Principal(agent_id, "agent"), endpoint=self.service_url,
+                                versions=by_client(versions), capture_transcripts=self.capture_transcripts)
 
     def prepare_managed(self, agent_id):
-        """The prepared workspace and launch environment of this global agent for a managed (headless) session:
-        ``{"workspace", "env"}``. The environment carries the agent's credentials; the caller passes it to the host through
-        its private launch file and never through an argument or a log."""
+        """``env`` holds credentials: never pass it as an argument or log it."""
         admission = self.runtime.application.writer_admission
-        with admission.writer() if admission is not None else nullcontext():
+        with nullcontext() if admission is None else admission.writer():
             with self.runtime.database.read() as uow:
-                row = uow.connection.execute(
+                found = uow.connection.execute(
                     "SELECT * FROM agent_profiles WHERE agent_id=? AND status='active'", (agent_id,)).fetchone()
-                if row is None or active_global(uow.connection, agent_id) is None:
+                if found is None or active_global(uow.connection, agent_id) is None:
                     raise DomainError("not_found", "Registered active global agent was not found")
-                profile, _ = self.runtime.resolver.profile(Principal(agent_id, "agent"), connection=uow.connection)
+                profile, _ = self._profile(agent_id, uow)
             self.prepare(agent_id)
             env = agent_cli_launch.session_environment(dict(self._environment(profile, None)))
             return {"workspace": str(agent_workspace(self.runtime.paths, agent_id)), "env": env}

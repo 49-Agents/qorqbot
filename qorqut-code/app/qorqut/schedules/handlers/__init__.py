@@ -1,4 +1,3 @@
-"""Action handler interface and registry by ``action_kind``."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -6,24 +5,18 @@ from typing import Protocol
 
 
 class ActionHandler(Protocol):
-    """Contract implemented by each schedule ``action_kind`` handler."""
+    """Optional members: reported_slot(schedule, due), after_commit(produced, runtime),
+    on_invalid(schedule, reason, uow), on_exhausted ('end' or 'pause'), waits_while_busy, keeps_cursor_on_pause."""
 
-    def validate(self, ref: dict, ctx, uow) -> None: ...
-
-    def first_slot(self, schedule: dict, now: datetime): ...
-
-    def busy(self, schedule: dict, uow) -> bool: ...
-
-    def claim(self, schedule: dict, slot: datetime, uow) -> tuple[dict | None, str]: ...
-
-    def describe(self, ref: dict) -> str: ...
-
-    def result(self, produced_ref: dict, uow) -> dict | None: ...
+    def validate(self, ref, ctx, uow): ...
+    def first_slot(self, schedule, now): ...
+    def busy(self, schedule, uow): ...
+    def claim(self, schedule, slot, uow): ...
+    def describe(self, ref): ...
+    def result(self, produced_ref, uow): ...
 
 
 class HandlerRegistry:
-    """Registry mapping ``action_kind`` strings to their ``ActionHandler``."""
-
     def __init__(self):
         self._handlers: dict[str, ActionHandler] = {}
 
@@ -37,16 +30,26 @@ class HandlerRegistry:
         return self._handlers.get(action_kind)
 
 
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def run_result(status, state, summary, cost=None):
+    return {'status': status, 'state': state, 'summary': summary, 'cost': cost}
+
+
+def report_paused(schedule, reason, uow):
+    from qorqut.workflow_runs import inbox
+    inbox.tell_coordinator(uow, inbox.SCHEDULE_PAUSED, schedule['id'],
+                           f'The schedule {schedule["id"]} ({schedule["name"]}) was paused: {reason}')
+
+
 def default_handlers(runtime, *, clock=None) -> HandlerRegistry:
-    """Build the handler registry with the ``session``, ``message`` and ``script`` handlers."""
-    from .session import SessionScheduleHandler
     from .message import MessageScheduleHandler
     from .script import ScriptScheduleHandler
+    from .session import SessionScheduleHandler
 
-    clock = clock or (lambda: datetime.now(timezone.utc))
+    clock = clock or utc_now
     return (HandlerRegistry().register('session', SessionScheduleHandler(runtime, clock=clock))
             .register('message', MessageScheduleHandler(clock=clock))
             .register('script', ScriptScheduleHandler(runtime, clock=clock)))
-
-
-__all__ = ['ActionHandler', 'HandlerRegistry', 'default_handlers']

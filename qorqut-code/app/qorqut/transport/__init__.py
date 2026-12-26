@@ -1,1 +1,1 @@
-"""Authenticated HTTP and MCP adapters over the shared application."""
+"""HTTP, MCP and terminal adapters of the qorqut service."""
