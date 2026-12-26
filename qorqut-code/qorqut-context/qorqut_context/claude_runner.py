@@ -25,7 +25,8 @@ import time
 
 from qorqut_system import channel, private_files, processes
 
-from .runner import PrivateLog, RunResult, RunnerError, client_environment, launch_overrides, termination_guard
+from .runner import (PrivateLog, RunResult, RunnerError, client_environment, launch_overrides, model_error,
+                     termination_guard)
 from .engine import atomic_write
 from .schema import digest, encode
 from .usage import Usage
@@ -263,7 +264,7 @@ class ClaudeRunner:
             if usage is not None and on_usage:
                 on_usage(usage)
             if final.get("is_error") or final.get("subtype") != "success":
-                raise RunnerError("Claude reported a model error; see private diagnostics")
+                raise model_error("Claude", final.get("result") if final.get("is_error") else None)
             if calls["fatal"]:
                 raise RunnerError(calls["fatal"])
             structured = final.get("structured_output")

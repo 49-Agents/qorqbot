@@ -137,8 +137,11 @@ control requested by the driver's system principal with `request_evidence.automa
 `start_attempt` consumes like an explicit one. The driver allows three automatic retries per input, after 1, 5 and 15
 minutes (`AUTOMATIC_RETRY_DELAYS`, `ContextSettings.retry_delays`). A refusal (Context's validation of the input such as its
 size, a missing prior source or an identical edit; an ownership refusal; a graph-edit refusal; a published event that is not
-this input) is never retried automatically. Once no automatic retry is left the input stays `blocked`, the coordinator gets
-its one `context.input_blocked` notice, and the input steps aside: later inputs go on, except one for the same source (the
+this input) is never retried automatically and its notice goes out at once. When the three are used up the input steps aside
+and the driver goes on by itself (`LATER_RETRY_DELAYS`, `ContextSettings.later_retry_delays`): every hour for a day, then
+once a day until it publishes or is discarded. Such a plan says `aside: true`; `order` lists it under `aside`. The coordinator
+gets its one `context.input_blocked` notice when that first day is over (`notify`), then one for each explicit retry that
+fails, and `context.input_unblocked` when the input publishes after such a notice. Once an input has stepped aside, later inputs go on, except one for the same source (the
 same `path` for a GENERAL input, the same Action for an Action input, as `context_filing.sources` binds them), which waits
 behind every earlier unfinished input of that source. Context keeps one unpublished draft at a time, so before another input
 begins the driver mechanically discards a draft a blocked input left behind (its retry stages it again from the frozen

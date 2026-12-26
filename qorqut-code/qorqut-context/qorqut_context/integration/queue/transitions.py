@@ -95,7 +95,8 @@ def source_key(row) -> tuple[str, str]:
 
 
 def automatic_retry(row) -> dict | None:
-    """The automatic retry a blocked input is waiting for (``{retry, of, due_at}``), or None once none is planned."""
+    """The automatic retry a blocked input is waiting for (``{retry, of, due_at}``, or ``{retry, aside, due_at}`` for one that
+    has stepped aside), or None when none is planned."""
     if row["state"] != "blocked" or row["error_json"] is None:
         return None
     planned = json.loads(row["error_json"]).get("automatic_retry")
@@ -108,16 +109,18 @@ def order(uow, *, driver_id: str) -> dict:
     * ``processing``: the one processing input (an interrupted attempt when no live driver holds the lock).
     * ``discard``: the oldest input with a requested discard; a discard only resolves that input's own draft.
     * ``retry``: the oldest blocked input with a pending retry control (an explicit retry, or a due automatic one).
-    * ``next``: the oldest input that may go forward in order: a queued input, or a blocked input still waiting for an
-      automatic retry, which holds every later input until it is retried.
+    * ``next``: the oldest input that may go forward in order: a queued input, or a blocked input still waiting for one of
+      its first automatic retries, which holds every later input until it is retried.
+    * ``aside``: every blocked input waiting for a later automatic retry, in queue order; it holds only its own source.
     * ``blocked``: every blocked input, in queue order.
 
-    A blocked input with no retry planned or requested steps aside: later inputs go on without it, except an input for the
-    same source (``source_key``), which waits behind every earlier unfinished input of that source whatever its state."""
+    A blocked input with none of its first retries planned and none requested steps aside: later inputs go on without it,
+    except an input for the same source (``source_key``), which waits behind every earlier unfinished input of that source
+    whatever its state."""
     _system(uow, driver_id, write=False)
     pending = {row["input_id"]: row["intent"] for row in uow.connection.execute(
         "SELECT input_id, intent FROM context_input_controls WHERE status='pending'")}
-    result = {"processing": None, "discard": None, "retry": None, "next": None, "blocked": []}
+    result = {"processing": None, "discard": None, "retry": None, "next": None, "aside": [], "blocked": []}
     earlier = set()
     for row in uow.connection.execute(
             "SELECT sequence, id, project_id, input_kind, item_id, state, attempt, error_json, "
@@ -136,8 +139,11 @@ def order(uow, *, driver_id: str) -> dict:
             if pending.get(row["id"]) == "retry":
                 if free and result["retry"] is None:
                     result["retry"] = dict(row)
-            elif free and result["next"] is None and automatic_retry(row) is not None:
-                result["next"] = dict(row)
+            elif free and (planned := automatic_retry(row)) is not None:
+                if planned.get("aside"):
+                    result["aside"].append(dict(row))
+                elif result["next"] is None:
+                    result["next"] = dict(row)
         elif free and result["next"] is None:
             result["next"] = dict(row)
     return result
@@ -236,13 +242,13 @@ def _saved(error: Mapping[str, Any], summary: dict, automatic: Mapping[str, Any]
 
 
 def record_preflight_failure(uow, *, driver_id: str, input_id: str, error: Mapping[str, Any], ordubashy_id: str,
-                             automatic_retry: Mapping[str, Any] | None = None) -> dict:
+                             automatic_retry: Mapping[str, Any] | None = None, notify: bool = False) -> dict:
     """Block an input because Context could not be checked before an attempt could safely start.
 
     The same ordering and retry rules as ``start_attempt`` apply. One real attempt is saved already finished and blocked,
     with the input's existing Context event ID or none (an ID is never manufactured); it consumes only the retry control
-    that requested it. ``automatic_retry`` (``{retry, of, due_at}``) plans the driver's own next retry of a retryable
-    failure; otherwise one ``context.input_blocked`` notice is emitted for the attempt."""
+    that requested it. ``automatic_retry`` plans the driver's own next retry of a retryable failure. ``notify`` emits one
+    ``context.input_blocked`` notice for the attempt; a failure with nothing planned always does."""
     _system(uow, driver_id)
     row = _row(uow, input_id)
     control = _attempt_control(uow, row, driver_id)
@@ -256,7 +262,7 @@ def record_preflight_failure(uow, *, driver_id: str, input_id: str, error: Mappi
         (input_id, attempt, event_id, "retry" if control else "queue", control["id"] if control else None, now, "blocked",
          now, encode(saved)))
     _resolve_control(uow, control, {"outcome": "preflight_failed", "attempt": attempt})
-    if automatic_retry is None:
+    if notify or automatic_retry is None:
         _notify_blocked(uow, driver_id, input_id, event_id, attempt, summary, ordubashy_id)
     return detail(uow, _row(uow, input_id))
 
@@ -283,8 +289,9 @@ def _notify(uow, driver_id, ordubashy_id, input_id, attempt, event_type, text) -
 def _notify_blocked(uow, driver_id, input_id, context_event_id, attempt, error, ordubashy_id) -> int:
     """The single intervention notice of one attempt; ``context_event_id`` is null when none was ever allocated.
 
-    It is sent once the driver plans no automatic retry. The blocked input then steps aside: later inputs go on, and only
-    later inputs for the same source wait behind it. The notice says whose it is and what follows: the coordinator
+    It is sent when nothing is planned, or when a day of automatic retries did not clear a passing failure (the driver then
+    goes on once a day). The input has stepped aside: later inputs go on, and only later inputs for the same source wait.
+    The notice says whose it is and what follows: the coordinator
     resolves it, and when one retry does not clear it the owner sees it as a blocking Signoff. The instruction comes
     before the error text, which is the part a length limit may cut."""
     return _notify(uow, driver_id, ordubashy_id, input_id, attempt, "context.input_blocked",
@@ -324,8 +331,9 @@ def record_published(uow, *, driver_id: str, input_id: str, result: Mapping[str,
     the committed event's exact ``{disposition, text}``, kept in the saved result. An explicit empty handoff is recorded
     and notifies nobody. Neither does the note of an Action input: the Action was recorded by an agent who already knows
     what it did, so a notice about filing it only wakes the coordinator to read its own news back. The note stays in the
-    saved result for anyone who reads the input. A discard request that found the event already published is closed as published, never as a
-    discarded input. The terminal-outcome contribution records the input's completion receipt in this same transaction."""
+    saved result for anyone who reads the input. An input the coordinator was told is blocked sends one notice that it
+    published, unless the handoff notice already says so. A discard request that found the event already published is closed
+    as published, never as a discarded input. The terminal-outcome contribution records the input's completion receipt in this same transaction."""
     _system(uow, driver_id)
     outcomes = require_outcomes(outcomes)
     row = _row(uow, input_id)
@@ -338,6 +346,11 @@ def record_published(uow, *, driver_id: str, input_id: str, result: Mapping[str,
     if note["disposition"] == "prepared" and row["input_kind"] != "action":
         notice = _notify(uow, driver_id, ordubashy_id, input_id, row["attempt"], "context.handoff_published",
                          f"Context input {input_id} published as event {row['context_event_id']}: a handoff note is prepared")
+    elif uow.connection.execute("SELECT 1 FROM inbox_events WHERE source_type=? AND source_id=? AND event_type="
+                                "'context.input_blocked'", (SOURCE_TYPE, input_id)).fetchone():
+        _notify(uow, driver_id, ordubashy_id, input_id, row["attempt"], "context.input_unblocked",
+                f"Context input {input_id}, reported blocked, has now published. Nothing is left to resolve: withdraw its "
+                "Signoff if one is still open.")
     saved = {**result, "handoff_note": note, "handoff_event_id": notice}
     now = utc_now()
     if row["state"] == "processing":
@@ -359,19 +372,19 @@ def record_published(uow, *, driver_id: str, input_id: str, result: Mapping[str,
 
 
 def record_blocked(uow, *, driver_id: str, input_id: str, error: Mapping[str, Any], ordubashy_id: str,
-                   automatic_retry: Mapping[str, Any] | None = None) -> dict:
+                   automatic_retry: Mapping[str, Any] | None = None, notify: bool = False) -> dict:
     """Block the processing input after a failed or interrupted attempt.
 
-    ``automatic_retry`` (``{retry, of, due_at}``) plans the driver's own next retry of a retryable failure: the input
-    waits for it, holding every later input, and no notice is sent. Without it the input steps aside (only later inputs
-    for the same source wait) and exactly one intervention notice exists for the attempt: the processing state is left
-    only once. The draft note, if any, is deliberately not in the notice."""
+    ``automatic_retry`` plans the driver's own next retry of a retryable failure: the input waits for it, holding every later
+    input unless the plan says ``aside``. Without a plan, or aside, only later inputs for the same source wait. ``notify``
+    sends the attempt's one intervention notice (the processing state is left only once); a failure with nothing planned
+    always sends it. The draft note, if any, is deliberately not in the notice."""
     _system(uow, driver_id)
     row = _row(uow, input_id)
     _expect(row, "processing")
     summary = _concise(error)
     saved = _saved(error, summary, automatic_retry)
-    if automatic_retry is None:
+    if notify or automatic_retry is None:
         _notify_blocked(uow, driver_id, input_id, row["context_event_id"], row["attempt"], summary, ordubashy_id)
     cursor = uow.connection.execute(
         "UPDATE context_input_attempts SET outcome='blocked',finished_at=?,error_json=? WHERE input_id=? AND attempt=? "

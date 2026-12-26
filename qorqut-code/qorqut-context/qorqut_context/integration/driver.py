@@ -39,12 +39,18 @@ existing runner. ``ContextDriverLoop`` (``loop.py``) supplies bounded start/stop
   plan is stored with the blocked input's error (``automatic_retry {retry, of, due_at}``), so it survives a restart; when it
   is due the driver records its own pending retry control (requested by the driver principal, ``request_evidence.automatic``)
   and the attempt starts exactly as after an explicit ``context_queue_retry``. While the input waits, every later input waits
-  with it and no notice is sent. A refusal (Context's validation of the input, an ownership refusal, a graph-edit refusal, a
-  published event that is not this input) is never retried automatically.
-* Step aside: a blocked input with no automatic retry left sends the coordinator its ``context.input_blocked`` notice and
-  stays blocked for an explicit retry or discard, but no longer holds the queue: later inputs go on, except an input for the
-  same source (the same Context path for a GENERAL input, the same Action for an Action input), which waits behind every
-  earlier unfinished input of that source. An explicit retry of a stepped-aside input runs next. Context keeps one
+  with it and no notice is sent.
+* Later automatic retries: once those are used up the input steps aside and the driver keeps retrying it
+  (``LATER_RETRY_DELAYS``: every hour for a day, then once a day until it publishes or is discarded), because a usage limit
+  or an outage outlasts the first ones. Such a plan carries ``aside: true`` and holds nothing but its own source. The
+  coordinator's ``context.input_blocked`` notice goes out once, when the day is over; after that also for each explicit retry
+  that fails. An input that publishes after such a notice sends ``context.input_unblocked``. A refusal (Context's validation
+  of the input, an ownership refusal, a graph-edit refusal, a published event that is not this input) is never retried
+  automatically.
+* Step aside: a blocked input whose first automatic retries are used up, or that has none (a refusal, whose notice goes out
+  at once), stays blocked but no longer holds the queue: later inputs go on, except an input for the same source (the same
+  Context path for a GENERAL input, the same Action for an Action input), which waits behind every earlier unfinished input
+  of that source. An explicit retry of a stepped-aside input runs next. Context keeps one
   unpublished draft at a time, so a draft a blocked input left behind is discarded mechanically before another input
   begins; the retry stages it again from the frozen input.
 
@@ -98,6 +104,9 @@ _WRITER_BUSY = "Another writer/query is using this shared context"     # Context
 _ALPHABET = string.ascii_lowercase + string.digits
 # The waits, in seconds, before the driver's own automatic retries of a retryable failure: one entry per retry.
 AUTOMATIC_RETRY_DELAYS = (60, 300, 900)
+# The waits after those, once the input has stepped aside. The last one repeats for as long as the input keeps failing, and
+# the coordinator is told when it is first reached: here after a day of hourly retries, then once a day.
+LATER_RETRY_DELAYS = (3600,) * 24 + (86400,)
 
 
 class NotReady(Exception):
@@ -204,10 +213,12 @@ class ContextQueueDriver:
     (``graph_edit.GraphEditAuthority``) that rechecks a controlled graph edit against the original caller's current authority;
     without it a graph-edit input is refused rather than run, and ordinary inputs are unaffected. ``id_source`` exists for
     deterministic collision checks. ``retry_delays`` are the waits in seconds before each automatic retry of a retryable
-    failure (its length is how many there are) and ``clock`` the aware-UTC ``datetime`` source they are measured with."""
+    failure while it holds the queue (its length is how many there are), ``later_retry_delays`` the waits once it has stepped
+    aside (the last repeats; empty means none) and ``clock`` the aware-UTC ``datetime`` source they are measured with."""
 
     def __init__(self, database, context, pipeline: Pipeline, *, driver_id: str, outcomes, programs, coordinator,
-                 graph_authority=None, id_source=None, retry_delays=AUTOMATIC_RETRY_DELAYS, clock=None):
+                 graph_authority=None, id_source=None, retry_delays=AUTOMATIC_RETRY_DELAYS,
+                 later_retry_delays=LATER_RETRY_DELAYS, clock=None):
         if pipeline.context is not context:
             raise ValueError("The pipeline must belong to the supplied Context")
         if not isinstance(driver_id, str) or not driver_id:
@@ -220,10 +231,10 @@ class ContextQueueDriver:
         self.programs, self.graph_authority, self._coordinator = programs, graph_authority, coordinator
         self.database, self.context, self.pipeline, self.driver_id = database, context, pipeline, driver_id
         self._new_event_id = id_source or _random_event_id
-        delays = tuple(retry_delays)
-        if any(isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0 for delay in delays):
+        delays, later = tuple(retry_delays), tuple(later_retry_delays)
+        if any(isinstance(delay, bool) or not isinstance(delay, (int, float)) or delay < 0 for delay in delays + later):
             raise ValueError("Automatic retry delays are non-negative numbers of seconds")
-        self.retry_delays, self._clock = delays, clock or (lambda: datetime.now(timezone.utc))
+        self.retry_delays, self.later_retry_delays, self._clock = delays, later, clock or (lambda: datetime.now(timezone.utc))
         self.last: dict | None = None
 
     # ------------------------------------------------------------------ operational reads and writes
@@ -317,14 +328,14 @@ class ContextQueueDriver:
                 return self._reconcile_interrupted(self._input(now["processing"]["id"]))
             if now["discard"] is not None:
                 return self._complete_discard(self._input(now["discard"]["id"]))
-            chosen = now["retry"] or now["next"]
+            chosen = now["retry"] or self._due_aside(now, attempt) or now["next"]
             if chosen is None:
                 if now["blocked"]:
                     first = now["blocked"][0]
                     return {"status": "blocked", "input_id": first["id"], "attempt": first["attempt"],
                             "blocked": len(now["blocked"])}
                 return {"status": "idle"}
-            planned = transitions.automatic_retry(chosen) if chosen is now["next"] else None
+            planned = transitions.automatic_retry(chosen) if chosen is not now["retry"] else None
             if planned is not None:
                 at = self._now()
                 if not attempt or planned["due_at"] > at:
@@ -340,18 +351,37 @@ class ContextQueueDriver:
     def _now(self) -> str:
         return self._clock().astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
-    def _automatic_retry(self, row: dict, problem: dict) -> dict | None:
-        """The next automatic retry of a retryable failure, while any of ``retry_delays`` is left for this input: every
-        automatic retry it ever had counts (the driver's own retry controls), whatever explicit retries came between."""
-        if problem.get("retryable") is not True:
+    def _due_aside(self, now: dict, attempt: bool) -> dict | None:
+        """The oldest stepped-aside input whose later automatic retry is due. It goes before the next queued input, but never
+        between an input that holds the queue and that input's own retry."""
+        if not attempt or (now["next"] is not None and transitions.automatic_retry(now["next"]) is not None):
             return None
+        at = self._now()
+        return next((row for row in now["aside"] if transitions.automatic_retry(row)["due_at"] <= at), None)
+
+    def _automatic_retry(self, row: dict, problem: dict) -> tuple[dict | None, bool]:
+        """The next automatic retry of a retryable failure, and whether the coordinator is told of this failure: every
+        automatic retry the input ever had counts (the driver's own retry controls), whatever explicit retries came between.
+
+        The first ones (``retry_delays``) hold the queue; the later ones (``later_retry_delays``, ``aside``) do not, and their
+        last wait repeats. The coordinator is told when nothing is planned, when that last wait is first reached, and from
+        then on when an explicit retry failed: its requester waits for the outcome."""
+        if problem.get("retryable") is not True:
+            return None, True
         used = sum(1 for control in row["controls"] if control["intent"] == "retry"
                    and control["requested_by"] == self.driver_id and control["status"] != "rejected")
-        if used >= len(self.retry_delays):
-            return None
-        due = self._clock().astimezone(timezone.utc) + timedelta(seconds=self.retry_delays[used])
-        return {"retry": used + 1, "of": len(self.retry_delays),
-                "due_at": due.isoformat(timespec="microseconds").replace("+00:00", "Z")}
+        first, later = self.retry_delays, self.later_retry_delays
+        if used < len(first):
+            delay, planned, tell = first[used], {"retry": used + 1, "of": len(first)}, False
+        elif later:
+            past = used - len(first) - (len(later) - 1)      # how many automatic retries came after the coordinator was told
+            asked = bool(row["controls"]) and row["controls"][-1]["requested_by"] != self.driver_id
+            delay, planned, tell = later[min(used - len(first), len(later) - 1)], {"retry": used + 1, "aside": True}, (
+                past == 0 or past > 0 and asked)
+        else:
+            return None, True
+        due = self._clock().astimezone(timezone.utc) + timedelta(seconds=delay)
+        return {**planned, "due_at": due.isoformat(timespec="microseconds").replace("+00:00", "Z")}, tell
 
     def reconcile(self) -> dict:
         """Mechanical completion reconciliation: one write unit per step and one per receipt it checks, no Context, Git,
@@ -697,10 +727,10 @@ class ContextQueueDriver:
         if coordinator is None:
             return {"status": "not_ready", "reason": "no_coordinator", "input_id": row["id"], "attempt": row["attempt"],
                     "context_event_id": row["context_event_id"], "error": problem}
-        planned = self._automatic_retry(row, problem)
+        planned, tell = self._automatic_retry(row, problem)
         try:
             self._write(transitions.record_blocked, input_id=row["id"], error=problem, ordubashy_id=coordinator,
-                        automatic_retry=planned)
+                        automatic_retry=planned, notify=tell)
         except DomainError as error:
             if error.code == "validation_error":
                 return {"status": "not_ready", "reason": "coordinator_ineligible", "input_id": row["id"], "error": problem}
@@ -714,9 +744,9 @@ class ContextQueueDriver:
         failure. It allocates no event ID (a first failure has none; a retry of an input that had one keeps it) and starts
         no Context work."""
         problem = {**problem, "message": self._scrub(problem.get("message") or "preflight failed")}
-        planned = self._automatic_retry(head, problem)
+        planned, tell = self._automatic_retry(head, problem)
         blocked = self._write(transitions.record_preflight_failure, input_id=head["id"], error=problem, ordubashy_id=coordinator,
-                              automatic_retry=planned)
+                              automatic_retry=planned, notify=tell)
         return {"status": "input_blocked", "input_id": head["id"], "attempt": blocked["attempt"],
                 "context_event_id": blocked["context_event_id"], "error": problem,
                 **({"automatic_retry": planned} if planned else {})}
