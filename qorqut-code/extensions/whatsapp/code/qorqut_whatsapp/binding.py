@@ -80,6 +80,12 @@ def setup_marker_path(instance: Path) -> Path:
     return private_path(instance) / "linking.json"
 
 
+def unlinked_marker_path(instance: Path) -> Path:
+    """Present once WhatsApp itself dropped this linked device, until the owner links a phone again. The helper can exit
+    before its library deleted the session row, so the row alone would still read as linked."""
+    return private_path(instance) / "unlinked"
+
+
 def data_path(instance: Path) -> Path:
     return private_path(instance) / "data"
 
@@ -94,9 +100,21 @@ def bundled_helper() -> Path:
     return Path(__file__).parent / "bin" / NAME
 
 
-def supported() -> bool:
-    helper = bundled_helper()
+def _usable(helper: Path) -> bool:
     return helper.is_file() and os.access(helper, os.X_OK)
+
+
+def helper(instance: Path) -> Path | None:
+    """The helper a new link uses: the one built into this package, else the newest copy an earlier link installed whose
+    content still matches the folder it was installed under. None when this computer has neither."""
+    if _usable(bundled_helper()):
+        return bundled_helper()
+    copies = [path for path in (instance / "runtime" / "connectors" / NAME).glob("*/" + NAME)
+              if re.fullmatch(r"[0-9a-f]{40}", path.parent.name) and regular_path(path) and _usable(path)]
+    for path in sorted(copies, key=lambda item: item.stat().st_mtime, reverse=True):
+        if hashlib.sha256(path.read_bytes()).hexdigest()[:40] == path.parent.name:
+            return path
+    return None
 
 
 PLATFORM = sys.platform
@@ -123,7 +141,10 @@ def socket_fits(path) -> bool:
 
 
 def linked(instance: Path) -> bool:
-    """The helper's session store holds a linked device. Reads one row count; never reads keys or contacts WhatsApp."""
+    """The helper's session store holds a linked device WhatsApp has not dropped. Reads one row count; never reads keys or
+    contacts WhatsApp."""
+    if unlinked_marker_path(instance).is_file():
+        return False
     store = data_path(instance) / "session.sqlite3"
     if not store.is_file() or store.is_symlink():
         return False

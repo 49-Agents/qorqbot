@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import threading
 
 from qorqut.private_files import require_private_directory
 from qorqut_operations.contracts import DomainError
@@ -21,8 +22,11 @@ def open_log(path: Path):
 
 
 class Receiver:
-    def __init__(self, paths, *, popen=subprocess.Popen):
-        self.paths, self.popen = paths, popen
+    """``ended(process, said)`` is called, on a thread of its own, when the helper exits without ``stop``; ``said`` is the
+    end of what this run of it logged."""
+
+    def __init__(self, paths, *, popen=subprocess.Popen, ended=None):
+        self.paths, self.popen, self.ended = paths, popen, ended
         self.process = self.log = None
         self.managed = False   # whether the running child serves the managed-send socket
 
@@ -67,7 +71,9 @@ class Receiver:
                 "--privacy-file", str(privacy.path(root))]
         if send:
             args += ["--managed-send-socket", send["socket"], "--managed-send-secret-file", send["secret_file"]]
-        self.log = open_log(log_directory / "receiver.log")
+        log_path = log_directory / "receiver.log"
+        self.log = open_log(log_path)
+        offset = log_path.stat().st_size
         try:
             self.process = self.popen(args, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
                                       cwd=data, env=helper_environment(data, temporary), start_new_session=True)
@@ -75,17 +81,32 @@ class Receiver:
             self.log.close(); self.log = None
             raise
         self.managed = bool(send)
+        threading.Thread(target=self._watch, args=(self.process, log_path, offset), name="whatsapp-receiver",
+                         daemon=True).start()
+
+    def _watch(self, process, log_path, offset):
+        process.wait()
+        if process is not self.process or self.ended is None:
+            return      # stopped by ``stop``, or replaced
+        try:
+            with open(log_path, "rb") as source:
+                size = source.seek(0, os.SEEK_END)
+                source.seek(max(offset, size - 4096))
+                said = source.read()
+        except OSError:
+            said = b""
+        self.ended(process, said)
 
     def stop(self, timeout=5):
-        process = self.process
+        process, self.process = self.process, None      # first, so its watcher knows this end was asked for
         if process is not None:
             if process.poll() is None:
                 process.terminate()
             try:
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
+                self.process = process
                 raise TimeoutError("WhatsApp receiver did not exit; its writer is not quiescent") from exc
-            self.process = None
         self.managed = False
         if self.log is not None:
             self.log.close(); self.log = None

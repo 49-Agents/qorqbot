@@ -76,7 +76,10 @@ class FakeClient:
 
 class FakeHost:
     def __init__(self):
-        self.workers, self.grants, self.restarts, self.ready, self.notes = 0, [], [], True, []
+        self.workers, self.grants, self.restarts, self.ready, self.refreshed, self.notes = 0, [], [], True, 0, []
+
+    def refresh(self):
+        self.refreshed += 1
 
     def coordinator(self):
         return AGENT
@@ -592,6 +595,73 @@ class RenewedHelperTest(Base):
             self.assertEqual(terminal.main(["pair", "--instance", str(self.root)]), 0)
         self.assert_renewed(value)
         self.assertEqual(call.call_args.args[0][0], self.binding_value()["binary"])
+
+
+class DroppedLinkTest(Base):
+    """WhatsApp itself drops the linked device, or the helper ends by itself."""
+
+    def connected(self):
+        self.setup.begin(AGENT)
+        self.link_phone()
+        self.pairings()[0].exit(0)
+        self.wait_finished()
+        return self.receivers()[-1]
+
+    def end(self, process, line):
+        with open(self.root / "logs" / "whatsapp" / "receiver.log", "ab") as log:
+            log.write(b"2026/12/23 20:00:04 " + line + b"\n")
+        process.exit(1)
+
+    def test_a_dropped_phone_needs_attention_and_can_be_linked_again_with_its_messages_kept(self):
+        receiver = self.connected()
+        index = self.data() / "messages.sqlite3"
+        index.write_bytes(b"the message index")
+        self.end(receiver, b"WhatsApp unlinked this device; operator pairing is required")
+        wait_until(lambda: self.host.refreshed)
+        # The helper can exit before its library deleted the session row: the row is still there.
+        handler = setup.Handler(self.setup)
+        self.assertEqual((handler.status().state, handler.status().note), ("needs_attention", setup.NOTES["unlinked"]))
+        self.assertEqual(self.launch()[0], {"prepared": False, "reason": "not_linked"})
+        self.setup.start()
+        self.assertEqual(len(self.receivers()), 1)
+        # A new code works although this release has no helper of its own: the installed copy is used.
+        with mock.patch.object(binding, "bundled_helper", lambda: self.root / "missing"):
+            self.assertEqual(handler.start(SetupStart("owner")).state, "setting_up")
+            (self.data() / "pair.log").write_bytes(setup.CODE_EXPIRED)
+            self.pairings()[-1].exit(1)
+            wait_until(lambda: self.setup.status()["reason"] == "expired")
+            self.assertEqual(handler.start(SetupStart("owner")).state, "setting_up")
+        self.link_phone()
+        self.pairings()[-1].exit(0)
+        self.wait_finished()
+        self.assertEqual(handler.status().state, "ready")
+        self.assertTrue(self.receiver.running())
+        self.assertEqual(index.read_bytes(), b"the message index")
+
+    def test_a_link_already_lost_at_the_start_is_reported(self):
+        self.hand_binding(2)
+        self.setup.start()
+        wait_until(lambda: self.host.refreshed)
+        self.assertEqual(self.setup.status()["reason"], "unlinked")
+
+    def test_a_helper_that_stops_is_started_again_until_it_keeps_stopping(self):
+        self.connected()
+        first = len(self.receivers())
+        for number in range(self.setup.RECEIVER_ATTEMPTS):
+            wait_until(lambda: len(self.receivers()) == first + number)
+            self.end(self.receivers()[-1], b"listen unix: some fault")
+        wait_until(lambda: self.host.refreshed)
+        self.assertEqual(self.setup.status()["reason"], "stopped")
+        self.assertEqual(self.setup.begin(AGENT)["state"], "connected")      # Try again: the host starts it as it is ready
+
+    def test_another_account_starts_its_own_message_index(self):
+        receiver = self.connected()
+        (self.data() / "messages.sqlite3").write_bytes(b"the first account")
+        self.end(receiver, b"this data directory belongs to another WhatsApp account; use a new private directory")
+        wait_until(lambda: len(self.receivers()) == 2)
+        self.assertFalse((self.data() / "messages.sqlite3").exists())
+        [kept] = binding.private_path(self.root).glob("other-account-*/messages.sqlite3")
+        self.assertEqual(kept.read_bytes(), b"the first account")
 
 
 class _Unit:

@@ -19,6 +19,11 @@ process, no ``whatsapp_read`` and nothing that contacts WhatsApp. ``Setup`` is t
   ``disconnected-<time>`` folder of the extension's private folder, so nothing is deleted and a later link starts clean. The
   helper has no logout of its own, so the owner also removes the linked device on the phone.
 
+When WhatsApp itself drops the linked device (a new phone, or the owner removed it there), the helper exits saying so.
+``Setup`` then writes the ``unlinked`` marker, so nothing reads as linked, and has the host read the status again: the card
+says that the phone has to be linked again. That next link puts the dead session away and keeps the message index; when the
+owner links another account instead, the earlier account's index is put away too. A helper that ends for another reason is started again a few times before the card says it stopped.
+
 The receiver (``Setup.start``) runs only while the extension is ready and in effect for an agent: the host's gate starts
 and stops it. Its start, and ``begin``, first renew the installation's copy of the helper when this version brings another one
 (``renew_helper``); when that fails the card needs attention and says why, and Try again tries it again. State lives on disk
@@ -34,6 +39,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import threading
+import time
 
 from qorqut.extensions import SetupStart, SetupStatus
 from qorqut.private_files import fsync_directory, require_private_directory, write_private_file
@@ -56,6 +62,9 @@ NOTES = {
     "expired": "The linking code expired. Start again.",
     "pair_failed": "Linking didn't finish. Try again.",
     "finish_failed": "The phone is linked, but Qorqbot couldn't finish the setup. Try again.",
+    "unlinked": ("WhatsApp removed this link, for example because WhatsApp moved to a new phone. Link the phone again: "
+                 "until then no chat is read and nothing is sent."),
+    "stopped": "The WhatsApp program on this computer keeps stopping. Try again.",
     "damaged": "The WhatsApp setup file on this computer is damaged.",
     "disconnected": "Also remove this linked device on your phone: Settings, Linked devices.",
 }
@@ -66,6 +75,10 @@ LINKED_NOTICE = ("<qorqut-whatsapp-notice>\nThe owner's WhatsApp is now linked: 
                  "in one line that WhatsApp is connected and that any message you propose with whatsapp_send is sent only "
                  "after they approve it. This notice needs no other reply.\n</qorqut-whatsapp-notice>")
 OPERATION = "whatsapp_send"
+# The helper's own last words (native/receive.go, native/store.go and native/main.go).
+UNLINKED = b"WhatsApp unlinked this device"
+OTHER_ACCOUNT = b"belongs to another WhatsApp account"
+CODE_EXPIRED = b"pairing ended (timeout)"
 
 
 class Stopping(Exception):
@@ -84,6 +97,8 @@ class Setup:
     FINISH_ATTEMPTS = 8
     RETRY_SECONDS = 15.0
     ACCOUNT_SECONDS = 60.0
+    RECEIVER_ATTEMPTS = 5
+    STEADY_SECONDS = 600.0      # a helper that ran this long was working: its end starts the count again
 
     def __init__(self, paths, receiver, host, *, popen=subprocess.Popen, client_factory=ManagedWhatsApp):
         self.paths, self.receiver, self.host = paths, receiver, host
@@ -92,6 +107,8 @@ class Setup:
         self.pairing = self.pair_log = self.finisher = None
         self.cancelled, self.failure, self.notice = False, None, None
         self.stopping = threading.Event()
+        self.ends = []              # when the helper last ended by itself
+        receiver.ended = self._receiver_ended
 
     @property
     def root(self) -> Path:
@@ -105,9 +122,17 @@ class Setup:
                 self.receiver.start()       # dormant, unlinked and unbound installations start nothing
                 if binding.setup_marker_path(self.root).is_file() and binding.linked(self.root):
                     self._kick()
+                lost = self._status()["reason"] == "unlinked"
         except binding.HelperUnusable as problem:
-            LOG.warning("WhatsApp was not started: its helper could not be renewed (%s)", problem.reason)
-            self.host.attention(problem.message)
+            self._unusable(problem)
+            return
+        if lost:        # dropped while nothing watched; off this thread, which may hold the host's own locks
+            threading.Thread(target=self.host.refresh, name="whatsapp-status", daemon=True).start()
+
+    def _unusable(self, problem):
+        """Say on the card why WhatsApp does not run. Not under the lock: the host's gate stops this service over the note."""
+        LOG.warning("WhatsApp was not started: its helper could not be renewed (%s)", problem.reason)
+        self.host.attention(problem.message)
 
     def stop(self, timeout=5):
         """End a pairing, the finisher and the receiver. The host calls this when the extension stops being ready or in
@@ -128,6 +153,40 @@ class Setup:
         finally:
             if finisher is None or not finisher.is_alive():
                 self.stopping.clear()
+
+    def _receiver_ended(self, process, said):
+        """The helper exited by itself. Called without the lock, on the receiver's watching thread."""
+        try:
+            self._after_end(process, said)
+        except binding.HelperUnusable as problem:
+            self._unusable(problem)
+
+    def _after_end(self, process, said):
+        with self.lock:
+            if self.receiver.process is not process or self.stopping.is_set():
+                return
+            unlinked = UNLINKED in said
+            if OTHER_ACCOUNT in said:
+                self._drop_index()
+                self.receiver.start()
+                return
+            now = time.monotonic()
+            self.ends = [at for at in self.ends if now - at < self.STEADY_SECONDS] + [now]
+            if unlinked:
+                LOG.warning("WhatsApp dropped the linked phone; it has to be linked again")
+                self.ends = []
+                self._unlink(binding.setup_marker_path(self.root))
+                _replace_private(binding.make_private(self.root), binding.unlinked_marker_path(self.root).name, b"")
+            elif len(self.ends) >= self.RECEIVER_ATTEMPTS:
+                LOG.warning("The WhatsApp helper keeps stopping")
+                self.failure = "stopped"
+        if unlinked or self.failure == "stopped":
+            self.host.refresh()
+        elif not self.stopping.wait(self.RETRY_SECONDS):
+            with self.lock:
+                if self.receiver.process is process and not self.stopping.is_set():
+                    LOG.info("The WhatsApp helper stopped; it is started again")
+                    self.receiver.start()
 
     def running(self) -> bool:
         return (self.receiver.running() or self._pairing_alive()
@@ -158,7 +217,10 @@ class Setup:
         if value is None or not binding.linked(root):
             if self.failure:
                 return self._view("failed", self.failure)
-            if value is None and not binding.supported():
+            # Sending is recorded only for a phone that was linked, so such a binding without one lost its link.
+            if value is not None and (value["version"] == 2 or binding.unlinked_marker_path(root).is_file()):
+                return self._view("failed", "unlinked")
+            if value is None and binding.helper(root) is None:
                 return self._view("unsupported")
             return self._view("not_set_up", self.notice)
         if binding.setup_marker_path(root).is_file():
@@ -166,6 +228,8 @@ class Setup:
                 return self._view("failed", self.failure)
             self._kick()     # resumes a setup a restart interrupted
             return self._view("finishing")
+        if self.failure == "stopped":
+            return self._view("failed", "stopped")
         ready = value["version"] == 2 and self.host.send_ready(value["agent_id"])
         return self._view("connected", None if ready else "read_only", send_ready=ready)
 
@@ -186,14 +250,21 @@ class Setup:
                     raise DomainError("forbidden", "WhatsApp is linked for another Ordubashy")
                 renew_helper(root, value)       # refuses with the owner's sentence while no helper can be started
                 if value["version"] == 2 and not binding.setup_marker_path(root).is_file():
+                    if self.failure == "stopped":
+                        self.failure, self.ends = None, []      # the host starts the receiver once this reads ready
                     return self._status()        # set up earlier: left exactly as it is
                 self.failure = None
                 self._mark(agent_id)
                 self._kick()
                 return self._status()
-            if not binding.supported() and (value is None or not Path(value["binary"]).is_file()):
+            if binding.helper(root) is None and (value is None or not Path(value["binary"]).is_file()):
                 return self._view("unsupported")
             self.failure = self.notice = None
+            self.receiver.stop()       # nothing linked runs; the helper's lock admits one reader only
+            if value is not None and (value["version"] == 2 or binding.unlinked_marker_path(root).is_file()):
+                self._drop_session()
+                self._unlink(binding.root_binding(root))        # written new, with the helper of this release
+                value = None
             if value is not None and (value["agent_id"] != agent_id or not Path(value["binary"]).is_file()):
                 self._unlink(binding.root_binding(root))
                 value = None
@@ -207,7 +278,6 @@ class Setup:
             if not all(binding.socket_fits(Path(value["socket"]).parent / name) for name in ("read.sock", "send.sock")):
                 raise DomainError("invalid_configuration", "This installation path is too long for WhatsApp; use a shorter Qorqbot folder path")
             self._mark(agent_id)
-            self.receiver.stop()       # never linked, so nothing runs; the helper's lock admits one reader only
             self._pair(value)
             return self._status()
 
@@ -279,20 +349,22 @@ class Setup:
             self._close_pairing()
             if self.cancelled or self.stopping.is_set():
                 return
-            if code != 0 or not binding.linked(self.root):
-                self.failure = "expired" if self._expired() else "pair_failed"
+            if self._pair_said(OTHER_ACCOUNT) and binding.linked(self.root):
+                self._drop_index()
+            elif code != 0 or not binding.linked(self.root):
+                self.failure = "expired" if self._pair_said(CODE_EXPIRED) else "pair_failed"
                 LOG.info("WhatsApp linking ended without a linked phone")
                 self._forget()
                 return
             LOG.info("WhatsApp is linked; finishing the setup")
             self._kick()
 
-    def _expired(self) -> bool:
+    def _pair_said(self, text: bytes) -> bool:
         try:
             with open(binding.data_path(self.root) / "pair.log", "rb") as source:
                 source.seek(0, os.SEEK_END)
                 source.seek(max(0, source.tell() - 4096))
-                return b"pairing ended (timeout)" in source.read()
+                return text in source.read()
         except OSError:
             return False
 
@@ -321,15 +393,33 @@ class Setup:
         Nothing is deleted; a later link, of this phone or another, starts from nothing."""
         folder = binding.private_path(self.root)
         names = [path.name for path in (binding.data_path(self.root), binding.root_binding(self.root),
-                                        binding.send_secret_path(self.root), binding.setup_marker_path(self.root))
+                                        binding.send_secret_path(self.root), binding.setup_marker_path(self.root),
+                                        binding.unlinked_marker_path(self.root))
                  if os.path.lexists(path)]
+        self._move(folder, names, "disconnected-")
+
+    def _drop_session(self):
+        """Put away the session of a link WhatsApp dropped, into ``unlinked-<UTC time>``, and take its marker away. The
+        message index stays, so the same account goes on with its earlier messages."""
+        data = binding.data_path(self.root)
+        self._move(data, [path.name for path in data.glob("session.sqlite3*")], "unlinked-")
+        self._unlink(binding.unlinked_marker_path(self.root))
+
+    def _drop_index(self):
+        """Put away the message index of the account linked before: the owner scanned the code with another one."""
+        data = binding.data_path(self.root)
+        LOG.info("Another WhatsApp account was linked; the earlier account's messages are put away")
+        self._move(data, [path.name for path in data.glob("messages.sqlite3*")], "other-account-")
+
+    def _move(self, folder: Path, names, prefix):
         if not names:
             return
+        private = binding.private_path(self.root)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        target, number = folder / ("disconnected-" + stamp), 1
+        target, number = private / (prefix + stamp), 1
         while os.path.lexists(target):
             number += 1
-            target = folder / f"disconnected-{stamp}-{number}"
+            target = private / f"{prefix}{stamp}-{number}"
         require_private_directory(target, create=True)
         for name in names:
             os.rename(folder / name, target / name)
@@ -504,6 +594,13 @@ class RuntimeHost:
             return
         with self.runtime.database.transaction() as uow:
             registry.set_status(binding.EXTENSION_ID, "needs_attention", note, uow=uow)
+
+    def refresh(self):
+        """Have Qorqbot read WhatsApp's status again: a dropped link or a stopped helper shows on the card and to Ordubashy
+        at once, and the host's gate stops what no longer applies."""
+        setups = getattr(self.runtime, "extension_setups", None)
+        if setups is not None:
+            setups.kept(binding.EXTENSION_ID)
 
     def send_ready(self, agent_id) -> bool:
         from .operations import PROGRAM

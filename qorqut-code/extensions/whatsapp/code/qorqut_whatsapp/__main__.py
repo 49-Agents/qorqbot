@@ -16,7 +16,7 @@ PRIVACY_OPTION = b"privacy-file"      # the option's name is in the bytes of eve
 
 
 def install_reader(instance, agent_id):
-    """Copy the bundled helper and create one new private read-only binding, refusing replacement."""
+    """Copy the helper (``binding.helper``) and create one new private read-only binding, refusing replacement."""
     instance = Path(instance).absolute()
     if str(UUID(agent_id)) != agent_id or not instance.is_dir() or not binding.regular_path(instance):
         raise ValueError("Use an existing plain instance directory and an exact agent UUID")
@@ -25,7 +25,10 @@ def install_reader(instance, agent_id):
         raise ValueError("A WhatsApp binding already exists; preserve it and use the documented offline update procedure")
     if not binding.socket_fits(binding.send_socket_path(instance)):
         raise ValueError("Use a shorter Qorqbot folder path for Unix socket support")
-    payload = binding.bundled_helper().read_bytes()
+    source = binding.helper(instance)
+    if source is None:
+        raise ValueError("This installation has no WhatsApp helper for this computer")
+    payload = source.read_bytes()
     sha = hashlib.sha256(payload).hexdigest()
     installed = _place_helper(instance, payload, sha)
     binding.make_private(instance)
@@ -73,7 +76,7 @@ def renew_helper(instance, settings):
     ``HelperUnusable`` when neither this package nor, with none bundled, the copy in use knows it, or when the copy or the
     binding cannot be written."""
     stays = binding.STILL_LINKED if binding.linked(instance) else ""
-    bundled, current = binding.supported(), Path(settings["binary"])
+    bundled, current = binding._usable(binding.bundled_helper()), Path(settings["binary"])
     try:
         payload = (binding.bundled_helper() if bundled else current).read_bytes()
     except OSError:
