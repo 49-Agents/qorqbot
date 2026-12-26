@@ -119,6 +119,50 @@ class TaskMoveHistoryTests(unittest.TestCase):
                                         inspection.fingerprint(self.owner), move_id=str(uuid4()), at=STAMP)
         return inspection
 
+    def outcome(self, task_id, *, waived=False):
+        """A promised result on the Task, open or settled by the owner's waiver."""
+        identity, waiver = str(uuid4()), str(uuid4())
+        with self.db.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO task_outcomes(id,task_id,outcome_key,description,source_ref,evidence_key,evidence_requirement,"
+                "next_actor_id,next_check_at,created_by,created_at,updated_at) VALUES(?,?,'k','Deliver it','test','k','Read it back',"
+                "?,?,?,?,?)", (identity, task_id, self.agent, AFTER, self.owner, BEFORE, BEFORE))
+            if waived:
+                uow.connection.execute("INSERT INTO task_outcome_evidence(id,outcome_id,outcome_revision,evidence_key,label,"
+                    "reference,recorded_by,created_at) VALUES(?,?,1,'k','owner_waived','Not needed',?,?)",
+                    (waiver, identity, self.owner, STAMP))
+                uow.connection.execute("UPDATE task_outcomes SET state='waived',evidence_id=?,revision=2 WHERE id=?",
+                                       (waiver, identity))
+
+    def test_promised_results_follow_their_tasks_and_an_owing_branch_moves_only_with_its_family(self):
+        parent = self.task('Launch', status='open')
+        child = self.task('Film', status='open', parent=parent)
+        leaf = self.task('Cut', status='open', parent=child)
+        free = self.task('Thumbnail', status='open', parent=parent)
+        self.outcome(leaf)
+        self.outcome(free, waived=True)
+
+        # A settled result holds nothing back: that sub-task leaves alone, its result with it.
+        self.assertEqual(self.move(free).counts['promised_results'], 1)
+
+        inspection = self.preview(child)
+        self.assertEqual([(item['code'], item['task_id']) for item in inspection.blockers], [('owed_result', child)])
+        self.assertIn(f'“Launch” ({parent})', inspection.blockers[0]['message'])
+        with self.assertRaises(DomainError) as refused, self.db.transaction() as uow:
+            self.tasks.relocation.apply(replace(self.ctx, project_id=self.source), uow, self.source, self.destination, [child],
+                                        inspection.fingerprint(self.owner), move_id=str(uuid4()), at=STAMP)
+        self.assertEqual(refused.exception.code, 'move_blocked')
+
+        self.assertEqual(self.move(parent).counts['promised_results'], 1)
+        with self.db.read() as uow:
+            moved = {row[0] for row in uow.connection.execute('SELECT id FROM tasks WHERE project_id=?', (self.destination,))}
+            self.assertEqual(moved, {parent, child, leaf, free})
+            self.assertEqual(uow.connection.execute('SELECT count(*) FROM task_outcomes').fetchone()[0], 2)
+            self.assertEqual(uow.connection.execute('PRAGMA foreign_key_check(task_outcomes)').fetchall(), [])
+        with self.assertRaises(DomainError) as again:
+            self.preview(parent)
+        self.assertEqual(again.exception.code, 'not_found')
+
     def listing(self, project, **arguments):
         with self.db.read() as uow:
             return self.relationships.read('relationships_list', replace(self.ctx, project_id=project), arguments, uow)['items']

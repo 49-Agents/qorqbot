@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from mcp import types
 from qorqut_operations.contracts import DomainError, OperationResult
-from qorqut.transport import mcp
+from qorqut.transport import call_timing, mcp
 
 ACTOR = SimpleNamespace(principal=SimpleNamespace(id='agent', kind='agent'))
-FIELDS = {'operation', 'request_id', 'configuration_ms', 'execution_ms', 'total_tool_ms'}
+FIELDS = {'operation', 'request_id', 'admission_ms', 'queue_ms', 'checks_ms', 'configuration_ms', 'execution_ms',
+          'resume_ms', 'shaping_ms', 'lookups_ms', 'db_wait_ms', 'db_ms', 'running', 'total_tool_ms'}
 
 
 class Clock:
@@ -118,7 +120,7 @@ class PhaseTimingTests(unittest.IsolatedAsyncioTestCase):
         self.registry = Registry(self.clock, self.delays, aliases)
         runtime = SimpleNamespace(registry=self.registry, application=self.application)
         self.transport = mcp.MCPTransport(runtime, None, None, caller=self.caller)
-        patcher = patch.object(mcp, 'time', SimpleNamespace(perf_counter=self.clock))
+        patcher = patch.object(call_timing, 'time', SimpleNamespace(perf_counter=self.clock))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -149,6 +151,7 @@ class PhaseTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(float(logged['execution_ms']), 300.0)
         # The total also covers work outside both phases, so it exceeds their sum.
         self.assertEqual(float(logged['total_tool_ms']), 355.0)
+        self.assertEqual(logged['running'], '1')
 
     async def test_failed_configuration_records_elapsed_time_and_preserves_error(self):
         denied = DomainError('forbidden', 'Not allowed here')
@@ -206,6 +209,36 @@ class PhaseTimingTests(unittest.IsolatedAsyncioTestCase):
             [10.0, 325.0, 335.0])
         self.assertEqual([float(b[key]) for key in ('configuration_ms', 'execution_ms', 'total_tool_ms')],
             [20.0, 300.0, 320.0])
+        self.assertEqual((a['running'], b['running']), ('2', '2'))
+
+    async def test_the_parts_around_the_operation_are_counted_apart(self):
+        self.delays['sample_read'] = {'execute': 300}
+        caller_check = self.caller.validate_arguments
+        self.caller.validate_arguments = lambda *args: (self.clock.advance(7), caller_check(*args))[1]
+        present = mcp.mcp_presentation.present
+        with patch.object(mcp.mcp_presentation, 'present',
+                          lambda *args, **kwargs: (self.clock.advance(11), present(*args, **kwargs))[1]), \
+                self.assertLogs(mcp.logger, 'WARNING') as captured:
+            await self.transport._single_result('sample_read', {}, ACTOR)
+        logged = fields(slow_records(captured)[0])
+        self.assertEqual((logged['checks_ms'], logged['shaping_ms'], logged['execution_ms'], logged['total_tool_ms']),
+                         ('7.0', '11.0', '300.0', '318.0'))
+
+    async def test_a_batch_logs_its_own_line_with_its_number_of_calls(self):
+        self.delays['sample_read'] = {'execute': 300}
+        self.caller.authenticate = lambda authorization: ACTOR
+        self.registry.bind_arguments = lambda name, arguments: arguments
+        async def authorize():
+            self.clock.advance(2)
+            return ACTOR
+        self.transport._authorize_batch = authorize
+        request = types.CallToolRequest(params=types.CallToolRequestParams(name='operations_batch', arguments={
+            'operations': [{'id': str(index), 'operation': 'sample_read', 'arguments': {}} for index in (1, 2)]}))
+        with patch.object(mcp.batches, 'validate_entries'), self.assertLogs(mcp.logger, 'WARNING') as captured:
+            await self.transport.server.request_handlers[types.CallToolRequest](request)
+        logged = [fields(record) for record in slow_records(captured)]
+        self.assertEqual([line['operation'] for line in logged], ['sample_read', 'sample_read', 'operations_batch'])
+        self.assertEqual((logged[-1]['calls'], logged[-1]['checks_ms'], logged[-1]['total_tool_ms']), ('2', '6.0', '606.0'))
 
     async def test_log_has_no_client_payload_response_or_unknown_name(self):
         self.registry.unknown_ms = 300

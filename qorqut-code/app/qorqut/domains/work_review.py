@@ -27,6 +27,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.project_lifecycle import in_active_project
 from qorqut_operations.contracts import DomainError, InvocationOptions
+from qorqut_operations.tasks.workers import People
 
 from qorqut.domains.card_outcomes import CARD, DONE_AT, EXECUTION, TRIED, CardOutcomes
 from qorqut.domains.owner_inputs import MAX_HOURS, PAGE_LIMIT, TELEGRAM, TIME, cut, has_telegram, stamp
@@ -119,7 +120,7 @@ class _Review:
         self.app, self.ctx, self.uow, self.connection, self.now = service.app, ctx, uow, uow.connection, now
         self.limit, self.carried_limit = args.get("limit", DEFAULT_ITEMS), args.get("limit", PAGE_LIMIT)
         self.period = {"since": window["since"], "until": window["until"], "actor": args.get("agent_id")}
-        self.names = {}
+        self.names, self.people = {}, People(uow)
 
     def section(self, name):
         try:
@@ -191,7 +192,8 @@ class _Review:
             return {**change(row), **({"status_line": cut(line, TEXT)} if line else {})}
 
         def created(row):
-            workers = [self.who(identity)["name"] or identity for identity in json.loads(row["workers"] or "[]")]
+            workers = [self.people.marked(identity, self.who(identity)["name"] or identity)
+                       for identity in json.loads(row["workers"] or "[]")]
             return {"at": row["at"], "task": self.task(row), "by": self.who(row["actor"]), "workers": workers}
 
         found = {"created": self.listed(CREATED, "t.created_by", f"t.created_at AS at, t.created_by AS actor, "

@@ -182,8 +182,8 @@ class ManagedAdapter:
         wanted = (session.get("conversation_id"), session.get("process_pid"), session.get("process_started"), session.get("owner"))
         if mine != wanted:
             return OwnerInputOutcome(DEFERRED, "stale_session")
-        # A running turn means "not ready" for a producer that does not steer (Telegram, broadcast, direct messages), exactly as
-        # a busy composer does in the terminal; Chat, nudges and recovery steer and are accepted by the host mid-turn.
+        # A running turn means "not ready" for a producer that does not steer (broadcast, direct messages), exactly as a busy
+        # composer does in the terminal; the owner's Chat and Telegram, nudges and recovery steer and are accepted mid-turn.
         if status.get("phase") in hosts.WORKING and not steer and not closing:
             return OwnerInputOutcome(DEFERRED, "turn_running")
         return None

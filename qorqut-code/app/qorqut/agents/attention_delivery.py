@@ -1,8 +1,8 @@
 """Durable transport claims for attention reminders.
 
-The two-phase hook claim separates a recoverable reservation from an emission
-whose result may be uncertain. All methods below run in the caller's admitted
-write transaction; eligibility is checked again in that same transaction.
+A due reminder is typed into Chat. ``HookClaims`` only settles or recovers what a
+hook of an older process had claimed. All methods below run in the caller's
+admitted write transaction; eligibility is checked again in that same transaction.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -103,13 +103,13 @@ class AttentionRuntime:
         self.runtime = runtime
         self.attention = runtime.application.ordubashy_attention
         # No reminder is delivered through the hook any more; a claim made by an older process can only settle.
-        self.hooks = HookClaims(lambda *_: False, self._delivered)
+        self.hooks = HookClaims(self._delivered)
 
     def _now(self):
         return _stamp(datetime.now(timezone.utc))
 
     def _text(self, uow, agent_id, kind):
-        """The one board reminder text shared by the hook and chat routes, with its board key; reads only."""
+        """The board reminder text, with its board key; reads only."""
         from qorqut.agents import attention_prompt
         view = self.runtime.application.policy.agent_resolver.require_agentic_view()
         with view.read_snapshot():
@@ -144,56 +144,6 @@ class AttentionRuntime:
         if agent_id == coordinator:
             snapshot['team'] = self.attention.team(uow, coordinator, self._now())
         return snapshot
-
-    def _verified_consumer(self, agent_id, consumer_id):
-        from qorqut.native_chat import store
-        with self.runtime.database.read() as uow:
-            profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
-        if not profile:
-            return False
-        chat = self.runtime.native_chat
-        observed = chat.probe.observe(profile)
-        reconciled = chat.registry.reconcile(profile, observed)
-        return bool(reconciled.live and reconciled.session
-                    and reconciled.session['conversation_id'] == consumer_id)
-
-    def hook_claim(self, agent_id, registration_id, consumer_id):
-        with self.runtime.native_chat.arbiter.locks(agent_id), self.runtime.application.writer_admission.writer():
-            if not self._verified_consumer(agent_id, consumer_id):
-                return None
-            # Every tool call asks, and a reminder is due once in minutes. The unit takes the writer only for
-            # what it has to write (a moved clock, a recovered or new occurrence).
-            self.runtime.database.write_if_needed(
-                lambda uow: self._claim_due(uow, agent_id, registration_id, consumer_id), operation='attention.hook_claim')
-            return None
-
-    def _claim_due(self, uow, agent_id, registration_id, consumer_id):
-        """The claim's one unit: bring this board's occurrence up to date; the hook never claims reminders.
-        Database work only, so the unit can be repeated."""
-        from qorqut.agents.attention import enrolled_board
-        self.runtime.application.ensure_writes_open(uow)
-        if not enrolled_board(uow, agent_id):
-            return None
-        binding = uow.connection.execute('SELECT * FROM native_session_owners WHERE agent_id=?', (agent_id,)).fetchone()
-        registered = uow.connection.execute('SELECT 1 FROM agent_activity WHERE agent_id=? AND session_id=? '
-            'AND registration_id=?', (agent_id, consumer_id, registration_id)).fetchone()
-        if not binding or not registered or binding['consumer_id'] != consumer_id:
-            return None
-        now = self._now()
-        self.hooks.recover_expired(uow, now, agent_id=agent_id)
-        self.reconcile_board(uow, agent_id, now)
-        return None
-
-    def hook_begin(self, agent_id, registration_id, claim):
-        with self.runtime.native_chat.arbiter.locks(agent_id), self.runtime.application.writer_admission.writer():
-            if not self._verified_consumer(agent_id, claim['claim_consumer_id']):
-                return False
-            with self.runtime.database.transaction(operation='attention.hook_begin') as uow:
-                self.runtime.application.ensure_writes_open(uow)
-                registered = uow.connection.execute('SELECT 1 FROM agent_activity WHERE agent_id=? AND session_id=? '
-                    'AND registration_id=?', (agent_id, claim['claim_consumer_id'], registration_id)).fetchone()
-                row = uow.connection.execute('SELECT agent_id FROM attention_reminders WHERE id=?', (claim['id'],)).fetchone()
-                return bool(registered and row and row['agent_id'] == agent_id and self.hooks.begin(uow, claim, self._now()))
 
     def hook_settle(self, agent_id, registration_id, claim):
         from pathlib import Path
@@ -522,53 +472,29 @@ class AttentionRuntime:
 
 
 class HookClaims:
-    """CAS protocol shared by the authenticated hook and reconciliation pass.
-
-    ``eligible`` must verify the current agent, binding, focus generation and
-    hook deadline in the supplied transaction. ``delivered`` rearms only when
-    the current focus and occurrence are still applicable.
+    """Recovers and settles hook claims of an older process. ``delivered`` rearms only when the current focus and
+    occurrence are still applicable.
     """
 
-    def __init__(self, eligible, delivered):
-        self.eligible = eligible
+    def __init__(self, delivered):
         self.delivered = delivered
 
-    def begin(self, uow, claim, now):
-        now = _stamp(_time(now))
-        conn = uow.connection
-        row = conn.execute('SELECT * FROM attention_reminders WHERE id=?', (claim['id'],)).fetchone()
-        if (not row or row['state'] != 'claimed' or row['route'] != 'hook'
-                or row['claim_token'] != claim['claim_token']
-                or row['claim_consumer_id'] != claim['claim_consumer_id']
-                or row['claim_binding_generation'] != claim['claim_binding_generation']
-                or row['focus_generation'] != claim['focus_generation']
-                or row['revision'] != claim['revision'] or row['emission_started_at'] is not None
-                or _time(now) >= _time(row['claim_expires_at'])
-                or not self.eligible(uow, row, claim['claim_consumer_id'], claim['claim_binding_generation'], now)):
-            return False
-        changed = conn.execute('UPDATE attention_reminders SET emission_started_at=?,updated_at=?,revision=revision+1 '
-            "WHERE id=? AND state='claimed' AND revision=? AND claim_token=? AND emission_started_at IS NULL",
-            (now, now, claim['id'], claim['revision'], claim['claim_token']))
-        return changed.rowcount == 1
-
-    def recover_expired(self, uow, now, *, agent_id=None):
+    def recover_expired(self, uow, now):
         # A begun emission has crossed the uncertainty boundary. In particular,
         # a lost begin response cannot be treated as an unstarted emission.
         now = _stamp(_time(now))
         conn = uow.connection
-        scope = ' AND agent_id=?' if agent_id is not None else ''
-        parameters = (now, now, agent_id) if agent_id is not None else (now, now)
         # Both updates below take the writer even when no claim has expired, which is the usual case.
-        if conn.execute("SELECT 1 FROM attention_reminders WHERE state='claimed' AND route='hook' AND claim_expires_at<=?"
-                        + scope + ' LIMIT 1', parameters[1:]).fetchone() is None:
+        if conn.execute("SELECT 1 FROM attention_reminders WHERE state='claimed' AND route='hook' AND claim_expires_at<=? "
+                        'LIMIT 1', (now,)).fetchone() is None:
             return 0, 0
         uncertain = conn.execute("UPDATE attention_reminders SET state='uncertain',updated_at=?,revision=revision+1 "
-            "WHERE state='claimed' AND route='hook' AND emission_started_at IS NOT NULL AND claim_expires_at<=?" + scope,
-            parameters).rowcount
+            "WHERE state='claimed' AND route='hook' AND emission_started_at IS NOT NULL AND claim_expires_at<=?",
+            (now, now)).rowcount
         pending = conn.execute("UPDATE attention_reminders SET state='pending',route=NULL,claim_token=NULL,"
             'claim_consumer_id=NULL,claim_binding_generation=NULL,claim_expires_at=NULL,updated_at=?,revision=revision+1 '
-            "WHERE state='claimed' AND route='hook' AND emission_started_at IS NULL AND claim_expires_at<=?" + scope,
-            parameters).rowcount
+            "WHERE state='claimed' AND route='hook' AND emission_started_at IS NULL AND claim_expires_at<=?",
+            (now, now)).rowcount
         return pending, uncertain
 
     def settle(self, uow, receipt, now):

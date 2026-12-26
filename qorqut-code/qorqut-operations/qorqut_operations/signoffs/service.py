@@ -42,6 +42,7 @@ from .notes import SignoffNotes, note_required
 from .notifications import SignoffNotifications
 from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection
+from .about import AboutTasks
 from .reports import ReportTasks
 from .sources import BRIEF_SUBMIT, SignoffSources
 from .submissions import Submissions, TABLES as SUBMISSION_TABLES, SCHEMA as SUBMISSION_SCHEMA
@@ -161,6 +162,7 @@ class SignoffService:
         self.inputs = InputRequests(self)
         self.sources = SignoffSources(self)
         self.reports = ReportTasks(self)
+        self.about = AboutTasks(self)
         self.drafts = DraftReviews(self)
         self.rejection = Rejection(self)
         self.submissions = Submissions(self)
@@ -1093,6 +1095,7 @@ class SignoffService:
                 staged = self.stage(proposer, descriptor, plan, InvocationOptions(
                     supersedes_signoff_id=row["id"], expected_superseded_status_revision=row["status_revision"]), uow)
                 revised = self._row(context, staged.signoff["id"], uow)
+                self.about.carry(context, row["id"], revised["id"], uow)
                 # The operation may say in its revised preview what the owner's edit was; a message edit says the usual.
                 note = plain(plan.preview).get("amend_note")
                 self.notes.append(context, revised, note if isinstance(note, str) and note.strip()

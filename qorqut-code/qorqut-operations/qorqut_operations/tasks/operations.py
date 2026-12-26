@@ -14,6 +14,8 @@ references, owner-work routing) arrives through ``TaskPorts``."""
 
 from __future__ import annotations
 
+from itertools import chain
+
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut_operations.application.catalog import CatalogContribution
@@ -29,6 +31,7 @@ from qorqut_operations.discussion.threads import (AUDIENCE, BODY, FOR_OWNER, REL
 from qorqut_operations.global_agents import global_agent_ids, is_global_agent
 from qorqut_operations.items import ItemResolver
 from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
+from qorqut_operations.projects.hierarchy import lineage
 from qorqut_operations.relationships import create_edge, related_rows
 from qorqut_operations.records.references import Ref, References
 from qorqut_operations.records.references import _bound
@@ -36,6 +39,7 @@ from qorqut_operations.records.locate import ScopeReach, named_record_scope
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.tags.catalog import LABELS_SCHEMA, distinct_labels, label_key, plan_item_tags
 from qorqut_operations.tasks import customers, events, lifecycle, links, progress
+from qorqut_operations.tasks import search as search_reads
 from qorqut_operations.tasks.kinds import KIND_INPUT, normalize_arguments, project_result, public_task
 from qorqut_operations.tasks.associated import TaskAssociatedRecords
 from qorqut_operations.tasks.detail import task_views
@@ -52,7 +56,7 @@ from qorqut_operations.tasks.records_list import TaskRecordsList
 from qorqut_operations.tasks.relocation import TaskRelocation, moved_location
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.tasks.schema import CLOSED_STATES, PAUSED_STATES, STATES
-from qorqut_operations.tasks.snooze import reconcile_snoozes
+from qorqut_operations.tasks.snooze import past_due, reconcile_snoozes
 from qorqut_operations.tasks.types import (KIND_SCHEMA, NEXT_STEP_SCHEMA, PROFILE_SCHEMA, STATE_SCHEMA,
                                            RECORD_TYPE_SCHEMA, STATUS_LINE_SCHEMA, TYPES, apply_attributes, attributes)
 from qorqut_operations.team_channel import reject_owner_team_write
@@ -92,7 +96,7 @@ CONFIG_RECORD_TYPES = (" Its record_types lists the record types extensions add,
                        "Give one as record_type in tasks_create or tasks_update.")
 FOLLOW = schema({"task_id": IDENTITY, "following": {"type": "boolean"}}, ("task_id", "following"))
 
-# A typed attribute of a stored Task in SQL, and the lines a search reads besides its title, id and comments, each after a space.
+# A typed attribute of a stored Task in SQL, and the Task's own lines a search reads besides its title and id, each after a space.
 ATTRIBUTE = """COALESCE(json_extract(fields_json, '$."$task".{}'), '{}')"""
 LINES = {name: "' ' || " + ATTRIBUTE.format(name, "") for name in ("overview", "status_line", "next_step")}
 TASK_LINES = " || ".join(LINES.values())
@@ -183,8 +187,10 @@ class TaskOperations:
                            "include_closed": {"type": "boolean"}, "include_paused": {"type": "boolean"}, "blocked": {"type": "boolean"},
                            "due_before": DATE,
                            "search": {"type": "string", "maxLength": 500, "description": "One text, found anywhere in the title, id, overview, "
-                                      "status line, next step or a comment. scope=global holds only the Global project's own Tasks, not "
-                                      "every project's. " + HELP},
+                                      "status line, next step, comments or what holds on a timeline (goal, decision, fact, progress). match: "
+                                      "where a hit holds it, of which date, the passage. projects: projects whose own timeline holds it (this "
+                                      "one and those above it; scope=global: all); search one of projects_not_shown with its project_id. "
+                                      "scope=global lists only the Global project's own Tasks. " + HELP},
                            "parent_id": {"anyOf": [IDENTITY, {"type": "null"}], "description": instruction_text('operations-children-of-this-parent-or-null-for-top')},
                            "snooze_filter": {"enum": ["active", "snoozed", "all"], "default": "active",
                                              "description": instruction_text('operations-defaults-to-not-currently-snoozed-snoozed-tasks-are')}},
@@ -515,7 +521,10 @@ class TaskOperations:
                               and not directed(ctx, row["id"], uow)]}
 
     def list_tasks(self, ctx, arguments, uow, configuration, now):
-        filters = self.filters(arguments, now)
+        search = arguments.get("search")
+        # A Task's timeline entries, and passages of its texts, go to whoever may read the Task itself.
+        reads = bool(search) and self.reach(ctx, uow, "tasks_get").can_read(ctx.project_id)
+        filters = self.filters(arguments, now, reads)
         where, parameters = " AND ".join(sql for _, sql, _ in filters), [value for *_, values in filters for value in values]
         states = [name for name in STATES if not self.state_filters(arguments, name)]
         if states == list(STATES):
@@ -527,12 +536,40 @@ class TaskOperations:
             tasks = [task for task in self.project_input(ctx, tasks, uow) if task['status'] in states]
             selected, cursor = page(tasks, arguments, ctx.project_id, "tasks_list")
         result = {"tasks": self.details(ctx, selected, uow, now), "next_cursor": cursor}
-        if arguments.get("search") and not arguments.get("cursor") and not self.holds(ctx, arguments["search"], selected, uow):
-            result.update(self.unfound(ctx, arguments, filters, selected, uow))
+        if not search:
+            return result
+        if reads:
+            search_reads.mark_tasks(uow, ctx.project_id, result["tasks"], search.casefold(),
+                                    lambda ids: self.comments_with(search, ctx.project_id, uow, ids), self.ports.handovers)
+        if not arguments.get("cursor"):
+            names, readable = self.projects_searched(ctx, uow)
+            result.update(search_reads.project_rows(uow.connection, names, readable, search.casefold()))
+            if not self.holds(ctx, search, selected, uow, reads):
+                result.update(self.unfound(ctx, arguments, filters, selected, list(filter(readable, names)), uow))
         return result
 
+    def reach(self, ctx, uow, operation):
+        """The scopes the caller may enter and, per scope, whether it may use ``operation``, a Task read."""
+        return ScopeReach(self.application, ctx, uow, operation, lambda ctx, uow: task_context(ctx, {"scope": "global"}, uow))
+
+    def projects_searched(self, ctx, uow):
+        """The projects whose own timelines a search reads, as ``{id: name}``: the selected one and those above it, from
+        Global every one; and the test of whether the caller may read one of those timelines. An owner session stays in
+        its project."""
+        # The host registers the timeline read; without it there are no timelines to read.
+        if not self.application.registry.known("timeline_get"):
+            return {}, None
+        reach = ScopeReach(self.application, ctx, uow, "timeline_get")
+        if ctx.owner_session_project_id is not None:
+            asked = [ctx.project_id]
+        elif ctx.project_id:
+            asked = [row["id"] for row in lineage(uow.connection, ctx.project_id)]
+        else:
+            asked = reach.names
+        return {project: reach.names[project] for project in asked if project in reach.names}, reach.can_read
+
     @staticmethod
-    def filters(arguments, now):
+    def filters(arguments, now, timelines=False):
         """The call's filters as ``(name, sql, values)``, save those on the status (see ``state_filters``)."""
         filters = []
         snooze_filter = arguments.get("snooze_filter", "active")
@@ -562,10 +599,12 @@ class TaskOperations:
             filters.append(("tags", "EXISTS (SELECT 1 FROM item_tags i JOIN tags t ON t.id=i.tag_id WHERE i.project_id IS tasks.project_id "
                             "AND i.item_type='task' AND i.item_id=tasks.id AND t.label_key=?)", [label_key(label)]))
         if arguments.get("search"):
-            # Title, id, overview, status line, next step and comments, case-insensitively.
-            filters.append(("search", f"(instr(qorqut_casefold(title || ' ' || id || {TASK_LINES}), ?) > 0 OR EXISTS (SELECT 1 FROM thread_messages m "
+            # Title, id, overview, status line, next step, with ``timelines`` what holds on the Task's timeline, and
+            # comments, case-insensitively.
+            entries = f" OR {search_reads.TASK_ENTRY_HOLDS}" if timelines else ""
+            filters.append(("search", f"(instr(qorqut_casefold(title || ' ' || id || {TASK_LINES}), ?) > 0{entries} OR EXISTS (SELECT 1 FROM thread_messages m "
                             "WHERE m.project_id IS tasks.project_id AND m.item_type='task' AND m.item_id=tasks.id AND m.kind='comment' "
-                            "AND instr(qorqut_casefold(m.body), ?) > 0))", [arguments["search"].casefold()] * 2))
+                            "AND instr(qorqut_casefold(m.body), ?) > 0))", [arguments["search"].casefold()] * (3 if timelines else 2)))
         if "blocked" in arguments:
             # A blocker counts while it exists and is not closed (its stored status, as ``unresolved_blockers`` reads it).
             filters.append(("blocked", ("" if arguments["blocked"] else "NOT ") + "EXISTS (SELECT 1 FROM relationships r JOIN tasks b "
@@ -581,20 +620,29 @@ class TaskOperations:
                                          ("closed", not arguments.get("include_closed", True) and status in CLOSED_STATES),
                                          ("paused", not arguments.get("include_paused", True) and status in PAUSED_STATES)) if hides]
 
-    def holds(self, ctx, search, tasks, uow):
+    def holds(self, ctx, search, tasks, uow, timelines):
         """Whether a listed Task holds the searched text at the start of a word: "art" is only inside "part"."""
-        return any(stands(search, " ".join([task["title"], task["id"], *(attributes(task)[name] or "" for name in LINES)]))
-                   for task in tasks) or bool(tasks) and any(stands(search, row["body"]) for row in self.comments_with(
-                       search, ctx.project_id, uow, [task["id"] for task in tasks]))
+        if any(stands(search, " ".join([task["title"], task["id"], *(attributes(task)[name] or "" for name in LINES)]))
+               for task in tasks):
+            return True
+        ids = [task["id"] for task in tasks]
+        if not ids:
+            return False
+        said = (row["body"] for row in self.comments_with(search, ctx.project_id, uow, ids))
+        filed = (row["text"] for row in search_reads.standing_entries(
+            uow.connection, "task", f"e.project_id IS ? AND e.item_id IN ({','.join('?' * len(ids))})",
+            [ctx.project_id, *ids], search.casefold())) if timelines else ()
+        return any(stands(search, text) for text in chain(said, filed))
 
-    def unfound(self, ctx, arguments, filters, listed, uow):
+    def unfound(self, ctx, arguments, filters, listed, projects, uow):
         """What a search says when no listed Task holds its text at the start of a word: ``left_out``, the Tasks that do and
         that its scope or filters kept out, and when there are none ``near_spellings``, the words spelled alike.
 
         Both look in every scope where the caller may list Tasks, and nowhere else. When nothing is listed and no Task holds
-        the text, those with it inside another word are left out, as the search itself would have listed them."""
+        the text, those with it inside another word are left out, as the search itself would have listed them. A word the
+        timeline of one of ``projects`` holds is not misspelled."""
         search, needle = arguments["search"], arguments["search"].casefold()
-        reach = ScopeReach(self.application, ctx, uow, "tasks_list", lambda ctx, uow: task_context(ctx, {"scope": "global"}, uow))
+        reach, reads = self.reach(ctx, uow, "tasks_list"), self.reach(ctx, uow, "tasks_get")
         # The selected scope first. An owner session stays in its project.
         others = [] if ctx.owner_session_project_id is not None else [scope for scope in (None, *reach.names) if reach.can_read(scope)]
         scopes = {scope: reach.names.get(scope, "this project") if scope else "Global" for scope in dict.fromkeys([ctx.project_id, *others])}
@@ -603,13 +651,18 @@ class TaskOperations:
             f"SELECT id,title,project_id,status,{TASK_LINES} AS lines"
             + "".join(f",({sql}) AS passes_{n}" for n, (_, sql, _) in enumerate(given))
             + " FROM tasks WHERE project_id IS ? ORDER BY created_at DESC,id DESC", [*(value for *_, values in given for value in values), scope])]
-        said = {}
+        said, filed = {}, {}
         for scope in scopes:
             for row in self.comments_with(search, scope, uow):
                 said[scope, row["item_id"]] = said.get((scope, row["item_id"])) or stands(search, row["body"])
+        for row in search_reads.standing_entries(uow.connection, "task"):
+            scope = row["project_id"]
+            if scope in scopes and reads.can_read(scope):
+                filed[scope, row["item_id"]] = filed.get((scope, row["item_id"]), "") + "\n" + row["text"]
         holding, inside = [], []
         for task in tasks:
-            text, comment = f"{task['title']} {task['id']}{task['lines']}", said.get((task["project_id"], task["id"]))
+            key = task["project_id"], task["id"]
+            text, comment = f"{task['title']} {task['id']}{task['lines']}{filed.get(key, '')}", said.get(key)
             if comment or stands(search, text):
                 holding.append(task)
             elif comment is not None or needle in text.casefold():
@@ -617,10 +670,12 @@ class TaskOperations:
         result = {}
         if holding or inside and not listed:
             result["left_out"] = self.left_out(ctx, arguments, given, holding or inside, scopes, uow)
-        near = near_spellings(search, ((self.place(task, scopes), task["title"] + task["lines"]) for task in tasks)) if not holding else None
+        on_projects = "\n".join(row["text"] for row in search_reads.project_entries(uow.connection, projects))
+        near = near_spellings(search, ((self.place(task, scopes), task["title"] + task["lines"] + filed.get((task["project_id"], task["id"]), ""))
+                                       for task in tasks)) if not holding and not stands(search, on_projects) else None
         if near:
             # Comments are too many to compare, but one word of a longer search that a comment holds as written is not misspelled.
-            written = {asked for asked in {word["asked"] for word in near["words"]} - {search} if any(
+            written = {asked for asked in {word["asked"] for word in near["words"]} - {search} if stands(asked, on_projects) or any(
                 stands(asked, row["body"]) for scope in scopes for row in self.comments_with(asked, scope, uow))}
             words = [word for word in near["words"] if word["asked"] not in written]
             result.update({"near_spellings": {**near, "words": words}} if words else {})
@@ -630,7 +685,7 @@ class TaskOperations:
     def comments_with(text, scope, uow, task_ids=()):
         """The comments on one scope's Tasks, or on these Tasks of it, that hold the text anywhere."""
         return uow.connection.execute(
-            "SELECT item_id,body FROM thread_messages WHERE project_id IS ? AND item_type='task' AND kind='comment' "
+            "SELECT id,item_id,author_id,created_at,body FROM thread_messages WHERE project_id IS ? AND item_type='task' AND kind='comment' "
             + (f"AND item_id IN ({','.join('?' * len(task_ids))}) " if task_ids else "") + "AND instr(qorqut_casefold(body), ?) > 0",
             (scope, *task_ids, text.casefold()))
 
@@ -952,8 +1007,12 @@ class TaskOperations:
                 self.on_change(ctx, uow, earlier, later, carried=True)
         if plan.operation_name == "tasks_update" and "evidence" in plan.arguments:
             # After the changes and in their transaction: a refused change raised above, so nothing was saved.
-            return progress.record(self, ctx, identity, plain(plan.arguments["evidence"]), uow)
-        return self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
+            answer = progress.record(self, ctx, identity, plain(plan.arguments["evidence"]), uow)
+        else:
+            answer = self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})},
+                               uow)
+        late = past_due(before and before["row"], after["row"])
+        return {**answer, "snoozed_past_due": late} if late else answer
 
     def announce(self, ctx, uow, plan, before, after, comments, *, emit=True, outcome_notice=None):
         """Follows, the thread's system entry and the one event of an operation, derived from the committed difference."""
@@ -993,7 +1052,7 @@ class TaskOperations:
     def reconcile_snoozes(self, uow, *, now=None, limit=500):
         """The host lifecycle's one call: wake every passed snooze generation once, routed through this service's ``Routing`` port."""
         reconcile_outcomes(uow, self.ports.routing, now=now, limit=limit)
-        return reconcile_snoozes(uow, self.ports.routing, now=now, limit=limit)
+        return reconcile_snoozes(uow, self.ports.routing, now=now, limit=limit, handovers=self.ports.handovers)
 
     # -- measured values -------------------------------------------------------------------------------------------
 

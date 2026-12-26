@@ -309,9 +309,9 @@ class FreshTest(FastmailCase):
         self.assertEqual(extension.global_capabilities(), ("manage_fastmail",))
         self.assertEqual(sorted(extension.error_statuses()), ["fastmail_account_mismatch", "fastmail_request_conflict",
                                                               "fastmail_sender_identity_denied"])
-        self.assertEqual(len(extension.owner_routes()), 3)
+        self.assertEqual(len(extension.owner_routes()), 4)
         self.assertEqual(sorted(key[1][-1] for key in self.selection.routes()[0] if key[1][:3] == ("root", "extensions", "fastmail")),
-                         ["fastmail_capabilities_get", "fastmail_message_get", "fastmail_thread_get"])
+                         ["fastmail_capabilities_get", "fastmail_message_get", "fastmail_thread_get", "file"])
         self.assertIsNotNone(extension.assets())
 
     def test_the_card_is_drawn_from_the_manifest_with_one_secret_field(self):

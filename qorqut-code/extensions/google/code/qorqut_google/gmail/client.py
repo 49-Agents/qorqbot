@@ -84,11 +84,11 @@ class GmailClient:
     def _route(self, path: str) -> str:
         return "/accounts/" + quote(self.account_id(), safe="") + (("/" + path.lstrip("/")) if path else "/metadata")
 
-    def call(self, path, *, params=None, method="GET", json=None, missing=False):
+    def call(self, path, *, params=None, method="GET", json=None, missing=False, **wait):
         """One engine request for the connected account. ``missing`` turns the engine's not-found into ``None``."""
         route = self._route(path)
         try:
-            result = self.host.engine().request(method, route, params=params, **({"json": json} if json is not None else {}))
+            result = self.host.engine().request(method, route, params=params, **({"json": json} if json is not None else {}), **wait)
         except DomainError as exc:
             if missing and exc.code in MISSING:
                 return None
@@ -142,7 +142,9 @@ class GmailClient:
 
     def mutation(self, request_id, action, payload):
         """Post one action. The caller never posts again after an uncertain result."""
-        return self.call("actions", method="POST", json={**payload, "request_id": request_id, "action": action})
+        return self.call("actions", method="POST", json={**payload, "request_id": request_id, "action": action},
+                         # The engine answers after Google has the files; large ones outlast the usual wait.
+                         **({"timeout": 90} if payload.get("attachments") else {}))
 
     def receipt(self, request_id):
         return self.call("actions/" + quote(request_id, safe=""), missing=True)

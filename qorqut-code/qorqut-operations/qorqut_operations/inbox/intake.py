@@ -100,8 +100,12 @@ def owner_record(service, row, uow):
             row['actor_id'] == owner and 'note_added' in row['event_type'].split(',')) else []
     else:
         prefix = 'task-note:'
-        notes = uow.connection.execute("SELECT id,body FROM thread_messages WHERE event_id=? AND kind='comment' "
-            'AND author_id=? AND recorder_id=? ORDER BY created_at,id', (row['id'], owner, owner)).fetchall()
+        # A comment's event is about the item it stands on. Naming every scope, the item types and the item lets the index find
+        # the comments without reading the whole table.
+        notes = uow.connection.execute('SELECT id,body FROM thread_messages WHERE (project_id IS NULL OR project_id IN '
+            "(SELECT id FROM projects)) AND item_type IN ('task','action','table') AND item_id=? AND event_id=? "
+            "AND kind='comment' AND author_id=? AND recorder_id=? ORDER BY created_at,id",
+            (row['source_id'], row['id'], owner, owner)).fetchall()
     if not notes:
         return None
     return {'kind': 'owner_note', 'record': record,
@@ -335,6 +339,8 @@ def detail(service, ctx, uow, event):
         found = owner_message(uow, (record['kind'], identity))
     result = {'input': value, 'asks': asks(found) if found else [], 'links': [], 'receipt_ids': [],
               'missing_evidence': missing_evidence(found) if found else []}
+    if 'linked_tasks' in item:
+        result['linked_tasks'] = item['linked_tasks']
     if found:
         result['links'], result['receipt_ids'] = links(uow, identity, found)
     source_version = version(row, found if submitted else None)

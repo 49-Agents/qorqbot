@@ -29,6 +29,7 @@ from qorqut_operations.application.plans import PlanBuilder, apply_records, ref,
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.tasks.schema import CLOSED_STATES
 from qorqut_operations.tasks.types import LINE_LIMIT
+from qorqut_operations.tasks.workers import People
 
 from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
 from qorqut.composition import public_ids as host_public_ids
@@ -849,8 +850,8 @@ class CompactionHandoff:
             f"AND t.status NOT IN ({','.join('?' * len(CLOSED_STATES))}) AND w.value<>? ORDER BY t.updated_at DESC LIMIT ?",
             (*CLOSED_STATES, agent_id, WORKER_LINES)).fetchall()
         public = host_public_ids.names(uow, [("task", row["id"]) for row in rows])
-        by_worker = {}
+        people, by_worker = People(uow), {}
         for row in rows:
-            by_worker.setdefault(names.get(row["worker"]) or row["worker"], []).append(
+            by_worker.setdefault(people.marked(row["worker"], names.get(row["worker"]) or row["worker"]), []).append(
                 f"\"{row['title']}\" ({public.get(row['id'], row['id'])})")
         return [f"- {worker}: " + "; ".join(titles) for worker, titles in sorted(by_worker.items())]

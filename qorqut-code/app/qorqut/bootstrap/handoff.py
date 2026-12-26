@@ -64,7 +64,7 @@ def pending_path(root, item):
     return root / 'state/agent-recovery' / f"{item['registration_id']}-{item['session_id']}.json"
 
 
-def offer(root, registration_path, registration, native, body, revision=None):
+def offer(root, registration_path, registration, native, body, revision=None, reuse=True):
     """Reuse only a result or in-flight request for this identity and revision."""
     result = result_path(root, native)
     pending = pending_path(root, native)
@@ -76,7 +76,7 @@ def offer(root, registration_path, registration, native, body, revision=None):
         usable = body.get('event') == 'prompt' or bool((saved.get('response') or {}).get('mandatory_context')) or bool(saved.get('error'))
         matching_result = (same(saved, native) and usable and (revision is None or saved_revision == revision)
                            and (not item.get('request_id') or item.get('request_id') == saved.get('request_id')))
-        recent = (revision is not None and matching_result and saved.get('consumed') and not saved.get('error')
+        recent = (reuse and revision is not None and matching_result and saved.get('consumed') and not saved.get('error')
                   and body.get('event') == 'prompt' and body.get('last_effective_config_id')
                   == (saved.get('response') or {}).get('effective_config_id')
                   and 0 <= time.time() - saved.get('published_at', 0) < 30)
@@ -91,7 +91,8 @@ def offer(root, registration_path, registration, native, body, revision=None):
     return result
 
 
-def request(registration_path, registration, native, body):
+def request(registration_path, registration, native, body, *, reuse=True):
+    """``reuse`` off: a result another input already consumed does not answer this one."""
     config = installation_config()
     if not native or not config or not running(Path(config['root'])):
         return None
@@ -99,14 +100,14 @@ def request(registration_path, registration, native, body):
     root = Path(config['root'])
     deadline = time.monotonic() + HOOK_WAIT
     with open_observer(root, deadline) as observer:
-        return _request_with_observer(root, registration_path, registration, native, body, deadline, observer)
+        return _request_with_observer(root, registration_path, registration, native, body, deadline, observer, reuse)
 
 
-def _request_with_observer(root, registration_path, registration, native, body, deadline, observer):
+def _request_with_observer(root, registration_path, registration, native, body, deadline, observer, reuse=True):
     # A hint can schedule an authenticated refresh but never authorize delivery.
     # Both successful paths below require the full observation before returning.
     revision = observer.hint()
-    result = offer(root, registration_path, registration, native, body, revision)
+    result = offer(root, registration_path, registration, native, body, revision, reuse)
     while True:
         saved = read(result)
         response = saved.get('response') or {}
@@ -118,10 +119,10 @@ def _request_with_observer(root, registration_path, registration, native, body, 
             current = observer.observe()
             if current != revision:
                 revision = current
-                offer(root, registration_path, registration, native, body, revision)
+                offer(root, registration_path, registration, native, body, revision, reuse)
                 continue
             return response, saved
-        if matching and saved.get('consumed') and body.get('event') == 'prompt' and not saved.get('error'):
+        if reuse and matching and saved.get('consumed') and body.get('event') == 'prompt' and not saved.get('error'):
             if (body.get('last_effective_config_id') == response.get('effective_config_id')
                     and 0 <= time.time() - saved.get('published_at', 0) < 30):
                 current = observer.observe()

@@ -6,6 +6,7 @@ rate-limits flares, and preparation restores the protective deny list. No client
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from datetime import timedelta
@@ -429,7 +430,7 @@ class FeedbackCompositionTests(unittest.TestCase):
         previous = {'registration_id': 'reg', 'effective_config_id': 'cfg'}
         event = {'hook_event_name': 'PostToolUse', 'session_id': SESSION}
         output = {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': 'notes_register'}}
-        delivered = []
+        printed = io.StringIO()
         with mock.patch.object(activity_context, 'installation_config', return_value={'root': '/tmp'}), \
              mock.patch.object(activity_context, 'load_registration', return_value=registration), \
              mock.patch.object(hook, 'session_owner', return_value='1:2'), \
@@ -437,13 +438,12 @@ class FeedbackCompositionTests(unittest.TestCase):
              mock.patch.object(activity_context.handoff, 'read', side_effect=[handoff, previous]), \
              mock.patch.object(activity_context.handoff, 'same', return_value=True), \
              mock.patch.object(activity_context.recovery, 'locked', return_value=nullcontext()), \
-             mock.patch.object(activity_context.recovery, 'read', return_value={'owner': '1:2', 'failure_id': 'f'}), \
+             mock.patch.object(activity_context.recovery, 'read', return_value={'owner': '1:2', 'failure_id': 'f', 'told': True}), \
              mock.patch.object(activity_context.recovery, 'clear'), \
              mock.patch.object(activity_context, 'write_json_private'), \
              mock.patch.object(instructions, 'from_prepared', return_value=SimpleNamespace(render=lambda _: 'Recovered.')):
-            self.assertTrue(activity_context.emit(event, Path('/tmp/registration'), 'codex', output, None,
-                                                  deliver=lambda value, _: delivered.append(value) or True))
-        self.assertEqual(delivered[0]['hookSpecificOutput']['additionalContext'], 'notes_register\n\nRecovered.')
+            self.assertTrue(activity_context.emit(event, Path('/tmp/registration'), 'codex', output, printed))
+        self.assertEqual(json.loads(printed.getvalue())['hookSpecificOutput']['additionalContext'], 'notes_register\n\nRecovered.')
 
 
 class FlarePostTests(unittest.TestCase):
@@ -518,8 +518,7 @@ class RouteTests(unittest.TestCase):
         api = HTTPAPI.__new__(HTTPAPI)
         self.actor = SimpleNamespace(registration_id="reg-1", principal=SimpleNamespace(id="agent-1"))
         api.runtime = SimpleNamespace(require_authority=lambda: None,
-                                      agent_context=lambda principal, **_: SimpleNamespace(principal_id=principal.id),
-                                      attention_runtime=SimpleNamespace(hook_claim=lambda *args: {'owner': list(args)}))
+                                      agent_context=lambda principal, **_: SimpleNamespace(principal_id=principal.id))
         api.authentication = SimpleNamespace(agent=lambda _header: self.actor)
         api.origins = SimpleNamespace(validate=lambda _request, mutation=False: None)
         api.agent_routes = {}
@@ -563,12 +562,9 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 422)
                 report.assert_not_called()
 
-    def test_existing_attention_claim_still_uses_its_original_contract(self):
+    def test_a_request_for_a_reminder_is_refused(self):
+        # A hook copy installed before this version still asks; it prints its own answer when it is refused.
         response = self.post({'registration_id': 'reg-1', 'session_id': 's', 'action': 'claim'})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['data']['result'], {'owner': ['agent-1', 'reg-1', 's']})
-        response = self.post({'registration_id': 'reg-1', 'session_id': 's', 'action': 'claim',
-                              'project_folder': 'projects/p'})
         self.assertEqual(response.status_code, 422)
 
 

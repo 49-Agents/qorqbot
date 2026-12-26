@@ -6,12 +6,15 @@ import unittest
 from unittest.mock import patch
 
 from qorqut.domains.owner_inputs import OwnerInputs
+from qorqut.inbox import lasting_rule
 from qorqut.inbox.resolve import InboxResolve
 from qorqut.intake_contracts import CompactReceipt, FullReceipt
 from qorqut.transport.mcp_presentation import present
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.records import public_ids
 from qorqut_operations.signoffs.dependencies import dependency_ended
+from qorqut_operations.timeline import filing
 import test_signoff_submissions as fixture
 
 NEXT = '2099-01-01T00:00:00Z'
@@ -293,6 +296,68 @@ class InboxResolveTests(unittest.TestCase):
         self.refused(self.call(items, event_id=None, expected_version=None), 'validation_error')
         self.assertEqual(self.state(), before)
         self.assertEqual(self.count('intake_ledger'), 0)
+
+    # ----- a lasting rule in his words -----------------------------------------------------------------------------
+
+    def test_a_lasting_rule_in_his_words_is_pointed_out_once_and_refuses_nothing(self):
+        self.intake(notes='Looks right. From now on send me one summary a day.')
+        # The call that says it may also hold a refused item, and then answers as an error.
+        result = self.call([{'kind': 'information', 'text': 'Approved'}, {'kind': 'result', 'text': 'Sent'}])
+        first = plain(result.data)
+        self.assertEqual((result.status, [entry['clause'] for entry in first['missing']]), ('error', ['c2']))
+        self.assertIn('"From now on send me one summary a day."', first['lasting_rule'])
+        self.assertNotIn('Looks right', first['lasting_rule'])
+        self.assertEqual(present('inbox_resolve', result.to_dict())['data']['lasting_rule'], first['lasting_rule'])
+        self.assertNotIn('lasting_rule', self.resolve([{'kind': 'information', 'clause': 'c1'}]))
+        answered = self.resolve([{'kind': 'information', 'clause': 'c1', 'rule': {'one_time': True}}])
+        self.assertEqual((answered['remaining'], answered['conflicts']), (['c2'], []))
+        self.assertEqual(self.state()['dispositions'][0]['rule'], {'one_time': True})
+
+    def test_an_item_says_where_the_rule_went_and_only_to_something_filed(self):
+        self.intake(notes='Never post on weekends.')
+        with self.db.transaction() as uow:
+            [decision] = filing.write(uow.connection, {'type': 'task', 'id': 'work', 'project_id': None},
+                                      [{'action': 'add', 'kind': 'decision', 'text': 'Post on weekdays only'}], [],
+                                      created_by=self.worker.principal_id, at='2026-11-02T00:00:00.000000Z')['entries']
+            shown = public_ids.public_for(uow.connection, decision, 'timeline')
+        for unfiled in ('made-up', self.signoff['id']):
+            receipt = self.resolve([{**self.work(), 'rule': {'id': unfiled}}] if unfiled == 'made-up' else
+                                   [{**self.work(), 'clause': 'c1', 'rule': {'id': unfiled}}])
+            self.assertEqual(receipt['missing'], [{'clause': 'c1', 'kind': 'track', 'fields': ['rule']}])
+            self.assertNotIn('lasting_rule', receipt)
+        self.assertEqual(self.count('task_outcomes'), 0)
+        # A tracked record that also says where its rule went still passes the check against its Task.
+        done = self.resolve([{**self.work(), 'clause': 'c1', 'rule': {'id': shown}}], complete=True)
+        self.assertEqual(done['event_state'], 'handled')
+        self.assertEqual(self.state()['dispositions'][0]['rule'], {'id': decision})
+        self.assertEqual(self.resolve([{**self.work(), 'clause': 'c1'}])['conflicts'], [])
+        self.refused(self.call([{'kind': 'information', 'text': 'A fact', 'rule': {}}]), 'validation_error')
+
+    def test_the_older_handling_tool_keeps_where_a_rule_went(self):
+        self.intake()
+        self.resolve([{'kind': 'information', 'text': 'A fact', 'rule': {'one_time': True}}])
+        generation = self.ok(self.handle_op('claim', self.signoff, self.submission,
+                                            handler_version='old'))['submission']['processing']['generation']
+        [clause] = self.ok(self.handle_op('resolve', self.signoff, self.submission, generation=generation,
+                                          clauses=[{'kind': 'informational', 'text': 'A fact'}]))['submission']['processing']['clauses']
+        self.ok(self.handle_op('handle', self.signoff, self.submission, generation=generation,
+                               dispositions=[{'clause_id': clause['id'], 'kind': 'no_action', 'reason': 'A fact'}]))
+        self.assertEqual((self.state()['status'], self.state()['dispositions'][0]['rule']), ('handled', {'one_time': True}))
+
+    def test_only_clear_words_of_the_owners_own_count_as_a_rule(self):
+        for said in ('Always send the link.', 'Please never post on Sundays.', 'By default use the small model.',
+                     "Don't ask me about fonts.", 'New rule for now: no posting.', 'No more long letters.',
+                     'i dont want to be told about labels', 'Do this until I say otherwise.', 'I never want to see it again.'):
+            self.assertIsNotNone(lasting_rule.quoted([said]), said)
+        for said in ('Never mind, send it.', 'He never got your question.', 'It always fails here.', "Don't send this one.",
+                     'As always, thanks.', 'Do we always need a video?', 'Do not ask me this time, just send it.',
+                     'Send no more than five.', '> always use the metric units', 'Toujours envoyer le lien.',
+                     '[In reply to your earlier message x: "I will always ask first."]\nyes',
+                     '<pasted_content id="ab">\nAlways wear a helmet.\n</pasted_content id="ab">\nsee this',
+                     '[Audio file saved: /x (audio/mpeg, 1 MB), transcribed automatically. It may contain mistakes.]\n'
+                     'We never ship late.'):
+            self.assertIsNone(lasting_rule.quoted([said]), said)
+        self.assertIsNotNone(lasting_rule.quoted(['[Voice note 0:05, transcribed automatically.]\nAlways call first.']))
 
     # ----- another agent -------------------------------------------------------------------------------------------
 

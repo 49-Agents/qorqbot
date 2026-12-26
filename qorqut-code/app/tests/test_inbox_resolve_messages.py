@@ -72,6 +72,10 @@ class OwnerMessageTests(unittest.TestCase):
                                                                      **args}, {'idempotency_key': new_id()})
 
     resolve = fixture.InboxResolveTests.resolve
+    intake = fixture.InboxResolveTests.intake
+    state = fixture.InboxResolveTests.state
+    post, posted, respond, inbox_result, item, event_id, submit, read_submission = (getattr(fixture.InboxResolveTests, name)
+        for name in ('post', 'posted', 'respond', 'inbox_result', 'item', 'event_id', 'submit', 'read_submission'))
 
     def acknowledged(self, event):
         return self.one('SELECT acknowledged_at FROM inbox_deliveries WHERE event_id=?', event)[0]
@@ -151,12 +155,12 @@ class OwnerMessageTests(unittest.TestCase):
 
     # ----- a message to the inbox, as one from Telegram ------------------------------------------------------------
 
-    def message(self, identity='m', sender=None):
+    def message(self, identity='m', sender=None, body='Is the lease sent?'):
         event = self.event('agent_messages', identity, 'direct_message')
         sender = sender or self.owner
         self.sql('INSERT INTO agent_messages(id,event_id,sender_id,recipient_id,thread_id,body,created_at,current_sender_id,'
-                 "current_recipient_id) VALUES(?,?,?,?,?,'Is the lease sent?',?,?,?)", identity, event, sender,
-                 self.worker.principal_id, identity, AT, sender, self.worker.principal_id)
+                 "current_recipient_id) VALUES(?,?,?,?,?,?,?,?,?)", identity, event, sender,
+                 self.worker.principal_id, identity, body, AT, sender, self.worker.principal_id)
         return event
 
     def test_the_owners_inbox_message_is_recorded_like_a_chat_message(self):
@@ -171,6 +175,22 @@ class OwnerMessageTests(unittest.TestCase):
         self.settle((fixture.NEXT, 'answer'))
         self.assertEqual(self.resolve(source={'kind': 'owner_chat', 'id': 'message:m'})['event_state'], 'handled')
         self.assertIsNotNone(self.acknowledged(event))
+
+    def test_a_rule_in_a_note_or_an_inbox_message_is_quoted(self):
+        source = self.note('n', self.event('tasks', 'work', 'updated'), text='Always order two spares.')
+        receipt = self.resolve([{'kind': 'information', 'text': 'Spares'}], source=source)
+        self.assertIn('"Always order two spares."', receipt['lasting_rule'])
+        event = self.message(body='[Telegram message m]\nFrom now on send it as one file.')
+        receipt = self.resolve([{'kind': 'information', 'text': 'Files'}], event_id=event)
+        self.assertIn('"From now on send it as one file."', receipt['lasting_rule'])
+
+    def test_where_the_rule_went_stays_on_an_answer_the_host_fills_in(self):
+        source = self.turn(self.worker.principal_id)
+        self.resolve([{'kind': 'answer', 'text': 'Asked for the price', 'pending_reply': True, 'rule': {'one_time': True}}],
+                     source=source, complete=True)
+        self.settle((fixture.NEXT, 'answer'))
+        self.assertIn('"rule"', self.one('SELECT dispositions_json FROM intake_ledger')[0])
+        self.assertEqual(self.resolve(source=source)['event_state'], 'handled')
 
     def test_an_agents_message_stays_a_notification_and_the_refusal_names_the_way(self):
         event = self.message(sender=self.agent('session').principal_id)
@@ -264,6 +284,83 @@ class OwnerMessageTests(unittest.TestCase):
         self.resolve([self.work(text='Watch it', task_id='work')], source=source)
         receipt = self.resolve([{**result, 'clause': 'c1'}], source=source, complete=True)
         self.assertEqual((receipt['event_state'], receipt['saved'][0]['id']), ('handled', written.receipt_id))
+
+    # ----- how the owner was told ----------------------------------------------------------------------------------
+
+    def status(self):
+        return self.listed()['status']
+
+    def test_a_result_stays_untold_until_a_reply_written_after_it_is_named(self):
+        source, early = self.turn(self.worker.principal_id), self.reply('On it.')
+        self.resolve([self.work(text='Watch it', task_id='work')], source=source)
+        written = self.app.invoke(self.worker, 'tasks_update', {'scope': 'global', 'task_id': 'work',
+                                  'changes': {'title': 'Sent it'}}, {'idempotency_key': new_id()})
+        result = {'kind': 'result', 'text': 'Send it', 'evidence': {'kind': 'receipt', 'id': written.receipt_id}}
+        receipt = self.resolve([result], source=source, complete=True)
+        self.assertEqual((receipt['event_state'], receipt['untold'].split(':')[0]), ('handled', 'c2'))
+        self.assertEqual((self.status()['untold'], self.status()['untold_oldest']),
+                         (1, [{'kind': 'owner_chat', 'id': source['id'], 'clause': 'c2', 'title': 'Send it'}]))
+
+        told = {'kind': 'result', 'clause': 'c2'}
+        self.assertIn('before', self.resolve([{**told, 'reply_id': early}], source=source)['untold'])
+        self.ok(self.app.invoke(self.worker, 'tasks_comment', {'scope': 'global', 'task_id': 'work', 'text': 'For the team.'},
+                                {'idempotency_key': new_id()}))
+        unseen = self.one('SELECT id FROM thread_messages ORDER BY rowid DESC LIMIT 1')[0]
+        self.assertIn('no reply the owner can see', self.resolve([{**told, 'reply_id': unseen}], source=source)['untold'])
+        self.assertNotIn('untold', self.resolve([{**told, 'reply_id': self.reply()}], source=source))
+        self.assertEqual((self.status()['untold'], 'untold_oldest' in self.status()), (0, False))
+        # A repeat of what is stored changes nothing, and nothing to tell needs no reply.
+        self.assertNotIn('untold', self.resolve([result | {'clause': 'c2'}], source=source))
+        quiet = self.resolve([{**result, 'text': 'Send it again', 'not_needed': True}], source=source)
+        self.assertNotIn('untold', quiet)
+
+    def test_one_reply_covers_different_messages_only_when_they_are_named_together(self):
+        answer = {'kind': 'answer', 'text': 'Asked for the price', 'pending_reply': True}
+        first, second = (self.turn(self.worker.principal_id, key) for key in ('first', 'second'))
+        self.assertNotIn('also_pending', self.resolve([answer], source=first, complete=True))
+        self.assertIn(first['id'], self.resolve([answer], source=second, complete=True)['also_pending'])
+        self.settle((fixture.NEXT, 'answer'))
+        self.assertEqual([row['event_type'] for row in self.listed()['items']], ['reply_unnamed'] * 2)
+
+        third, fourth = (self.turn(self.worker.principal_id, key) for key in ('third', 'fourth'))
+        self.resolve([answer], source=third, complete=True)
+        named = self.resolve([answer | {'same_reply': [third['id']]}], source=fourth, complete=True)
+        self.assertNotIn('also_pending', named)
+        self.settle((fixture.NEXT, 'both'))
+        for source in (third, fourth):
+            self.assertEqual(self.resolve(source=source)['saved'][0]['id'], 'reply:both')
+
+    def test_a_pending_telling_of_a_card_answer_is_settled_by_the_turn(self):
+        self.intake()
+        blocker = self.work('blocker', 'Order them', pending_reply=True)
+        receipt = self.resolve([blocker], event_id=self.event, expected_version=self.version, complete=True)
+        self.assertEqual((receipt['event_state'], 'untold' in receipt), ('handled', False))
+        self.settle((fixture.NEXT, None))
+        self.assertEqual((self.status()['untold'], self.state()['dispositions'][0]['told']), (1, None))
+
+        name = self.status()['untold_oldest'][0]
+        again = {'kind': 'blocker', 'clause': name['clause'], 'pending_reply': True}
+        self.resolve([again], source={'kind': name['kind'], 'id': name['id']})
+        self.assertEqual(self.status()['untold'], 0)
+        # The card named by its event, together with a chat answer of the same turn.
+        answer = {'kind': 'answer', 'text': 'Asked for the price', 'pending_reply': True, 'same_reply': [self.event]}
+        receipt = self.resolve([answer], source=self.turn(self.worker.principal_id), complete=True)
+        self.assertNotIn('also_pending', receipt)
+        self.settle((fixture.NEXT, 'answer'))
+        self.assertEqual(self.state()['dispositions'][0]['told'], {'reply_id': 'reply:answer'})
+        self.assertEqual(self.status()['untold'], 0)
+
+    def test_owner_work_that_nothing_will_bring_up_is_counted_as_idle(self):
+        source = self.turn(self.worker.principal_id)
+        self.resolve([self.work(text='Order the parts')], source=source, complete=True)
+        self.assertEqual(self.status()['idle_work'], 0)
+        self.sql("UPDATE task_outcomes SET next_check_at='2026-12-01T00:00:00Z'")
+        found = self.status()
+        self.assertEqual((found['idle_work'], [item['title'] for item in found['idle_work_oldest']]),
+                         (1, ['Order the parts']))
+        # Waiting for the owner is no idle work.
+        self.sql('UPDATE task_outcomes SET next_actor_id=?', self.owner)
+        self.assertEqual(self.status()['idle_work'], 0)
 
 
 if __name__ == '__main__':

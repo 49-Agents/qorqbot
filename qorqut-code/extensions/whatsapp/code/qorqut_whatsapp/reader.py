@@ -306,9 +306,22 @@ def _ranked(query, groups):
     return matches
 
 
-def search_chats(client, args, rules):
+def _with_sends(answer, people, sent):
+    """On every chat the answer offers, the matches and those spelled alike, what ``sent`` says of it."""
+    if sent:
+        near = answer.get("near_spellings", {}).get("words", ())
+        offered = [*answer["chats"], *(place for word in near for place in word["in"])]
+        ids = {identity: group for group, _ in people for identity in group}
+        for place, value in zip(offered, sent([ids[place["id"]] for place in offered])):
+            place["qorqbot_sent"] = value
+    return answer
+
+
+def search_chats(client, args, rules, sent=None):
     """Search all visible connector pages before ranking and merging aliases. When no name holds the query, the answer names
-    the chats whose names are spelled alike, apart from the matches and without a ``match``, and says what ``since`` hid."""
+    the chats whose names are spelled alike, apart from the matches and without a ``match``, and says what ``since`` hid.
+
+    ``sent`` takes the id sets of the chats offered and answers for each what Qorqbot sent there (``chat_sends``)."""
     checked = check_arguments(args)
     query, limit, cursor = checked["query"], args.get("limit") or 10, checked["after_chat"]
     fingerprint = hashlib.sha256(json.dumps([query, checked.get("since")], ensure_ascii=False).encode()).hexdigest()
@@ -328,7 +341,7 @@ def search_chats(client, args, rules):
         key = {"search": fingerprint, "offset": offset + limit}
         answer["next_after"] = base64.urlsafe_b64encode(json.dumps(key, separators=(",", ":")).encode()).decode().rstrip("=")
     if offset or any(row["match"] == "words" or stands(_fold(query), _fold(row.get("name", ""))) for row in matches):
-        return answer
+        return _with_sends(answer, people, sent)
     if not matches and checked.get("since"):
         people = _people(client, {key: value for key, value in checked.items() if key != "since"}, rules)
         if older := _ranked(query, people):
@@ -342,7 +355,7 @@ def search_chats(client, args, rules):
             place = {"id": newest["id"], "name": newest.get("name", "")}
             names.extend((place, row.get("name", "")) for row in members)
     near = near_spellings(query, names)
-    return {**answer, "near_spellings": near} if near else answer
+    return _with_sends({**answer, "near_spellings": near} if near else answer, people, sent)
 
 
 class _UnixConnection(http.client.HTTPConnection):

@@ -153,6 +153,70 @@ class SchedulesToolsTests(RunCase):
         self.assertEqual(row["approval_json"]["approved_by"], self.owner)
         self.assertTrue(row["approval_json"]["approved_at"])
 
+    def _task(self, identity, title, status='open'):
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) "
+                "VALUES(NULL,?,?,?,?,'2026-11-01T09:00:00.000000Z','2026-11-01T09:00:00.000000Z')",
+                (identity, title, status, self.owner))
+        return identity
+
+    def test_a_schedule_shows_its_tasks_on_the_card_and_an_edit_that_names_none_keeps_them(self):
+        self._task('ab12cd', 'Weekly report')
+        args = {"name": "Report", "title": "Report", "brief": "Write the report.", "when": {"kind": "cron", "cron": "0 9 * * 1"}}
+        self.refused("schedules_session_set", {**args, "task_ids": ["zz99zz"]}, ctx=self.lead_ctx, says="No Task zz99zz")
+
+        staged = self.call("schedules_session_set", {**args, "task_ids": ["ab12cd"]}, ctx=self.lead_ctx)
+        self.assertEqual(staged.status, "signoff_required", staged.error and plain(staged.error))
+        card = self._signoffs("internal_change")[-1]
+        self.assertIn("Tasks: ab12cd · Weekly report", card["preview_json"]["effects"])
+        fields = {field["path"]: field["after"] for field in card["preview_json"]["changes"][0]["fields"]}
+        self.assertEqual(fields["tasks"], ["ab12cd · Weekly report"])
+        result, applied = self._approve(card["id"])
+        self.assertEqual(applied["state"], "applied", result.error and plain(result.error))
+        row, = self._all_schedules()
+        self.assertEqual(row["action_ref_json"]["task_ids"], ["ab12cd"])
+        shown = self.ok("schedules_get", {"schedule_id": row["id"]}, ctx=self.lead_ctx)["schedule"]
+        self.assertEqual(shown["tasks"], [{"id": "ab12cd", "title": "Weekly report", "status": "open"}])
+
+        edit = {**args, "schedule_id": row["id"], "expected_revision": row["revision"], "brief": "Write it shorter."}
+        edited = self.ok("schedules_session_set", edit, ctx=self.owner_ctx)["schedule"]
+        self.assertEqual((edited["action"]["task_ids"], edited["tasks"][0]["id"]), (["ab12cd"], "ab12cd"))
+        cleared = self.ok("schedules_session_set", {**edit, "expected_revision": edited["revision"], "task_ids": []},
+                          ctx=self.owner_ctx)["schedule"]
+        self.assertNotIn("task_ids", cleared["action"])
+        self.assertNotIn("tasks", cleared)
+
+    def test_the_links_of_a_session_schedule_are_set_without_a_card_and_nothing_else_changes(self):
+        self._task('ab12cd', 'Weekly report')
+        self._task('ef34gh', 'Old launch', 'done')
+        staged = self.call("schedules_session_set", {"title": "Report", "brief": "Write the report.",
+                                                     "when": {"kind": "cron", "cron": "0 9 * * 1"}}, ctx=self.lead_ctx)
+        self._approve(staged.signoff["id"])
+        row, = self._all_schedules()
+        self.ok("schedules_pause", {"schedule_id": row["id"], "paused": True}, ctx=self.lead_ctx)
+        row, = self._all_schedules()
+        cards = len(self._signoffs())
+
+        args = {"schedule_id": row["id"], "task_ids": ["ab12cd", "ef34gh"], "expected_revision": row["revision"]}
+        self.refused("schedules_tasks_set", {**args, "task_ids": ["ab12cd", "zz99zz"]}, ctx=self.lead_ctx, says="No Task zz99zz")
+        self.refused("schedules_tasks_set", {**args, "expected_revision": row["revision"] - 1}, ctx=self.lead_ctx,
+                     code="revision_conflict")
+        self.refused("schedules_tasks_set", {**args, "brief": "Something else."}, ctx=self.lead_ctx)
+        denied = self.call("schedules_tasks_set", args, ctx=self.worker_ctx)
+        self.assertEqual(denied.status, "error")
+        shown = self.ok("schedules_tasks_set", args, ctx=self.lead_ctx)["schedule"]
+        self.assertEqual([(item["id"], item["status"]) for item in shown["tasks"]], [("ab12cd", "open"), ("ef34gh", "done")])
+        self.assertEqual(len(self._signoffs()), cards)
+        changed, = self._all_schedules()
+        self.assertEqual(changed["action_ref_json"], {**row["action_ref_json"], "task_ids": ["ab12cd", "ef34gh"]})
+        kept = ("status", "paused_reason", "paused_by", "when_json", "approval_json", "name", "next_at", "last_slot", "created_by")
+        self.assertEqual({key: changed[key] for key in kept}, {key: row[key] for key in kept})
+
+        self.ok("schedules_tasks_set", {**args, "task_ids": [], "expected_revision": changed["revision"]}, ctx=self.lead_ctx)
+        emptied, = self._all_schedules()
+        self.assertEqual(emptied["action_ref_json"], row["action_ref_json"])
+
     def test_session_schedule_preview_does_not_include_composition_id(self):
         schedule = self.ok("schedules_session_set", {
             "name": "Daily", "title": "Plain", "workflow": PLAIN_REF,

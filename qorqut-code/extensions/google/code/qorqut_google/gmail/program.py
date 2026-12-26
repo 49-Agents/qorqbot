@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import re
 
+from qorqut.outbound_files.mail import job_files
+from qorqut.signoffs.mail_state import look_up
 from qorqut_operations.background.programs import Program, ProgramPending, ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, plain
 
@@ -63,10 +65,15 @@ class GmailMutationProgram:
             if intent is None:
                 raise self._not_sent(connection is not None)
             return self._pending(control, "Gmail is not connected to the approved account")
-        request = {**native_payload(operation, payload), "account_id": account_id}
-        expected_digest = action_digest(control.job["id"], action, request)
-        if not recover and intent is not None:
+        if intent is not None:
             recover = True
+        request, expected_digest = None, (intent or {}).get("digest")
+        if not recover:
+            # The files are the fixed copies the owner saw; a copy that is gone or changed stops the send before anything.
+            files = job_files(control.job, payload) if payload.get("attachments") else []
+            request = {**native_payload(payload, self.operations.outbox.engine_attachments(files) if files else ()),
+                       "account_id": account_id}
+            expected_digest = action_digest(control.job["id"], action, request)
         receipt = control.saved("external_receipt")
         # Pending provider states are not completion receipts: re-read the engine ledger so a late completion is observed.
         if isinstance(receipt, dict) and receipt.get("state") in {"prepared", "uncertain"}:
@@ -124,7 +131,10 @@ class GmailMutationProgram:
     @staticmethod
     def _pending(control, message):
         if control.job.get("attempts", 0) >= MAX_ATTEMPTS:
-            raise DomainError("external_unconfirmed", message + " after bounded recovery", retryable=False)
+            message += " after bounded recovery"
+            if canonical((control.job.get("definition_ref_json") or {}).get("gmail_operation")) in SENDING:
+                message += f" (request_id {control.job['id']}). {look_up('google_gmail').rstrip('.')}"
+            raise DomainError("external_unconfirmed", message, retryable=False)
         return ProgramPending(retry_after=RETRY_SECONDS)
 
     @staticmethod

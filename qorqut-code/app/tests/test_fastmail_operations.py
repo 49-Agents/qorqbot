@@ -3,9 +3,14 @@ held plan and a queued job that names the account by the engine's own id.
 
 A real store, program registry, background authority and operation registry run the real ``FastmailOperations``; only the email
 engine is a fake. Nothing here sends mail or reaches a network."""
+import no_real_clients  # noqa: F401 - before every product import
+
+import asyncio
 import base64
 import contextlib
+import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,19 +18,28 @@ from types import SimpleNamespace
 from unittest import mock
 
 from qorqut_operations.application.registry import OperationRegistry
-from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
+from qorqut_operations.background import BackgroundAuthority, ProgramRegistry
+from qorqut_operations.contracts import (DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal, canonical_hash,
+                                         new_id, plain)
+from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.composition.catalog import add_extension_hooks
 from qorqut.extensions import Extension
 from qorqut.composition.policy import resolve_operation_policy
 
-from test_fastmail_support import (ACCOUNT, ADDRESS, CAPABILITIES, IDENTITY, JMAP, FakeEngine, FakeHost, agent_context, bare, message,
-                                   path, routes, runtime)
+from private_thread_runtime import Policy, build_runtime
+from test_fastmail_program import Control
+from test_fastmail_support import (ACCOUNT, ADDRESS, CAPABILITIES, IDENTITY, JMAP, FakeEngine, FakeHost, Provider, agent_context, bare,
+                                   digest_of, message, path, routes, runtime)
 
 from qorqut_fastmail import operations as ops
 from qorqut_fastmail.client import NOT_CONNECTED
 from qorqut_fastmail.extension import Fastmail, STATUSES, sending_policy
 from qorqut_fastmail.operations import CAPABILITY, PROGRAM, SENDING
+from qorqut_fastmail.program import FastmailMutationProgram, register as register_program
+from qorqut.extension_private import PrivateFolder
+from qorqut.instance_paths import InstancePaths
+from qorqut.outbound_files.mail import owner_route
 
 COMPOSE = {"account_id": ACCOUNT, "identity_id": "me", "from_address": ADDRESS, "to": ["friend@example.org"], "subject": "Hello",
            "body": "Hi there"}
@@ -119,8 +133,9 @@ class CatalogTests(Base):
         self.assertEqual(extension.operation_guidance(), {})
         self.assertEqual(extension.error_statuses(), STATUSES)
         self.assertTrue(all(code.startswith("fastmail_") for code in STATUSES))
-        self.assertEqual({route.path[-1] for route in extension.owner_routes()},
-                         {"fastmail_capabilities_get", "fastmail_message_get", "fastmail_thread_get"})
+        self.assertEqual({(route.method, route.path[-1]) for route in extension.owner_routes()},
+                         {("POST", "fastmail_capabilities_get"), ("POST", "fastmail_message_get"), ("POST", "fastmail_thread_get"),
+                          ("GET", "file")})
         # New mail comes from the engine's own arrival list: the extension has no arrival source of its own.
         self.assertIs(Fastmail.mail_arrival_sources, Extension.mail_arrival_sources)
         self.assertEqual(extension.mail_arrival_sources(), ())
@@ -439,15 +454,6 @@ class BuildTests(Base):
                 self.build("fastmail_send", args)
             self.assertEqual(raised.exception.code, "validation_error")
 
-    def test_attachments_must_match_their_hash_and_the_size_limit(self):
-        good = base64.b64encode(b"data").decode()
-        import hashlib
-        item = {"filename": "a.txt", "content_base64": good, "content_type": "text/plain", "sha256": hashlib.sha256(b"data").hexdigest()}
-        self.build("fastmail_draft_create", {**COMPOSE, "attachments": [item]})
-        with self.assertRaises(DomainError) as raised:
-            self.build("fastmail_draft_create", {**COMPOSE, "attachments": [{**item, "sha256": "0" * 64}]})
-        self.assertEqual(raised.exception.code, "validation_error")
-
     def test_the_tools_name_no_error_code_without_the_extensions_prefix_or_a_host_default(self):
         host_wide = {"validation_error", "operation_unavailable", "provider_unavailable", "forbidden", "not_found", "invalid_plan",
                      "external_result_invalid", "external_failed", "external_unconfirmed"}
@@ -455,6 +461,238 @@ class BuildTests(Base):
         import re
         codes = set(re.findall(r'DomainError\(\s*["\']([a-z_]+)["\']', source))
         self.assertTrue(all(code.startswith("fastmail_") or code in host_wide for code in codes), codes - host_wide)
+
+
+class AttachmentTests(Base):
+    """A mail takes files by their source. The copy made at the proposal is what the card shows and what is sent."""
+    database = True
+
+    def setUp(self):
+        super().setUp()
+        self.data = b"%PDF-1.4 the reviewed contract"
+        self.file = self.rt.paths.agent_workspace(self.rt.agent) / "exports" / "contract.pdf"
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_bytes(self.data)
+        self.digest = hashlib.sha256(self.data).hexdigest()
+
+    def propose(self, name="fastmail_send", digest=None):
+        args = {**MUTATION_ARGS[name], "attachments": [
+            {"source": {"type": "workspace", "path": "exports/contract.pdf"}, "expected_sha256": digest or self.digest}]}
+        self.rt.registry.bind_arguments(name, args)
+        with self.rt.database.read() as uow:
+            return self.ops.prepare(name, self.context(), args, None, uow)
+
+    @staticmethod
+    def job(plan):
+        (change,) = [item for item in plan.changes if item.resource.resource_type == "jobs"]
+        return plain(change.values)
+
+    @staticmethod
+    def shown(plan):
+        return {field["path"]: field["after"] for field in plain(plan.preview)["changes"][0]["fields"]}["attachments"]
+
+    def test_the_copy_made_at_the_proposal_is_shown_and_sent_whatever_happens_to_the_file(self):
+        plan = self.propose()
+        frozen = [{"filename": "contract.pdf", "content_type": "application/pdf", "size": len(self.data), "sha256": self.digest}]
+        self.assertEqual(self.shown(plan), frozen)
+        self.assertEqual(self.job(plan)["definition_ref_json"]["mail_files"], frozen)
+        self.file.write_bytes(b"changed after the owner saw it")
+        with self.rt.database.read() as uow:
+            self.ops.validate_targets(self.context(), plan, uow)
+            revised = self.ops.revise(self.context(), plan, {"subject": "Edited by the owner"}, uow)
+        self.assertEqual(self.shown(revised), frozen)
+        self.file.unlink()
+
+        control = Control([], arguments=plain(revised.arguments))
+        control.job["definition_ref_json"] = self.job(revised)["definition_ref_json"]
+        control.service.app = SimpleNamespace(fastmail=self.ops)
+        self.engine.routes[("POST", path("actions"))] = lambda params, body: {
+            "request_id": body["request_id"], "account_id": ACCOUNT, "action": "send", "state": "completed", "updated_at": "t",
+            "digest": digest_of(body), "result": {}}
+        program = FastmailMutationProgram(self.rt.provider)
+        program._authorize = lambda control, args, uow: None
+        program.run(control, control.args)
+        ((_, _, _, posted),) = self.engine.posts()
+        self.assertEqual(posted["attachments"], [{"filename": "contract.pdf", "content_type": "application/pdf",
+                                                  "sha256": self.digest, "data_base64": base64.b64encode(self.data).decode()}])
+
+    def test_a_wrong_digest_too_many_bytes_and_a_lost_copy_are_refused(self):
+        with self.assertRaises(DomainError) as raised:
+            self.propose(digest="0" * 64)
+        self.assertEqual(raised.exception.code, "checksum_mismatch")
+        # The forwarded message's own files count, and the refusal says the size and the limit.
+        self.engine.routes[("GET", path("messages/m1"))] = {"message": message("m1", attachments=[
+            {"id": "a1", "name": "scan.pdf", "contentType": "application/pdf", "size": 20 * 1024 * 1024}]), "expected_state": "s1"}
+        with self.assertRaises(DomainError) as raised:
+            self.propose("fastmail_forward")
+        self.assertIn("the limit is 20.0 MiB", raised.exception.message)
+        self.assertIn("forwarded", raised.exception.message)
+        plan = self.propose()
+        (self.rt.extension_private("fastmail").path / "outbox" / self.digest).unlink()
+        with self.rt.database.read() as uow, self.assertRaises(DomainError) as raised:
+            self.ops.validate_targets(self.context(), plan, uow)
+        self.assertEqual(raised.exception.code, "file_unavailable")
+
+    def test_the_owner_opens_the_copy_and_it_stays_while_a_job_needs_it(self):
+        plan = self.propose()
+        route = owner_route(lambda: self.ops.outbox)
+        request = SimpleNamespace(headers={}, query_params={"sha256": self.digest, "name": "contract.pdf"})
+        answer = asyncio.run(route(None, request, None, "r1"))
+        self.assertEqual((answer.body, answer.media_type), (self.data, "application/pdf"))
+        with self.rt.database.transaction() as uow:
+            self.ops.apply(self.context(), plan, uow)
+        folder = self.rt.extension_private("fastmail").path / "outbox"
+        (folder / ("e" * 64)).write_bytes(b"left over")
+        for item in folder.iterdir():
+            os.utime(item, (0, 0))
+        with self.rt.database.read() as uow:
+            self.ops.outbox.prune(uow, PROGRAM)
+        self.assertEqual([item.name for item in folder.iterdir()], [self.digest])
+
+
+class SentPolicy(Policy):
+    """Sending waits for the owner, everything else runs; the one proposer is the fixture's coordinator."""
+
+    def __init__(self, proposer):
+        self.proposer = proposer
+
+    def resolve(self, ctx, descriptor, targets, uow):
+        return PolicyDecision("signoff" if descriptor.name in SENDING else "allow", "test",
+                              {"global_capability": descriptor.global_capability})
+
+    def context_for(self, principal_id, *args, **kwargs):
+        if principal_id == self.proposer.principal_id:
+            return self.proposer
+        return super().context_for(principal_id, *args, **kwargs)
+
+
+class WhatBecameOfAMailTests(unittest.TestCase):
+    """The real Signoff path: what a proposal is told about mail like it, and what each call says of its mail."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.rt = rt = build_runtime(root)
+        self.addCleanup(rt.database.close)
+        self.engine = FakeEngine(routes())
+        self.sent = []                                                  # what the mailbox's Sent folder holds
+        folders = [*CAPABILITIES["folders"], {"id": "SENT", "name": "Sent", "role": "sent"}]
+        self.engine.routes[("GET", path("metadata"))] = {**CAPABILITIES, "folders": folders}
+        self.engine.routes[("GET", path("messages"))] = lambda params, body: {"ids": [item["id"] for item in self.sent]}
+        self.coordinator = InvocationContext(rt.coordinator.principal, source="mcp", profile_revision=1,
+                                             global_capabilities={"read_global_context", "manage_fastmail"})
+        rt.application.policy = SentPolicy(self.coordinator)
+        self.owner = InvocationContext(rt.owner.principal, source="dashboard", global_capabilities=self.coordinator.global_capabilities)
+        programs, provider = ProgramRegistry(), Provider(FakeHost(self.engine))
+        holder = SimpleNamespace(database=rt.database, programs=programs, registry=rt.application.registry, resolver=None,
+                                 application=rt.application, paths=InstancePaths(root, {}), domains=None,
+                                 extension_private=lambda extension_id: PrivateFolder(root, extension_id))
+        self.ops = ops.FastmailOperations(holder, provider)
+        self.ops.register(rt.application.registry)
+        self.ops.access = lambda ctx, uow: None
+        register_program(programs, provider)
+        self.program = FastmailMutationProgram(provider)
+        rt.application.fastmail = self.ops
+        with rt.database.transaction() as uow:
+            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json, '$.scope.global_capabilities', "
+                                   "json(?)) WHERE agent_id=?",
+                                   (json.dumps(sorted(self.coordinator.global_capabilities)), self.coordinator.principal_id))
+            BackgroundAuthority(rt.database, programs).register_workers(uow)
+
+    def call(self, name, args):
+        result = self.rt.application.invoke(self.coordinator, name, args, InvocationOptions(idempotency_key=new_id()))
+        self.assertIsNone(result.error, result.error and plain(result.error))
+        return result
+
+    def call_reject(self, proposal):
+        with self.rt.database.transaction() as uow:
+            uow.connection.execute("UPDATE signoffs SET state='rejected' WHERE id=?", (proposal.signoff["id"],))
+
+    def approve(self, proposal):
+        row = self.row("signoffs", proposal.signoff["id"])
+        result = self.rt.signoffs.review(self.owner, row["id"], decision="approve", proposal_revision=row["proposal_revision"],
+                                         payload_hash=row["payload_hash"], expected_status_revision=row["status_revision"],
+                                         idempotency_key=new_id())
+        self.assertEqual(result.status, "accepted", result.error and plain(result.error))
+        self.rt.signoffs.run_one(row["id"])
+        return self.row("signoffs", row["id"])["apply_result_json"]["data"]["job_id"]
+
+    def row(self, table, identity):
+        with self.rt.database.read() as uow:
+            return decode_row(uow.connection.execute(f"SELECT * FROM {table} WHERE id=?", (identity,)).fetchone())
+
+    def end(self, job_id, state, result, error=None):
+        with self.rt.database.transaction() as uow:
+            uow.connection.execute("UPDATE jobs SET state=?, result_json=?, error_json=? WHERE id=?",
+                                   (state, json.dumps(result), error and json.dumps(error), job_id))
+
+    def receipt(self, job_id, result, action="send"):
+        value = {"request_id": job_id, "account_id": ACCOUNT, "action": action, "state": "completed", "digest": "0" * 64,
+                 "updated_at": "t", "result": result}
+        self.engine.routes[("GET", path("actions/" + job_id))] = value
+        return value
+
+    def test_a_like_mail_waiting_queued_or_sent_is_told_on_the_card_and_in_the_answer(self):
+        first = self.call("fastmail_send", COMPOSE)
+        self.assertEqual((first.status, first.warnings), ("signoff_required", ()))
+        second = self.call("fastmail_send", {**COMPOSE, "subject": " hello ", "body": "Another wording"})
+        (told,) = second.warnings
+        self.assertIn("Same recipient and subject: waiting for approval, Signoff ", told)
+        facts = self.row("signoffs", second.signoff["id"])["preview_json"]["facts"]
+        self.assertIn("Same recipient and subject", [fact["label"] for fact in facts])
+
+        job_id = self.approve(first)
+        (told,) = self.call("fastmail_send", {**COMPOSE, "body": "A third wording"}).warnings
+        self.assertIn(f"Same recipient and subject: not sent yet, job {job_id}; 1 more (Sent folder, signoffs_list)", told)
+
+        receipt = self.receipt(job_id, {"draft_id": "d1", "submission": {"id": "s1"}})
+        self.end(job_id, "succeeded", {"data": {"operation": "fastmail_send", "receipt": receipt}})
+        answer = self.call("fastmail_receipt_get", {"request_id": job_id}).data
+        self.assertEqual((answer["mail"], answer["sent_id"]), ("sent", "d1"))
+        # Sent by hand in the mailbox: one with this subject, one with a subject that only contains it.
+        self.sent = [{"id": "h1"}, {"id": "h2"}]
+        for identity, subject in (("h1", "Hello"), ("h2", "Hello again")):
+            self.engine.routes[("GET", path("messages/" + identity))] = {"message": message(
+                identity, subject=subject, sentDateTime="2030-01-02T03:04:05Z",
+                toRecipients=[{"emailAddress": {"address": "Friend@example.org", "name": ""}}])}
+        (told,) = self.call("fastmail_send", {**COMPOSE, "body": "A fourth"}).warnings
+        self.assertIn("sent, id in Sent h1", told)                 # two cards wait and d1 was sent: three more
+        self.assertIn("; 3 more", told)
+        self.assertEqual(self.call("fastmail_send", {**COMPOSE, "subject": "Something else"}).warnings, ())
+
+    def test_a_reply_is_told_only_of_what_was_written_after_the_message_it_answers_arrived(self):
+        reply = {**COMPOSE, "reply_message_id": "m1"}
+        self.engine.routes[("GET", path("messages/s0"))] = {"message": message(
+            "s0", subject="Hello", sentDateTime="2029-05-01T09:00:00Z",
+            toRecipients=[{"emailAddress": {"address": "friend@example.org", "name": ""}}])}
+        self.sent = [{"id": "s0"}]                                   # an earlier turn of the thread
+        for arrived, told in (("2029-05-02T09:00:00Z", 0), ("2029-04-30T09:00:00Z", 1)):
+            self.engine.routes[("GET", path("messages/m1"))] = {"message": message("m1", receivedDateTime=arrived),
+                                                                "expected_state": "s1"}
+            proposal = self.call("fastmail_reply", {**reply, "body": arrived})
+            self.assertEqual(len(proposal.warnings), told, proposal.warnings)
+            self.call_reject(proposal)
+        self.assertIn("sent, id in Sent s0", proposal.warnings[0])
+
+    def test_a_draft_is_queued_until_saved_and_an_unconfirmed_send_says_how_to_look_it_up(self):
+        drafted = self.call("fastmail_draft_create", COMPOSE).data
+        self.assertEqual(drafted["state"], "queued")
+        answer = self.call("fastmail_receipt_get", {"request_id": drafted["job_id"]}) if self.engine.routes.setdefault(
+            ("GET", path("actions/" + drafted["job_id"])), DomainError("operation_not_found", "none yet")) else None
+        self.assertEqual(answer.data["mail"], "queued")
+        self.receipt(drafted["job_id"], {"draft": {"id": "d9"}}, "create_draft")
+        answer = self.call("fastmail_receipt_get", {"request_id": drafted["job_id"]}).data
+        self.assertEqual((answer["mail"], answer["draft_id"]), ("draft saved", "d9"))
+
+        job_id = self.approve(self.call("fastmail_send", COMPOSE))
+        self.engine.routes[("GET", path("actions/" + job_id))] = DomainError("operation_not_found", "none")
+        self.end(job_id, "failed", {"dispatch_intent": {"digest": "0" * 64}}, {"code": "external_unconfirmed", "message": "x"})
+        answer = self.call("fastmail_receipt_get", {"request_id": job_id}).data
+        self.assertEqual(answer["mail"], "not known")
+        self.assertIn("fastmail_messages_search", answer["look_up"])
+        (line,) = self.call("fastmail_send", {**COMPOSE, "body": "again"}).warnings
+        self.assertIn(f"Same recipient and subject: maybe sent already (not confirmed), job {job_id}", line)
 
 
 if __name__ == "__main__":

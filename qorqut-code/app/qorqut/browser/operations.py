@@ -14,6 +14,9 @@ WEBSITE_SIGN_IN = "website_sign_in"
 
 _UUID = {"anyOf": [UUID, {"type": "null"}]}
 _TEXT = {"type": ["string", "null"], "maxLength": 2000}
+# Said of the tool that acts on pages. A plain string, not a tool-instructions key: the wording ships with the rule.
+PUBLIC_ACTS = (" A session publishes, posts, submits, books or launches in the owner's name only what it was given as its public act, "
+               "and calls public_act_check right before that step.")
 
 
 def register_browser_operation(runtime):
@@ -66,7 +69,7 @@ def register_browser_operation(runtime):
         # are the actual gate. Browser use is never a delegation capability.
         exposure=frozenset({"mcp"}), global_capability="read_global_context",
         resolve_namespace=resolve_namespace,
-        description=instruction_text('operations-use-a-browser-over-trusted-mcp-native-callers'),
+        description=instruction_text('operations-use-a-browser-over-trusted-mcp-native-callers') + PUBLIC_ACTS,
         prepare=unavailable, apply=unavailable))
     return runtime
 

@@ -45,6 +45,8 @@ STATUS_NOTE = ("Submitted means the notice was sent to the native session; it do
                "handled anything. Only an exact acknowledgement does.")
 
 MINIMUM_REPEAT_SECONDS = 60
+# What the host calls urgent does not wait that out: it waits this long after the first of it, so a burst is one notice.
+URGENT_GATHER_SECONDS = 5
 DEFERRED_RETRY_SECONDS = 5
 FAILED_RETRY_SECONDS = 30
 UNAVAILABLE_RETRY_SECONDS = 60

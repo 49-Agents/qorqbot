@@ -13,7 +13,8 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
-from qorqut.extensions import Assets, CalendarProvider, Extension
+from qorqut.extensions import Assets, CalendarProvider, Extension, OwnerRoute
+from qorqut.outbound_files.mail import owner_route
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.contracts import DomainError
@@ -96,6 +97,9 @@ class Google(Extension):
     def mail_accounts(self):
         """The Gmail account for the built-in engine, asked after every engine start; ``()`` while not connected."""
         return self.setup.accounts() if self.setup is not None else ()
+
+    def owner_routes(self):
+        return (OwnerRoute("GET", ("root", "extensions", self.id, "file"), owner_route(lambda: self.gmail.operations.outbox)),)
 
     def assets(self):
         directory = Path(__file__).parent / "assets"

@@ -79,7 +79,7 @@ class SessionMigrationTests(unittest.TestCase):
                 result = upgrade.apply(connection)
                 added = ['sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables',
                          'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries',
-                         'outcome_reopening']
+                         'outcome_reopening', 'public_acts', 'signoff_about_tasks']
                 self.assertEqual((result['from'], result['added']), ('schedules', added))
                 connection.execute("INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,"
                                    "toolkits_json,client,model,folder,created_at) "
@@ -94,7 +94,7 @@ class SessionMigrationTests(unittest.TestCase):
                 self.assertEqual(reverted['dropped_rows'], {'sessions': 2, 'session_schedules': 0,
                                                             'delegation_columns': 0, 'delegation_tables': 0,
                                                             'viewbox_tables': 0, 'terminal_control_removal': 0,
-                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0, 'native_chat_held_inputs': 0, 'inbox_deliveries': 0, 'outcome_reopening': 0})
+                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0, 'native_chat_held_inputs': 0, 'inbox_deliveries': 0, 'outcome_reopening': 0, 'public_acts': 0, 'signoff_about_tasks': 0})
                 self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='manager'").fetchone(), ('Manager',))
                 self.assertEqual(upgrade.apply(connection)['added'], added)
 
@@ -176,7 +176,8 @@ from qorqut_operations.contracts import InvocationContext, InvocationOptions, Pr
 from qorqut.instance_paths import InstancePaths
 from qorqut.managed_runtime import session_models
 from qorqut.sessions import folder as session_folder, grants, store as session_store, types as session_types
-from qorqut.sessions.service import BROWSER_NOTE, CRASH_LINE, NO_TEXT, Sessions
+from qorqut.sessions.public_acts import NONE
+from qorqut.sessions.service import BROWSER_NOTE, CRASH_LINE, NO_TEXT, NOTHING_NEW, Sessions
 from qorqut.sessions.view import sessions_view
 
 from test_experience import SUNDAY, ExperienceCase
@@ -230,16 +231,22 @@ class SessionCase(ExperienceCase):
         self.chat = self.runtime.native_chat = FakeChat()
         self.clock = lambda: self.now
         self.sessions = Sessions(self.runtime, clock=lambda: self.now, monotonic=lambda: self.tick,
-                                 spawn=lambda target, *args: target(*args), sleep=self.advance, step_seconds=0).register()
+                                 spawn=lambda target, *args: target(*args), step_seconds=0).register()
         self.manager = self.runtime.coordinator
         known = {ctx.principal_id: ctx for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker, self.applier)}
         previous = self.runtime.application.policy.context_for
 
-        def context_for(agent, **kwargs):
-            if agent not in known:
-                known[agent] = InvocationContext(Principal(agent, 'agent'), source='mcp', profile_revision=1,
-                                                 global_capabilities={'read_global_context'})
-            return known[agent]
+        def context_for(agent, uow=None, **kwargs):
+            if agent in known:
+                return known[agent]
+            revision = 1
+            if uow is not None:      # the host gives the profile's revision as it is now
+                revision = uow.connection.execute('SELECT revision FROM agent_profiles WHERE agent_id=?', (agent,)).fetchone()[0]
+            made = InvocationContext(Principal(agent, 'agent'), source='mcp', profile_revision=revision,
+                                     global_capabilities={'read_global_context'})
+            if uow is None:
+                known[agent] = made
+            return made
         self.runtime.application.policy.context_for = context_for
         patcher = patch('qorqut.native_chat.store.active_profile', lambda conn, agent, *a, **k: {'agent_id': agent})
         patcher.start()
@@ -247,9 +254,6 @@ class SessionCase(ExperienceCase):
         self.options = patch('qorqut.managed_runtime.options.write', lambda *a, **k: None)
         self.options.start()
         self.addCleanup(self.options.stop)
-
-    def advance(self, seconds):
-        self.tick += seconds
 
     def start(self, **values):
         args = {'title': 'Draft the note', 'brief': 'Write the note.', **values}
@@ -353,7 +357,7 @@ class SessionServiceTests(SessionCase):
         view = self.start()
         self.tickle()
         self.assertEqual([(item['agent'], item['text'], item['new']) for item in self.chat.opened],
-                         [(view['id'], 'Write the note.', True)])
+                         [(view['id'], 'Write the note.\n\n' + NONE, True)])
         row = self.row(view['id'])
         self.assertEqual(row['state'], 'running')
         self.assertIsNotNone(row['started_at'])
@@ -379,14 +383,29 @@ class SessionServiceTests(SessionCase):
             event = uow.connection.execute("SELECT * FROM inbox_events WHERE id=?", (message['event_id'],)).fetchone()
         self.assertIn('Which tone?', message['body'])
         self.assertEqual((message['recipient_id'], event['source_type'], event['event_type']), (self.manager.principal_id, 'agent_messages', 'direct_message'))
-        waited = self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)
-        self.assertEqual((waited['update']['kind'], waited['update']['text']), ('question', 'Which tone?'))
+        waited = self.ok('sessions_wait', {}, ctx=self.manager)
+        self.assertEqual([(update['title'], update['kind'], update['text']) for update in waited['updates']],
+                         [('Draft the note', 'question', 'Which tone?')])
         with self.runtime.database.read() as uow:
             delivery = uow.connection.execute('SELECT acknowledged_at FROM inbox_deliveries WHERE event_id=?', (message['event_id'],)).fetchone()
         self.assertIsNotNone(delivery['acknowledged_at'])
-        again = self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)
-        self.assertIsNone(again['update'])
-        self.assertEqual(again['pending'][0]['session_id'], identity)
+        self.assertEqual(self.ok('sessions_wait', {}, ctx=self.manager), {'note': NOTHING_NEW})
+
+    def test_wait_brings_all_unread_updates_at_once_and_loses_none_that_does_not_fit(self):
+        identities = [self.start(title=name)['id'] for name in ('One', 'Two', 'Three')]
+        self.tickle()
+        for identity in identities:
+            self.ok('session_report', {'kind': 'question', 'text': identity}, ctx=self.ctx_of(identity))
+        with patch('qorqut.sessions.service.WAIT_CHARS', 1):     # even a budget nothing fits gives one
+            first = self.ok('sessions_wait', {}, ctx=self.manager)
+        self.assertEqual((len(first['updates']), first['not_shown']), (1, 2))
+        rest = self.ok('sessions_wait', {}, ctx=self.manager)
+        self.assertEqual((len(rest['updates']), rest.get('not_shown')), (2, None))
+        self.assertEqual(sorted(update['text'] for answer in (first, rest) for update in answer['updates']), sorted(identities))
+        with self.runtime.database.read() as uow:
+            left = uow.connection.execute('SELECT count(*) FROM inbox_deliveries WHERE agent_id=? AND acknowledged_at IS NULL',
+                                          (self.manager.principal_id,)).fetchone()[0]
+        self.assertEqual(left, 0)
 
     def test_acknowledging_the_inbox_event_marks_the_update_read(self):
         identity = self.start()['id']
@@ -394,7 +413,7 @@ class SessionServiceTests(SessionCase):
         self.ok('session_report', {'kind': 'blocked', 'text': 'No access.'}, ctx=self.ctx_of(identity))
         with self.runtime.database.transaction() as uow:
             uow.connection.execute('UPDATE inbox_deliveries SET acknowledged_at=? WHERE agent_id=?', ('2026-11-22T03:01:00Z', self.manager.principal_id))
-        self.assertIsNone(self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)['update'])
+        self.assertEqual(self.ok('sessions_wait', {}, ctx=self.manager), {'note': NOTHING_NEW})
         self.tickle()
         with self.runtime.database.read() as uow:
             unread = uow.connection.execute('SELECT count(*) FROM session_updates WHERE read_at IS NULL').fetchone()[0]
@@ -491,6 +510,43 @@ class SessionServiceTests(SessionCase):
         self.tickle()
         self.assertEqual((self.chat.opened[-1]['new'], 'One more thing.' in self.chat.opened[-1]['text']), (False, True))
         self.assertEqual(self.row(identity)['state'], 'running')
+
+    def task_decision(self, task_id, text, at):
+        from qorqut_operations.timeline import filing
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute(
+                'INSERT OR IGNORE INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) '
+                "VALUES(NULL,?,'Weekly note','open',?,'2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')",
+                (task_id, self.runtime.owner.principal_id))
+            filing.write(uow.connection, {'type': 'task', 'id': task_id, 'project_id': None},
+                         [{'action': 'add', 'kind': 'decision', 'text': text}], [], created_by=self.lead, at=at)
+
+    def test_a_session_is_told_what_holds_on_its_tasks_at_the_opening_and_what_changed_at_a_reopening(self):
+        self.task_decision('q7m4xk', 'Keep it to one page.', '2026-11-20T09:00:00.000000Z')
+        identity = self.start(task_ids=['q7m4xk'])['id']
+        self.tickle()
+        opened = self.chat.opened[-1]['text']
+        self.assertTrue(opened.startswith('Write the note.\n\nWhat holds on your Tasks:\n'), opened)
+        self.assertIn('- Keep it to one page. (20 Nov)', opened)
+        self.ok('sessions_stop', {'session_id': identity}, ctx=self.manager)
+        self.chat.hosts.discard(identity)
+        self.tickle()
+        self.task_decision('q7m4xk', 'Leave the prices out.', '2026-12-01T09:00:00.000000Z')
+        self.ok('sessions_send', {'session_id': identity, 'text': 'One more thing.'}, ctx=self.manager)
+        self.tickle()
+        opened = self.chat.opened[-1]['text']
+        self.assertRegex(opened, r'^Message from your manager:\n\nOne more thing\.\n\nNothing public in the owner.*\n\nChanges on your Tasks since ')
+        self.assertIn('- New decision: Leave the prices out. (1 Dec)', opened)
+        self.assertNotIn('Keep it to one page.', opened)
+
+    def test_a_scheduled_run_with_a_task_opens_with_it_and_marks_what_is_newer_than_the_saved_brief(self):
+        self.task_decision('q7m4xk', 'Keep it to one page.', '2026-11-20T09:00:00.000000Z')
+        self.task_decision('q7m4xk', 'Skip holidays.', '2026-11-22T01:00:00.000000Z')     # after the schedule was saved
+        self.schedule(task_ids=['q7m4xk'])
+        self.tickle()
+        opened = self.chat.opened[-1]['text']
+        self.assertIn('- Keep it to one page. (20 Nov)', opened)
+        self.assertIn('- Skip holidays. (22 Nov, newer than your brief)', opened)
 
     def host(self, *, confirms=True, closes=True):
         """A running host that notes what it is asked: ``confirms`` a live change, ``closes`` after the turn."""
@@ -598,7 +654,7 @@ class SessionServiceTests(SessionCase):
         self.tickle()
         row = self.row(identity)
         self.assertEqual((row['state'], row['model'], row['effort']), ('running', 'sonnet', 'high'))
-        self.assertEqual([item['text'] for item in self.chat.opened], ['Do it.'])
+        self.assertEqual([item['text'] for item in self.chat.opened], ['Do it.\n\n' + NONE])
 
     def test_an_ended_session_is_deactivated_after_its_capture(self):
         identity = self.start()['id']
@@ -926,23 +982,6 @@ class SessionRepairTests(SessionCase):
             self.runtime.database.transaction = original
         self.assertNotIn('sessions.settle', labels)
 
-    def test_a_wait_survives_a_change_of_the_managers_own_row_meanwhile(self):
-        identity = self.start()['id']
-        self.tickle()
-        slept = []
-
-        def sleeping(seconds):
-            slept.append(seconds)
-            with self.runtime.database.transaction() as uow:
-                uow.connection.execute("UPDATE principals SET display_name=display_name||'x', revision=revision+1 WHERE id=?",
-                                       (self.manager.principal_id,))
-            if len(slept) == 2:
-                self.ok('session_report', {'kind': 'question', 'text': 'Late.'}, ctx=self.ctx_of(identity))
-            self.tick += seconds
-        self.sessions.sleep = sleeping
-        waited = self.ok('sessions_wait', {'seconds': 5}, ctx=self.manager)
-        self.assertEqual(waited['update']['text'], 'Late.')
-
     def test_the_owners_links_are_made_again_after_a_restore(self):
         identity = self.start()['id']
         row = self.row(identity)
@@ -1153,9 +1192,8 @@ class SessionStateTests(SessionCase):
             self.assertEqual(self.kinds(identity), ['blocked', 'failed'])
             seen = self.seen(identity)
             self.assertEqual((seen['state'], 'The server is busy' in seen['reason'], seen['updates'][0]['output']), ('failed', True, None))
-            waited = self.ok('sessions_wait', {'session_id': identity, 'seconds': 1}, ctx=self.manager)['update']
-            self.assertEqual(waited['kind'], 'blocked')
-            self.assertEqual(self.ok('sessions_wait', {'session_id': identity, 'seconds': 1}, ctx=self.manager)['update']['kind'], 'failed')
+            waited = self.ok('sessions_wait', {'session_id': identity}, ctx=self.manager)['updates']
+            self.assertEqual([update['kind'] for update in waited], ['blocked', 'failed'])
 
     def test_a_question_stays_open_while_the_program_wakes_the_session(self):
         identity = self.opened()

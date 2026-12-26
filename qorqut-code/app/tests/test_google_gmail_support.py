@@ -25,6 +25,8 @@ from qorqut_operations.contracts import DomainError, InvocationContext, Principa
 from qorqut_operations.storage.database import Database
 
 from qorqut.composition.assembly import host_assembly
+from qorqut.extension_private import PrivateFolder
+from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
 
 from qorqut_google.gmail import Gmail
@@ -97,7 +99,10 @@ def runtime(root: Path, host):
     """A real store and registries with the Gmail hooks registered; the owner and the program workers exist."""
     database = Database(root / "operations.sqlite", assembly=host_assembly(ChangeFeed())).initialize_target()
     programs, registry = ProgramRegistry(), OperationRegistry()
-    holder = SimpleNamespace(database=database, programs=programs, registry=registry, application=SimpleNamespace(), resolver=None)
+    holder = SimpleNamespace(database=database, programs=programs, registry=registry, resolver=None,
+                             application=SimpleNamespace(current_context=lambda ctx, uow: ctx),
+                             paths=InstancePaths(root, {}), domains=None,
+                             extension_private=lambda extension_id: PrivateFolder(root, extension_id))
     hooks = Gmail(host)
     hooks.register(holder)
     programs.freeze()

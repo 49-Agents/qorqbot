@@ -49,10 +49,7 @@ def shape(call, value):
     data = value.get("data")
     if call.operation not in READS or not isinstance(data, dict):
         return value
-    data = _record(data, answer=True)
-    if data.get("timeline_omitted"):
-        data["timeline_omitted"] = True     # the call asked for that itself
-    return {**value, "data": data}
+    return {**value, "data": _record(data, answer=True)}
 
 
 def _record(record, answer=False):

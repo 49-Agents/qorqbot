@@ -156,14 +156,13 @@ def settle_acknowledged(connection, at) -> int:
 
 
 def unread(connection, *, manager_id, session_id=None):
-    """The oldest unread update of a manager's sessions."""
+    """The unread updates of a manager's sessions, oldest first, each with its session's title."""
     cursor = connection.execute(
-        'SELECT u.* FROM session_updates u JOIN sessions s ON s.id=u.session_id WHERE u.read_at IS NULL AND s.manager_id=? '
+        'SELECT u.*,s.title FROM session_updates u JOIN sessions s ON s.id=u.session_id WHERE u.read_at IS NULL AND s.manager_id=? '
         'AND NOT EXISTS (SELECT 1 FROM inbox_deliveries d WHERE d.event_id=u.event_id AND d.acknowledged_at IS NOT NULL) '
-        + ('AND u.session_id=? ' if session_id else '') + 'ORDER BY u.created_at, u.id LIMIT 1',
+        + ('AND u.session_id=? ' if session_id else '') + 'ORDER BY u.created_at, u.id',
         (manager_id, session_id) if session_id else (manager_id,))
-    row = cursor.fetchone()
-    return _update(cursor, row) if row is not None else None
+    return [_update(cursor, row) for row in cursor.fetchall()]
 
 
 def mark_read(connection, update, at) -> None:

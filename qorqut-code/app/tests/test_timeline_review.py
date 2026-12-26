@@ -1,5 +1,6 @@
 """The review of timeline filings that a permission setting holds for the owner: applied by itself on approval, stale ones
 conflict. Without such a setting a filing is applied at once."""
+import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -17,11 +18,14 @@ from qorqut_operations.signoffs.service import SignoffService
 from qorqut_operations.storage.locks import LockPaths
 
 from qorqut.composition.policy import resolve_operation_policy
+from qorqut.domains import stale_check
 from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_ANSWER, REVIEW_NOTICE, Timeline
 from qorqut.domains.timeline_owner import TimelineOwner
 from qorqut.inbox.private_conversations import PrivateConversations
 from qorqut.signoffs.ports import HostExecution, HostInputSources, HostPeers, HostReferences, HostTasks
+from qorqut.transport import mcp
 
+from task_harness import Caller
 from test_single_source import Fixture
 
 DAY = '2026-11-13T10:00:00.000000Z'
@@ -43,7 +47,7 @@ class TimelineReviewTests(Fixture):
         self.app.private_conversations = PrivateConversations(NS(app=self.app, domains=NS(tasks=self.tasks)))
         self.signoffs.bind(self.app)
         for descriptor in self.signoffs.contribution().descriptors:
-            if descriptor.name == 'signoffs_input_create':
+            if descriptor.name in ('signoffs_input_create', 'signoffs_get', 'signoffs_source_link'):
                 self.registry.register(descriptor)
         self.tool = Timeline(NS(application=self.app, registry=self.registry)).register()
         self.owner_view = TimelineOwner(NS(application=self.app, registry=self.registry, timeline=self.tool)).register()
@@ -372,20 +376,145 @@ class TimelineReviewTests(Fixture):
         self.assertEqual(filed.status, 'ok', filed.to_dict())
         self.assertEqual(self.rows('SELECT kind,item_id FROM timeline_entries'), [('decision', self.item['id'])])
 
-    def test_the_answer_asks_for_the_stale_check_only_when_it_is_a_decision(self):
+    def test_an_answer_filed_as_a_decision_names_what_it_touches_and_a_fact_does_not(self):
+        self.task(self.lead, 'Open the account', parent_id=self.work['id'])
         decision = self.ask('Which currency?')
         self.respond(decision, selected_choices=['usd'])
         filed = self.file_answer(decision, 'Pay every creator in dollars.')
         self.assertEqual(filed.status, 'ok', filed.to_dict())
-        self.assertEqual(plain(filed.data)['check_stale'],
-                         'You recorded a decision on Task "Pay creators". Check now whether this Task or any open subtask '
-                         'below it is stale under it: no longer needed, or going against it. Close or change those. Open '
-                         'subtasks below it now: 0.')
+        self.assertIn('Open subtasks below Task "Pay creators": 1 (', plain(filed.data)['check_stale'])
         fact = self.ask('Which bank?')
         self.respond(fact, selected_choices=['usd'])
         told = self.file_answer(fact, 'Pay from the dollar account.', kind='fact')
         self.assertEqual(told.status, 'ok', told.to_dict())
         self.assertNotIn('check_stale', plain(told.data))
+
+    # -- cards waiting for the owner, and cards raised again ------------------------------------------------------
+
+    def named(self, kind, identity):
+        return self.rows('SELECT id FROM public_ids WHERE kind=? AND target=?', kind, identity)[0][0]
+
+    def child(self, title='Pay the last creator'):
+        made = self.task(self.lead, title, parent_id=self.work['id'])
+        return {'type': 'task', 'id': made['id'], 'project_id': None}
+
+    def decide_at(self, item, text, day):
+        with patch('qorqut.domains.timeline.timestamp', lambda: day):
+            result = self.app.invoke(self.ctx(self.lead), 'timeline_file', {'scope': 'global', 'item': item,
+                'changes': [{'action': 'add', 'kind': 'decision', 'text': text}]}, {'idempotency_key': str(uuid4())})
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        return plain(result.data)
+
+    def renewed(self, card, who=None):
+        return stale_check.renewed_card(NS(application=self.app, timeline=self.tool), self.ctx(who or self.lead), card['id'])
+
+    def test_a_decision_names_the_cards_still_waiting_on_the_task_and_below_it(self):
+        self.modes.clear()
+        below = self.child()
+        waiting = self.ask('Which currency?', source=below)
+        answered = self.ask('Which bank?', source=below)
+        self.respond(answered, selected_choices=['usd'])
+        self.ask('Elsewhere?', source={'type': 'task', 'id': self.task(self.lead, 'Other work')['id'], 'project_id': None})
+        filed = self.decide_at(self.item, 'Pay nobody this month.', DAY)
+        lines = filed['check_stale'].split('\n')
+        self.assertEqual(lines[0], 'Cards waiting for the owner here. Check that each still holds:')
+        self.assertEqual(lines[1], f'- [{self.named("record", waiting["id"])}] Which currency?, 0h old')
+        self.assertTrue(lines[2].startswith('Open subtasks below Task "Pay creators": 1 ('), lines)
+        self.assertEqual(len(lines), 3, lines)
+
+    def report(self, title, task):
+        result = self.app.invoke(self.ctx(self.lead), 'signoffs_input_create', {'scope': 'global', 'request_key': str(uuid4()),
+            'report_task': {'id': task['id'], 'project_id': None},
+            'form': {'title': title, 'explanation': 'It is done.', 'kind': 'acknowledge', 'selection_mode': 'none'}},
+            {'idempotency_key': str(uuid4())})
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        return plain(result.data)['signoff']
+
+    def test_a_report_card_of_a_task_counts_as_waiting_on_it(self):
+        self.modes.clear()
+        below = self.child()
+        report = self.report('The last creator is paid', below)
+        filed = self.decide_at(below, 'Report nothing about payments.', DAY)
+        self.assertIn(f'- [{self.named("record", report["id"])}] The last creator is paid, 0h old', filed['check_stale'])
+
+    def test_a_failure_to_read_what_a_decision_touches_never_loses_the_filing(self):
+        self.modes.clear()
+        with patch.object(stale_check, '_open_work', side_effect=RuntimeError('broken')), self.assertLogs(stale_check.logger):
+            filed = self.decide_at(self.item, 'Pay nobody this month.', DAY)
+        self.assertNotIn('check_stale', filed)
+        self.assertEqual(self.count(), 1)
+
+    def test_a_replaced_card_is_followed_to_the_tasks_of_the_one_it_replaces(self):
+        self.modes.clear()
+        below = self.child()
+        self.decide_at(below, 'Do not pay the last creator.', '2099-01-02T00:00:00.000000Z')
+        self.modes['timeline_file'] = 'signoff'
+        first = self.held([{'action': 'add', 'kind': 'fact', 'text': 'Paid by card.'}])
+        with self.db.transaction() as uow:
+            uow.connection.execute('INSERT INTO signoff_source_links(id,signoff_id,source_type,source_id,source_project_id,'
+                "source_namespace,created_by,created_at) VALUES(?,?,'task',?,NULL,'global',?,?)",
+                (str(uuid4()), first['id'], below['id'], self.lead, DAY))
+        revision = self.rows('SELECT status_revision FROM signoffs WHERE id=?', first['id'])[0][0]
+        second = self.app.invoke(self.ctx(self.lead), 'timeline_file', {'scope': 'global', 'item': self.item,
+            'changes': [{'action': 'add', 'kind': 'fact', 'text': 'Paid by transfer.'}]}, {'idempotency_key': str(uuid4()),
+            'supersedes_signoff_id': first['id'], 'expected_superseded_status_revision': revision})
+        self.assertEqual(second.status, 'signoff_required', second.to_dict())
+        self.assertIn('Do not pay the last creator.', self.renewed(plain(second.signoff)))
+
+    def test_a_card_raised_for_a_task_again_names_what_was_decided_since_the_earlier_one(self):
+        self.modes.clear()
+        below = self.child()
+        self.decide_at(self.item, 'Pay in dollars.', DAY)
+        first = self.ask('Which currency?', source=below)
+        self.assertIsNone(self.renewed(first), 'the first card of a Task has no earlier one')
+        self.respond(first, selected_choices=['local'], notes='Not before Friday.')
+        later = '2099-01-02T00:00:00.000000Z'
+        self.decide_at(self.item, 'Do not pay the last creator.', later)
+        second = self.ask('Pay them now?', source=below)
+        found = self.renewed(second).split('\n')
+        self.assertTrue(found[0].startswith('Decided since your card of '), found)
+        entry = self.rows('SELECT id FROM timeline_entries WHERE text=?', 'Do not pay the last creator.')[0][0]
+        self.assertEqual(found[1], f'- 2 Jan, decision [{self.named("timeline", entry)}] on Task "Pay creators": '
+                                   'Do not pay the last creator.')
+        self.assertTrue(found[2].endswith(f'the owner answered card [{self.named("record", first["id"])}] "Which currency?": '
+                                          'Local; Not before Friday.'), found)
+        # The decision made before the earlier card is not repeated, and another agent's call is told nothing.
+        self.assertEqual(len(found), 3, found)
+        self.assertIsNone(self.renewed(second, who=self.worker))
+
+    def test_an_answer_on_a_card_the_caller_may_not_read_is_not_named(self):
+        self.modes.clear()
+        below = self.child()
+        first = self.ask('Which currency?', source=below)
+        self.respond(first, selected_choices=['usd'])
+        second = self.ask('Pay them now?', source=below)
+        self.assertIn('Which currency?', self.renewed(second))
+        with patch.object(self.signoffs.sources, 'readable', lambda *a: {}):
+            self.assertIsNone(self.renewed(second))
+
+    def test_the_call_that_raises_the_card_answers_with_what_was_decided_since(self):
+        self.modes.clear()
+        below = self.child()
+        self.ask('Which currency?', source=below)
+        self.decide_at(below, 'Do not pay the last creator.', '2099-01-02T00:00:00.000000Z')
+        transport = mcp.MCPTransport(NS(registry=self.registry, application=self.app, timeline=self.tool), None, None,
+                                     caller=Caller({self.lead: self.ctx(self.lead)}))
+        args = {'scope': 'global', 'request_key': str(uuid4()), 'source': below, 'idempotency_key': str(uuid4()),
+                'form': {'title': 'Pay them now?', 'explanation': 'Which one?', 'kind': 'question', 'selection_mode': 'single',
+                         'choices': [{'id': 'yes', 'label': 'Yes', 'explanation': 'Pay.'},
+                                     {'id': 'no', 'label': 'No', 'explanation': 'Do not pay.'}]}}
+        actor = NS(principal=self.ctx(self.lead).principal)
+        answer = asyncio.run(transport._single_result('signoffs_input_create', args, actor))
+        self.assertEqual(answer['status'], 'ok', answer)
+        self.assertIn('Do not pay the last creator.', answer['data']['changed_since'])
+        # A card raised without its Task is told when it is linked to it, as a send's card is.
+        loose = asyncio.run(transport._single_result('signoffs_input_create', {'scope': 'global', 'request_key': str(uuid4()),
+            'idempotency_key': str(uuid4()), 'form': {**args['form'], 'response_policy': 'owner_only'}}, actor))
+        self.assertEqual((loose['status'], 'changed_since' in loose['data']), ('ok', False), loose)
+        linked = asyncio.run(transport._single_result('signoffs_source_link', {'scope': 'global', 'source': below,
+            'signoff_id': loose['data']['signoff']['id'], 'idempotency_key': str(uuid4())}, actor))
+        self.assertEqual(linked['status'], 'ok', linked)
+        self.assertIn('Do not pay the last creator.', linked['data']['changed_since'])
 
 
 if __name__ == '__main__':

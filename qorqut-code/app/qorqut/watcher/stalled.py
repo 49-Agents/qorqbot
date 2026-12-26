@@ -40,6 +40,7 @@ ACTIVITY = ' UNION ALL '.join((
     'SELECT max(updated_at) FROM task_outcomes WHERE task_id=:task',
     'SELECT max(s.updated_at) FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id '
     "WHERE l.source_type='task' AND l.source_id=:task AND l.source_project_id IS :project",
+    'SELECT max(s.updated_at) FROM signoff_about_tasks l JOIN signoffs s ON s.id=l.signoff_id WHERE l.task_id=:task',
     'SELECT max(s.created_at) FROM signoff_report_tasks r JOIN signoffs s ON s.id=r.signoff_id '
     'WHERE r.task_id=:task AND r.task_project_id IS :project'))
 
@@ -59,16 +60,21 @@ class StalledTask:
 
 
 class Stalled:
-    def __init__(self, runtime, *, zone=None):
+    def __init__(self, runtime, *, zone=None, quiet=QUIET):
         self.runtime = runtime
         self.zone = zone                # the owner's, unless a test names one
+        self.quiet = quiet              # none where only the waits count, as for ``inbox_list``'s idle work
+
+    def reasons(self, ctx, rows, uow, now) -> list[tuple[str | None, StalledTask]]:
+        """``(reason it is not stalled or None, the Task)`` for those of the open Task ``rows`` that ``ctx`` may read."""
+        return self._judge(ctx, self._readable(ctx, rows, uow), now, uow)
 
     def all(self, ctx, uow, now) -> list[StalledTask]:
         """Every stalled Task ``ctx`` may read, in every scope."""
         marks = ','.join('?' for _ in CLOSED_STATES)
         rows = [dict(row) for row in uow.connection.execute(
             f'SELECT * FROM tasks WHERE status NOT IN ({marks}) AND archived=0 ORDER BY id', CLOSED_STATES)]
-        return [task for reason, task in self._judge(ctx, self._readable(ctx, rows, uow), now, uow) if reason is None]
+        return [task for reason, task in self.reasons(ctx, rows, uow, now) if reason is None]
 
     def due(self, ctx, uow, window, now) -> list[StalledTask]:
         """The stalled Tasks a run over ``window`` is to name: past due first, then the longest without a change."""
@@ -147,7 +153,7 @@ class Stalled:
                 f'SELECT 1 FROM tasks WHERE project_id IS ? AND parent_id=? AND status NOT IN ({marks}) AND archived=0 '
                 'LIMIT 1', (task.project_id, task.id, *CLOSED_STATES)).fetchone():
             return 'It has open sub-Tasks, which are judged on their own'
-        if now - task.last_change < QUIET:
+        if self.quiet and now - task.last_change < self.quiet:
             return f'It changed at {stamp(task.last_change)}, less than 24 hours ago'
         return None
 
@@ -178,7 +184,7 @@ class Stalled:
             items.append({
                 'id': public.get(task.id, task.id), 'title': task.title, 'project': project['name'] if project else None,
                 'status': task.status, 'due': task.due, 'last_change': stamp(task.last_change),
-                'next_step': task.next_step[:NEXT_STEP_MAX], 'workers': [worker['display_name'] for worker in workers]})
+                'next_step': task.next_step[:NEXT_STEP_MAX], 'workers': [people.marked(worker['id'], worker['display_name']) for worker in workers]})
         return items
 
 

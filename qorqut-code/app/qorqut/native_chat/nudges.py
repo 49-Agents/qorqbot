@@ -13,6 +13,10 @@ and nothing else:
   replies and the native work/user counters neither rearm nor hold back a notice: only an event not yet announced to the
   conversation makes one due. The ``Observation`` it passes is diagnostic only.
 
+What the owner answers on a card, other than a plain approval, is urgent for Ordubashy: it does not wait for the spacing between
+two notices. An owner message a source types to an agent itself (``direct_inputs``, Telegram) goes first: no notice while one is
+waiting to be typed, and none of its event in the conversation that got it.
+
 Nothing here stops an agent, acknowledges an event, or changes a Task, Action, Signoff or routine. A closed managed session is an
 agent asleep: when something authorized is waiting for it (the engine says ``offline``), the pass asks the session opener
 (``opener.py``) to open it in the background and goes on; the notice is then sent the ordinary way once the session is bound, so
@@ -43,9 +47,10 @@ from qorqut_operations.storage.database import labelled
 
 from qorqut.agents.roles import WATCHER_ROLE, profile_role
 from qorqut.inbox.delivery import InboxDelivery
+from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.transport import lean
 
-from . import store
+from . import direct_inputs, store
 from .arbiter import StaleSession
 from .contracts import (InputResult, RESULT_DEFERRED, RESULT_REJECTED, STATE_FAILED, STATE_SUBMITTED, STATE_SUBMITTING,
                         STATE_UNCERTAIN)
@@ -258,6 +263,34 @@ class HostVisibility:
             except DomainError:
                 LOG.debug("Inbox event %s is not provably visible to %s", row["id"], agent_id, exc_info=True)
         return granted
+
+    def given(self, uow, agent_id: str, coverage, events) -> set[int]:
+        return direct_inputs.typed(uow.connection, agent_id, *coverage, events)
+
+    def urgent(self, uow, agent_id: str, events) -> set[int]:
+        """For Ordubashy, the owner's words on a card: every answer but a plain approval (a rejection, an approval with words,
+        a choice or a text), a note, an edit. Everything else, and every other agent's notices, keeps its pace."""
+        if agent_id != configured_ordubashy(uow):
+            return set()
+        owner, found = installation_owner(uow), set()
+        for row in events:
+            if row["source_type"] != "signoffs" or row["actor_id"] != owner:
+                continue
+            submission = json.loads(row["visibility_json"] or "{}").get("submission_id")
+            if submission is None:          # words on the card that answer nothing: a note, an edit, a reply by Telegram
+                if "note_added" in row["event_type"].split(","):
+                    found.add(row["id"])
+                continue
+            answer = uow.connection.execute(
+                "SELECT s.input_kind, s.payload_json, t.status FROM signoff_submissions s JOIN signoff_submission_state t "
+                "ON t.submission_id=s.id WHERE s.id=?", (submission,)).fetchone()
+            if answer is None or answer["status"] == "handled":      # a blank acknowledgement is handled as it arrives
+                continue
+            payload = json.loads(answer["payload_json"])
+            if not (answer["input_kind"] == "decision" and payload.get("decision") == "approve"
+                    and not (payload.get("feedback") or "").strip()):
+                found.add(row["id"])
+        return found
 
     def rows(self, uow, agent_id: str, events) -> list[dict]:
         """What ``inbox_list`` shows this agent of exactly ``events``."""
@@ -564,6 +597,8 @@ class NudgeBackend:
                 return "not_offered"
             if chat_waiting:
                 return "chat_input_first"  # a direct Chat input is ahead of any advisory; user work keeps its priority
+            if direct_inputs.queued(self.runtime, agent_id):
+                return "owner_input_first"  # so is the owner's message a source is about to type
             if owner is not None and owner["desired_state"] in {"paused", "stopped"}:
                 return "desired_" + owner["desired_state"]  # an explicit stop or pause is not undone by an inbox event
             if self._quiet(agent_id, fingerprint):

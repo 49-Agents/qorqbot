@@ -37,4 +37,5 @@ For browser work, before any important or irreversible step (sending a message o
 connect, submitting a form with personal data, paying, posting, accepting terms,
 or any choice the brief does not settle), stop and call `session_report` with
 `kind: question` and the options. Work only in tabs you opened, and close them
-when done.
+when done. Your public act needs no question: call `public_act_check` right
+before it and go on when it holds.

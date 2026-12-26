@@ -41,8 +41,10 @@ MAXIMUM_STEPS = 1_000
 WORKFLOW_ROLES = frozenset({"assigned_to", "blocked_by"})
 FORMAT = 1
 # Core tables whose rows follow a moved Task. A host table that references a Task is classified by its own adapter; the
-# schema inventory test requires every foreign key to ``tasks`` to be named by one of the two.
-FOREIGN_KEY_CHILDREN = frozenset({"task_snooze_wakes", "crm_entries", "crm_activity_events"})
+# schema inventory test requires every foreign key to ``tasks`` to be named by one of the two. Promised results and card
+# follow-ups name a Task by its permanent id alone, so they follow it without being rewritten.
+FOREIGN_KEY_CHILDREN = frozenset({"task_snooze_wakes", "crm_entries", "crm_activity_events", "task_outcomes",
+                                  "signoff_submission_tasks"})
 
 
 def scope_of(text):
@@ -175,6 +177,14 @@ class TaskRelocation:
         return rows, tuple(sorted(rows, key=lambda item: (depth[item], item))), roots
 
     @staticmethod
+    def top(connection, source, task_id):
+        """The id and title of a Task's topmost ancestor in its scope."""
+        return connection.execute(
+            "WITH RECURSIVE up(id, title, parent_id) AS (SELECT id, title, parent_id FROM tasks WHERE project_id IS ? AND id=? "
+            "UNION SELECT t.id, t.title, t.parent_id FROM tasks t JOIN up ON t.id=up.parent_id WHERE t.project_id IS ?) "
+            "SELECT id, title FROM up WHERE parent_id IS NULL", (source, task_id, source)).fetchone()
+
+    @staticmethod
     def reviewed(connection, source, edges):
         """The ids among ``edges`` that have Context review decisions in the source scope."""
         keys, found = [edge["id"] for edge in edges], set()
@@ -251,6 +261,30 @@ class TaskRelocation:
                 blockers.append(blocker("fields_invalid", "The destination project does not accept this Task as it is: "
                                         + error.message, identity))
         counts["tasks"] = len(ordered)
+
+        # Promised results and card follow-ups come along untouched. But a Task that owes a result, itself or below it, cannot
+        # leave its parent, or be rewritten while closed (``tasks_required_outcomes_update``): refuse that here, not mid-move.
+        if "task_outcomes" in tables:
+            results = connection.execute("SELECT task_id, state FROM task_outcomes WHERE task_id IN " + marks(ids), ids).fetchall()
+            counts["promised_results"] = len(results)
+            owing = set()
+            for result in results:
+                identity = result["task_id"] if result["state"] not in ("satisfied", "waived") else None
+                while identity in rows and identity not in owing:
+                    owing.add(identity)
+                    identity = rows[identity]["parent_id"]
+            for identity in sorted(owing):
+                if rows[identity]["status"] in CLOSED_STATES or rows[identity]["archived"]:
+                    blockers.append(blocker("owed_result", "This closed or archived Task still owes a promised result; record it "
+                                            "or an owner waiver first", identity))
+                elif identity in roots and rows[identity]["parent_id"]:
+                    top = self.top(connection, source, identity)
+                    blockers.append(blocker("owed_result", "This sub-task, or one below it, still owes a promised result, so it "
+                                            f"cannot leave its parent. Move Task “{top['title']}” ({top['id']}) instead, which takes "
+                                            "its sub-tasks along, or first record the result or an owner waiver", identity))
+        if "signoff_submission_tasks" in tables:
+            counts["card_follow_ups"] = connection.execute(
+                "SELECT COUNT(*) FROM signoff_submission_tasks WHERE task_id IN " + marks(ids), ids).fetchone()[0]
 
         # Discussion: immutable messages keep id, content, authors and event association; only their scope changes.
         count = connection.execute("SELECT COUNT(*) FROM thread_messages WHERE project_id IS ? AND item_type='task' AND item_id IN "

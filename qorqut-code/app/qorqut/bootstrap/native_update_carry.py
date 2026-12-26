@@ -263,6 +263,8 @@ def _adopt(paths, workspace, selection, owner):
                 for agent in wanted['profiles']:
                     for note in agent['summary']:
                         print(f"agent {agent['name']}: {note}", file=sys.stderr)
+                for line in wanted.get('assignments', ()):
+                    print(line, file=sys.stderr)
                 try:
                     result = package_adoption.adopt(runtime, owner_context(_owner_id(paths)), wanted)
                 except DomainError as exc:

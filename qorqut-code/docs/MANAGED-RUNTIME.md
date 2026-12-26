@@ -135,8 +135,13 @@ Pinned client versions (`app/tools/native_clis/package.json`): Claude Code
 - **On:** anything else.
 
 A host closes its session after 15 idle minutes (`idle_seconds` 900). Idle means
-no turn running, no pending question and no activity for that long. A closed
-session is asleep, not off.
+no turn running, no pending question and no activity for that long. While
+background commands or helpers run it waits an hour instead, because closing ends
+them. A closed session is asleep, not off.
+
+Background work whose end the client never heard of (it was closed for a
+hand-over, a restart, the hour above or a stop) is named to the conversation that
+goes on (`native_chat/background_left.py`), once.
 
 ### What opens a session
 

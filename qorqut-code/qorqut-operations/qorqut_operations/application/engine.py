@@ -10,6 +10,7 @@ from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationConte
     OperationResult, PolicyDecision, canonical_hash, plain, utc_now)
 from qorqut_operations.errors import NotInEffect
 from qorqut_operations.global_agents import effective_project_ids, global_profile
+from qorqut_operations.local_time import shown
 from qorqut_operations.project_lifecycle import is_archived_project, is_installation_owner, owner_may_act
 from qorqut_operations.records import public_inputs, receipt_ids
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
@@ -139,6 +140,8 @@ class Application:
         del given["reason"]            # said beside the call: the same call with other words is still the same call
         if options.not_before is None:
             del given["not_before"]    # receipts written before there was a send time still match
+        if options.about_tasks is None:
+            del given["about_tasks"]
         return canonical_hash({"operation": descriptor.name, "version": descriptor.version,
             "arguments": arguments, "options": given})
 
@@ -657,6 +660,8 @@ class Application:
                 if pending is None:
                     if options.not_before is not None and options.not_before <= utc_now():
                         raise DomainError("validation_error", "not_before has passed; leave it out to send as soon as the owner approves")
+                    if options.about_tasks and self.signoffs is not None:
+                        self.signoffs.about.tasks(context, options.about_tasks, uow)    # refused before anything is prepared
                     plan = descriptor.prepare(context, arguments, options, uow)
                     if (not isinstance(plan, ChangeSet) or plan.operation_name != descriptor.name
                             or plan.operation_version != descriptor.version or plan.principal_id != context.principal_id
@@ -724,9 +729,15 @@ class Application:
                 result = self.result(context, self.signoffs.stage(context, descriptor, plan, options, uow))
                 if result.status != "signoff_required":
                     raise DomainError("invalid_result", "Signoff staging must return a proposal reference")
+                told = tuple(f"{fact['label']}: {fact['text']}" + (f", {shown(fact['at'])}" if fact.get("at") else "")
+                             for fact in plan.preview.get("facts") or () if fact.get("answer"))
+                if told:
+                    result = replace(result, warnings=(*result.warnings, *told))
             else:
                 # The maintenance state was read at this unit's start and nothing has been written since.
                 result = self.apply_prepared(context, plan, uow, _writes_checked=True)
+            if options.about_tasks and self.signoffs is not None:
+                self.signoffs.about.link_card(context, descriptor.name, result, options.about_tasks, uow)
             receipts.save(context.principal_id, namespace, descriptor.name, options.idempotency_key, input_hash, result)
             receipt_ids.register_receipt_id(uow.connection, self.registry, descriptor.name, result, receipt_ids.direct_target(
                 context.principal_id, namespace, descriptor.name, options.idempotency_key))

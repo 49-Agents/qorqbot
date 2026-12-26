@@ -30,6 +30,7 @@ from qorqut_operations.contracts import DomainError, PolicyDecision
 
 from qorqut.agentic.text import render
 from qorqut.extensions import Assets, CalendarProvider, Extension, OwnerRoute, owner_sends_decision
+from qorqut.outbound_files.mail import owner_route
 
 from . import external, operations, program, setup
 from .calendar import FastmailCalendar
@@ -136,8 +137,9 @@ class Fastmail(Extension):
         return Assets(Path(__file__).parent / "assets", scripts=("fastmail.js",), styles=("fastmail.css",))
 
     def owner_routes(self):
-        return tuple(OwnerRoute("POST", ("root", "extensions", ID, "operations", name), owner_read_route(name))
-                     for name in OWNER_READS)
+        return (*(OwnerRoute("POST", ("root", "extensions", ID, "operations", name), owner_read_route(name))
+                  for name in OWNER_READS),
+                OwnerRoute("GET", ("root", "extensions", ID, "file"), owner_route(lambda: self.operations.outbox)))
 
     def error_statuses(self):
         return dict(STATUSES)

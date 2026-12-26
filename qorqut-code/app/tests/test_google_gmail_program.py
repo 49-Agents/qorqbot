@@ -68,7 +68,7 @@ class Control:
         pass
 
     def request(self):
-        return {**ops.native_payload(self.args["operation"], self.args["arguments"]), "account_id": ACCOUNT}
+        return {**ops.native_payload(self.args["arguments"]), "account_id": ACCOUNT}
 
     def receipt(self, state="completed", **fields):
         action = ops.ACTIONS[self.args["operation"]]
@@ -259,14 +259,14 @@ class ShapeTests(Base):
         body = self.engine.calls[0][3]
         self.assertEqual((body["action"], body["message_id"], body["account_id"], "expected_state" in body), ("message_update", "m1", ACCOUNT, True))
 
-    def test_attachments_go_to_the_engine_as_data_base64(self):
-        item = {"filename": "a.txt", "content_base64": "eA==", "content_type": "text/plain", "sha256": "0" * 64}
+    def test_a_job_without_the_fixed_copies_of_the_files_it_names_posts_nothing(self):
+        item = {"source": {"type": "workspace", "path": "exports/a.txt"}, "expected_sha256": "0" * 64}
         control = self.control(arguments={**COMPOSE, "account_id": ACCOUNT, "attachments": [item]})
-        self.route("POST", "actions", control.receipt())
 
-        self.run_program(control)
-        self.assertEqual(self.engine.calls[0][3]["attachments"], [{"filename": "a.txt", "data_base64": "eA==", "content_type": "text/plain",
-                                                                   "sha256": "0" * 64}])
+        with self.assertRaises(DomainError) as raised:
+            self.run_program(control)
+        self.assertEqual(raised.exception.code, "invalid_plan")
+        self.assertEqual((control.store, self.posts()), ({}, []))
 
     def test_a_forward_is_checked_against_the_source_the_owner_approved_before_anything_is_recorded(self):
         source = {key: message("m1").get(key) for key in ("id", "from", "subject", "body", "attachments")}

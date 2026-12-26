@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import re
 
+from qorqut.outbound_files.mail import job_files
+from qorqut.signoffs.mail_state import look_up
 from qorqut_operations.background.programs import ProgramPending, ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, plain
 
 from .client import action_digest
-from .operations import ACTIONS, MUTATIONS, PROGRAM, forward_source, native_payload
+from .operations import ACTIONS, MUTATIONS, PROGRAM, SENDING, forward_source, native_payload
 
 MAX_ATTEMPTS = 8
 RETRY_SECONDS = 15
@@ -60,10 +62,16 @@ class FastmailMutationProgram:
         # A job queued while Fastmail still named its account by the JMAP id means the account that is connected now: the engine
         # speaks its own id, and the receipt is checked against it.
         account_id = client.engine_account(account_id)
-        request = {**native_payload(operation, payload), "account_id": account_id}
-        expected_digest = action_digest(control.job["id"], action, request)
-        if not recover and control.saved("dispatch_intent") is not None:
+        intent = control.saved("dispatch_intent")
+        if intent is not None:
             recover = True
+        request, expected_digest = None, (intent or {}).get("digest")
+        if not recover:
+            # The files are the fixed copies the owner saw; a copy that is gone or changed stops the send before anything.
+            files = job_files(control.job, payload) if payload.get("attachments") else []
+            request = {**native_payload(payload, control.service.app.fastmail.outbox.engine_attachments(files) if files else ()),
+                       "account_id": account_id}
+            expected_digest = action_digest(control.job["id"], action, request)
         receipt = control.saved("external_receipt")
         # Pending provider states are not completion receipts: re-read the engine ledger so a late completion is observed.
         if isinstance(receipt, dict) and receipt.get("state") in {"prepared", "uncertain"}:
@@ -79,7 +87,7 @@ class FastmailMutationProgram:
                     raise
                 if receipt is None:
                     return self._pending(control, "The Fastmail action has no durable receipt")
-                intent = control.saved("dispatch_intent") or {}
+                intent = intent or {}
                 self._validate_receipt(receipt, control.job["id"], action, client.engine_account(intent.get("account_id", account_id)),
                                        expected_digest)
                 return self._receipt_result(control, operation, receipt)
@@ -113,7 +121,6 @@ class FastmailMutationProgram:
         app.authorize(ctx, app.registry.get(operation), (), uow, namespace="global")
         app.registry.bind_arguments(operation, payload)
         app.fastmail.access(ctx, uow)
-        from .operations import SENDING
         if operation in SENDING:
             from qorqut.background.approved_send import approved_send_plan
             plan = approved_send_plan(control.job, args, operation, uow)
@@ -123,7 +130,10 @@ class FastmailMutationProgram:
     @staticmethod
     def _pending(control, message):
         if control.job.get("attempts", 0) >= MAX_ATTEMPTS:
-            raise DomainError("external_unconfirmed", message + " after bounded recovery", retryable=False)
+            message += " after bounded recovery"
+            if (control.job.get("definition_ref_json") or {}).get("fastmail_operation") in SENDING:
+                message += f" (request_id {control.job['id']}). {look_up('fastmail').rstrip('.')}"
+            raise DomainError("external_unconfirmed", message, retryable=False)
         return ProgramPending(retry_after=RETRY_SECONDS)
 
     @staticmethod

@@ -114,8 +114,8 @@ SIGNOFF_FORM_MORE = 'response_detail=full for the submitted form'
 SIGNOFF_HISTORY_MORE = 'response_detail=full for the saved versions'
 INBOX_EVENT_FIELDS = ("id", "source_type", "source_id", "event_type", "summary", "created_at",
     "project_id", "actor_name", "message", "source", "entries", "entries_more",
-    "submission_id", "submission_status", "has_owner_note", "outcome_decision",
-    "kind", "status", "source_version", "schema_version", "owner_note")
+    "submission_id", "submission_status", "has_owner_note", "outcome_decision", "linked_tasks",
+    "kind", "status", "source_version", "schema_version", "owner_note", "wake", "unattended_tasks", "unattended_tasks_more")
 # The longest ask text of a compact one-event detail.
 INBOX_ASK_TEXT = 200
 # A pending event keeps the id it is acknowledged by, what it is about, who acted, one timestamp and the summary; the
@@ -169,8 +169,9 @@ TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title",
 # An index row is what picking the next Task needs: identity/revision, state, holders, blocked state, due/snooze, project
 # and a bounded next step. Read the full Task with tasks_get and the conversation with tasks_notes_list.
 TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
-    "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
-TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
+    "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step",
+    "match", "more_entries")
+TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name", "ended")
 # What the caller of an outcome report just sent, and what the outcome already said before it.
 TASK_REPORT_KNOWN = frozenset({"task_id", "description", "source_ref", "evidence_key", "evidence_requirement", "next_actor_name",
     "created_at", "created_by", "updated_at", "evidence_recorded_by", "last_event_id"})
@@ -1253,6 +1254,9 @@ def schedule_row(value):
             row["reminder"]["link_available"] = False
     elif isinstance(action, dict):
         row["action"] = {key: row_text(item) for key, item in action.items() if key != "title" or item != row.get("name")}
+    if value.get("tasks"):
+        row["tasks"] = value["tasks"]      # the same links, with title and state
+        row.get("action", {}).pop("task_ids", None)
     if isinstance(value.get("routine"), dict):
         row["routine"] = select(value["routine"], SCHEDULE_ROUTINE_FIELDS)
     if isinstance(value.get("approval"), dict):

@@ -21,7 +21,8 @@ started again. A session that asked is left as it is until its manager answers, 
 
 Every update is recorded in ``session_updates`` and delivered to Ordubashy the way an agent's direct message is (an
 ``agent_messages`` row and its inbox event, ``inbox/messages.py``), so the full text reaches his conversation. ``sessions_wait``
-returns the oldest unread update and marks it read; acknowledging the inbox event marks the update read too.
+does not wait: it returns the updates still unread and marks them and their inbox events read; acknowledging the inbox event
+marks the update read too.
 """
 from __future__ import annotations
 
@@ -46,14 +47,17 @@ from qorqut.management.identity import configured_ordubashy, installation_owner
 
 from qorqut.managed_runtime import account_errors, session_models
 
-from . import choice, folder, grants, store, turns, types, view as shown
+from . import choice, folder, grants, left, public_acts, store, task_context, turns, types, view as shown
 from .schema import SESSIONS
 
 LOG = logging.getLogger(__name__)
 
 CAP = 8                         # sessions in a conversation at once; the rest wait as ``queued``
 STEP_SECONDS = 3.0
-WAIT_DEFAULT, WAIT_MAX, POLL_SECONDS = 20, 45, 1.0
+# The updates one ``sessions_wait`` answers with, counted as they are sent: below the result size limit, so the answer is never
+# cut after an update was marked read. What does not fit stays unread, for the next call.
+WAIT_CHARS = 32_000
+NOTHING_NEW = 'Nothing new. The next report comes as a notice.'
 OPEN_ATTEMPTS = 3
 OPEN_BATCH = 4                  # sessions begun in one pass: the host manager runs at most this many starts at once
 BUSY_CODES = ('open_busy', 'session_opening')   # the host manager is full: not a failure of this session
@@ -92,10 +96,9 @@ DESCRIPTIONS = {
         'Or a workflow (package-id/entry-id) with its arguments: the session is one run of it, its kickoff is the brief (a brief '
         'you add is a note to it) and the workflow\'s package is added to its toolkits; missing_tools in the answer names tools '
         'its text uses that the session was not given. The session starts right away and opens when there is room (at most %d at once, '
-        'the rest wait). Its updates reach you as messages; sessions_wait waits for the next one.' % CAP),
-    'sessions_wait': (
-        'Wait up to `seconds` (at most %d, default %d) for the next update of your sessions (or of session_id), and mark it read. '
-        'Returns {update} or {pending: [session states]} when nothing came.' % (WAIT_MAX, WAIT_DEFAULT)),
+        'the rest wait). Its updates reach you as messages; do not wait for them.' % CAP),
+    'sessions_wait': ('Read the unread updates of your sessions (or of session_id), oldest first, and mark them read. It does not '
+                      'wait: the next report comes as a notice.'),
     'sessions_send': ('Send a message to a session (it is steered if it is working, woken if not). A cut, ended or crashed session goes on '
                       'in the same conversation. One that cannot continue refuses it and says why.'),
     'sessions_model_set': ('Change the model and/or effort of a session. model is a name of the model list in sessions_types_list '
@@ -113,6 +116,7 @@ DESCRIPTIONS = {
     'session_report': ('Report to your manager: kind done (the work is finished; text says what was done, output is optional), '
                        'question (you need an answer to go on) or blocked (you cannot go on). Then end your turn. done ends this '
                        'session and its hold on its browser tabs: while a tab must stay open for a later step, report question.'),
+    'public_act_check': public_acts.CHECK_DESCRIPTION,
 }
 
 
@@ -120,9 +124,9 @@ def start_id(ctx, options) -> str:
     return str(uuid5(NAMESPACE_URL, f'session:{ctx.principal_id}:{options.idempotency_key}'))
 
 
-def run_kickoff(run: dict, add: str | None, brief: str) -> str:
-    """The first message of a workflow session: the run to read, and the note Ordubashy added to it. Tagged as a workflow
-    message, so Chat never shows or indexes it as something the owner wrote."""
+def run_kickoff(run: dict, add: str | None, brief: str, holds: str = '') -> str:
+    """The first message of a workflow session: the run to read, the note Ordubashy added to it, and what holds on its Tasks.
+    Tagged as a workflow message, so Chat never shows or indexes it as something the owner wrote."""
     from qorqut.experience.runs import TAG
     from qorqut.workflow_runs.runs import REQUESTED_BY
     lines = [f'Workflow run: {" ".join((run["description"] or run["workflow_ref"]).split())}', f'Run: {run["id"]}',
@@ -140,6 +144,8 @@ def run_kickoff(run: dict, add: str | None, brief: str) -> str:
     for title, text in (('Instructions of this kind of session', prefix), ('Note from Ordubashy', note)):
         if text:
             lines.append(f'{title}:\n{text}')
+    if holds:
+        lines.append(holds)
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
 
 
@@ -155,13 +161,13 @@ def _age(then: str | None, now: datetime) -> float:
 
 
 class Sessions:
-    def __init__(self, runtime, *, clock=utc_clock, monotonic=time.monotonic, cap=CAP, spawn=None, sleep=time.sleep,
-                 step_seconds=STEP_SECONDS):
+    def __init__(self, runtime, *, clock=utc_clock, monotonic=time.monotonic, cap=CAP, spawn=None, step_seconds=STEP_SECONDS):
         self.runtime, self.app, self.clock, self.monotonic, self.cap = runtime, runtime.application, clock, monotonic, cap
-        self.spawn, self.sleep, self.step_seconds = spawn or self._thread, sleep, step_seconds
+        self.spawn, self.step_seconds = spawn or self._thread, step_seconds
         self.lock, self.outcomes = threading.Lock(), {}
         self.opening, self.absent, self.attempts, self.paused, self._next = set(), {}, {}, {}, 0.0
         self.booted = False
+        self.acts = public_acts.PublicActs(runtime)
 
     # ----- registration -------------------------------------------------------------------------------------------------
 
@@ -187,11 +193,11 @@ class Sessions:
             'type': {'type': 'string', 'minLength': 2, 'maxLength': 40}, 'task_ids': TASK_IDS,
             'toolkits': {'type': 'array', 'maxItems': 30, 'items': IDENTITY}, 'model': {'type': 'string', 'maxLength': 100},
             'client': {'enum': list(types.CLIENTS)}, 'effort': {'enum': list(types.EFFORTS)},
-            'arguments': {'type': 'object', 'maxProperties': 50}, 'workflow': WORKFLOW}, ('title',),
+            'arguments': {'type': 'object', 'maxProperties': 50}, 'workflow': WORKFLOW, 'public_act': public_acts.FIELD}, ('title',),
             self.start_prepare, self.start_apply)
-        write('sessions_wait', {**sid, 'seconds': {'type': 'integer', 'minimum': 1, 'maximum': WAIT_MAX}}, (),
-              self.wait_prepare, self.wait_apply, external=self.wait_external)
-        write('sessions_send', {**sid, 'text': {'type': 'string', 'minLength': 1, 'maxLength': 20000}}, ('session_id', 'text'),
+        write('sessions_wait', sid, (), self.wait_prepare, self.wait_apply)
+        write('sessions_send', {**sid, 'text': {'type': 'string', 'minLength': 1, 'maxLength': 20000},
+                                'public_act': public_acts.SEND_FIELD}, ('session_id', 'text'),
               self.send_prepare, self.send_apply, external=self.send_external)
         write('sessions_model_set', {**sid, 'model': {'type': 'string', 'minLength': 1, 'maxLength': 100}, 'effort': {'enum': list(types.EFFORTS)}},
               ('session_id',), self.model_prepare, self.model_apply, external=self.model_external)
@@ -204,6 +210,7 @@ class Sessions:
         read('sessions_types_list', {}, (), self.types_read)
         write('session_report', {'kind': {'enum': list(REPORT_KINDS)}, 'text': {'type': 'string', 'minLength': 1, 'maxLength': MESSAGE_LIMIT},
                                  'output': {'type': 'object'}}, ('kind', 'text'), self.report_prepare, self.report_apply, exposure=agent)
+        write('public_act_check', {}, (), self.check_prepare, self.check_apply, external=self.check_external, exposure=agent)
         self.runtime.sessions = self
         return self
 
@@ -236,15 +243,15 @@ class Sessions:
             raise DomainError('not_found', 'No session of yours has this id; sessions_list shows them')
         return row
 
-    def keep(self, plan, outcome) -> None:
+    def keep(self, plan, outcome, slot='') -> None:
         with self.lock:
             while len(self.outcomes) >= 256:
                 self.outcomes.pop(next(iter(self.outcomes)))
-            self.outcomes[threading.get_ident(), plan.payload_hash] = outcome
+            self.outcomes[threading.get_ident(), plan.payload_hash, slot] = outcome
 
-    def take(self, plan):
+    def take(self, plan, slot=''):
         with self.lock:
-            return self.outcomes.pop((threading.get_ident(), plan.payload_hash), None)
+            return self.outcomes.pop((threading.get_ident(), plan.payload_hash, slot), None)
 
     def marker(self, builder, uow, key, text):
         """A plan that changes no row of its own: it still names a target it expects, the session row or the manager's own."""
@@ -252,7 +259,7 @@ class Sessions:
         if row is not None:
             resource = builder.expect(ref(SESSIONS, key, None, 'global'), row)
         else:
-            # The manager's own row, by existence only: a wait of up to 45 s must not fail because the row changed meanwhile.
+            # The manager's own row, by existence only: the call must not fail because a row changed meanwhile.
             resource = ref('principals', builder.ctx.principal_id, None, 'global')
             builder.targets[resource] = ExpectedTarget(resource, exists=True)
         builder.policy_effect(resource, builder.operation, text)
@@ -272,6 +279,9 @@ class Sessions:
         if store.get(uow.connection, identity) is not None:
             raise DomainError('conflict', 'This session was already started')
         composed = self.compose(uow.connection, ctx.principal_id, args, identity, workflow_selection=self.manager_selection(uow.connection, ctx.principal_id))
+        if args.get('public_act'):
+            composed['record']['public_act'] = self.acts.named(ctx, args['public_act'], uow)
+            composed['effects'].append('May do in the owner\'s name: ' + composed['record']['public_act']['what'])
         builder = self.builder(ctx, 'sessions_start', args, f'Start a session: {args["title"]}')
         principal = builder.expect(ref('principals', identity, None, 'global'), None)
         profile_ref = builder.expect(ref('agent_profiles', identity, None, 'global'), None)
@@ -290,6 +300,7 @@ class Sessions:
             ('model', row['model']),
             ('effort', row['effort']),
             ('arguments', row['arguments_json']),
+            ('public_act', (args.get('public_act') or {}).get('what')),
             ('brief', args.get('brief') or ''),
         )
         resource = PreviewResource('session', 'new', 'Session')
@@ -437,6 +448,8 @@ class Sessions:
                                                  'workspace': profile['workspace'], 'status': 'active', 'profile_json': data,
                                                  'revision': 1, 'created_at': profile['created_at']})
         uow.repository(SESSIONS).insert({key: (json.dumps(value) if key.endswith('_json') else value) for key, value in row.items()})
+        if record.get('public_act'):
+            public_acts.save(uow.connection, row['id'], record['public_act'], row['created_at'])
         if record.get('run'):
             from qorqut.workflow_runs.schema import RUNS
             uow.repository(RUNS).insert(record['run'])
@@ -504,6 +517,7 @@ class Sessions:
                 'arguments_json': arguments, 'engine_run_id': None, 'engine_settled_at': None, 'conversation_id': None,
                 'attempts': 0, 'queued_at': at, 'started_at': None, 'seen_at': None, 'finished_at': None, 'closed_at': None,
                 'result_json': None})
+        self.acts.start_run(uow.connection, identity, schedule, at)
         self.switch_scheduled(uow, manager, identity, ref)
         return identity
 
@@ -672,13 +686,17 @@ class Sessions:
     def deliver(self, uow, row, kind, text, output=None) -> str:
         """Record an update and deliver it to the manager as a direct message, as ``agents_message_send`` writes one."""
         update_id, at = new_id(), self.now()
-        body = f'Session "{row["title"]}" ({row["id"]}): {kind}\n\n{text}'[:MESSAGE_LIMIT + 400]
+        # The report of its end also names what the session leaves behind, in the text and beside it in the notice.
+        over = left.unattended(self.app, uow, row['manager_id'], row['id']) if kind in ('done', 'crashed') else {}
+        body = f'Session "{row["title"]}" ({row["id"]}): {kind}\n\n{text}'[:MESSAGE_LIMIT + 400] + left.lines(over)
+        text += left.lines(over)
         event_id = None
         recipient = row['manager_id']
         if uow.repository('principals').get(recipient) is not None:
             event_id = uow.connection.execute(
-                'INSERT INTO inbox_events(project_id,source_type,source_id,actor_id,event_type,summary,created_at) '
-                "VALUES(NULL,'agent_messages',?,?,'direct_message',?,?)", (update_id, row['id'], body[:160], at)).lastrowid
+                'INSERT INTO inbox_events(project_id,source_type,source_id,actor_id,event_type,summary,visibility_json,created_at) '
+                "VALUES(NULL,'agent_messages',?,?,'direct_message',?,?,?)",
+                (update_id, row['id'], body[:160], json.dumps(over, sort_keys=True), at)).lastrowid
             uow.connection.execute(
                 'INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,created_at,'
                 'current_sender_id,current_recipient_id) VALUES(?,?,NULL,?,?,NULL,?,?,?,?,?)',
@@ -688,47 +706,34 @@ class Sessions:
                          event_id=event_id, at=at)
         return update_id
 
-    # ----- waiting ------------------------------------------------------------------------------------------------------
+    # ----- unread updates -----------------------------------------------------------------------------------------------
 
     def wait_prepare(self, ctx, args, options, uow):
         ctx = self.manager(ctx, uow)
         if args.get('session_id'):
             self.own(uow, ctx, args['session_id'])
-        builder = self.builder(ctx, 'sessions_wait', args, 'Wait for a session update')
-        self.marker(builder, uow, args.get('session_id') or '', 'Marks the update it returns as read.')
+        builder = self.builder(ctx, 'sessions_wait', args, 'Read session updates')
+        self.marker(builder, uow, '', 'Marks the updates it returns as read.')
         return builder.build()
 
-    def wait_external(self, ctx, plan):
-        """Poll with reads only: the writer is not held while waiting."""
-        args = plain(plan.arguments)
-        deadline = self.monotonic() + min(args.get('seconds') or WAIT_DEFAULT, WAIT_MAX)
-        found = None
-        while True:
-            with self.app.database.read() as uow:
-                ctx2 = self.manager(ctx, uow)
-                found = store.unread(uow.connection, manager_id=ctx2.principal_id, session_id=args.get('session_id'))
-            if found is not None or self.monotonic() >= deadline:
-                break
-            self.sleep(POLL_SECONDS)
-        if found is not None:
-            self.keep(plan, found['id'])
-            return
-        with self.app.database.read() as uow:
-            rows = [row for row in store.listing(uow.connection, states=store.OPEN_STATES, manager_id=ctx2.principal_id)
-                    if args.get('session_id') in (None, row['id'])]
-            views = [shown.row_view(row, store.last_update(uow.connection, row['id']), shown.look(self.runtime, row)) for row in rows]
-        self.keep(plan, [{'session_id': view['id'], **{key: view[key] for key in ('title', 'state', 'last_activity_at')}} for view in views])
-
     def wait_apply(self, ctx, plan, uow):
+        """One write reads and marks: a second call finds the update read, and a notice not yet typed finds its event handled."""
         ctx = self.manager(ctx, uow)
-        found = self.take(plan)
-        if not isinstance(found, str):
-            return {'update': None, 'pending': found or []}
-        update = store.update(uow.connection, found)
-        if update is None:
-            return {'update': None, 'pending': []}
-        store.mark_read(uow.connection, update, self.now())
-        return {'update': store.update_view({**update, 'read_at': self.now()})}
+        unread = store.unread(uow.connection, manager_id=ctx.principal_id, session_id=plain(plan.arguments).get('session_id'))
+        if not unread:
+            return {'note': NOTHING_NEW}
+        at, shown, size = self.now(), [], 0
+        for update in unread:
+            view = store.update_view(update)
+            del view['read_at']
+            view = {'title': update['title'], **view}
+            size += len(json.dumps(view))
+            if shown and size > WAIT_CHARS:
+                break
+            store.mark_read(uow.connection, update, at)
+            shown.append(view)
+        left = len(unread) - len(shown)
+        return {'updates': shown, **({'not_shown': left, 'next': 'Call sessions_wait again for the rest.'} if left else {})}
 
     # ----- send and stop ------------------------------------------------------------------------------------------------
 
@@ -745,6 +750,8 @@ class Sessions:
         if row['state'] in ('ended', 'crashed') and store.count_live(uow.connection) >= self.cap:
             raise DomainError('busy', f'%d sessions are working; stop one, then send again' % self.cap)
         builder = self.builder(ctx, 'sessions_send', args, 'Send a message to a session')
+        if args.get('public_act'):
+            builder.effects.append('May do in the owner\'s name: ' + self.acts.named(ctx, args['public_act'], uow)['what'])
         self.marker(builder, uow, row['id'], 'Delivers the message; an ended session is reopened.')
         return builder.build()
 
@@ -755,7 +762,11 @@ class Sessions:
     def send_external(self, ctx, plan):
         args = plain(plan.arguments)
         with self.app.database.read() as uow:
-            row = self.own(uow, self.manager(ctx, uow), args['session_id'])
+            ctx = self.manager(ctx, uow)
+            row = self.own(uow, ctx, args['session_id'])
+            act = self.acts.named(ctx, args['public_act'], uow) if args.get('public_act') else None
+            message = self.wording(args['text']) + '\n\n' + public_acts.on_send(uow.connection, row['id'], act)
+        self.keep(plan, (message, act), 'message')
         if row['state'] not in ('running', 'waiting'):
             return
         if self.gone(row['id']) is True:        # its host closed (idle, or a restart): the message reopens the conversation
@@ -766,7 +777,7 @@ class Sessions:
         chat.opener.turn_on(row['id'])
         self.keep(plan, self.now())             # before the message: a turn it starts can fail at once
         result = chat.arbiter.submit(InputRequest(row['id'], TYPE_DIRECT, 'session-send:' + plan.payload_hash[:32],
-                                                  self.wording(args['text']), wait=True, steer=True, principal_id=row['manager_id']))
+                                                  message, wait=True, steer=True, principal_id=row['manager_id']))
         if getattr(result, 'state', None) not in (STATE_SUBMITTED, STATE_WAITING):
             raise DomainError('operation_unavailable', 'The message was not delivered; send it again', retryable=True)
 
@@ -774,22 +785,61 @@ class Sessions:
         ctx = self.manager(ctx, uow)
         args = plain(plan.arguments)
         sent = self.take(plan)
+        message, act = self.take(plan, 'message')
         row = self.own(uow, ctx, args['session_id'])
+        if act:
+            public_acts.save(uow.connection, row['id'], act, self.now())
         if row['state'] in ('ended', 'crashed'):
             if store.count_live(uow.connection) >= self.cap:
                 raise DomainError('busy', '%d sessions are working; stop one, then send again' % self.cap)
             self.activate(uow, row['id'], True)
             if not store.change_if(uow.connection, row['id'], ('ended', 'crashed'), state='queued', ended_at=None, end_reason=None,
-                                   resume_text=self.wording(args['text'])):
+                                   resume_text=message):
                 raise DomainError('conflict', 'The session changed meanwhile; send again')
             return {'session_id': row['id'], 'state': 'queued', 'reopened': True}
         if sent == 'reopen' and row['state'] in ('running', 'waiting') and row['end_reason'] != 'done':
-            if store.change_if(uow.connection, row['id'], ('running', 'waiting'), state='queued', resume_text=self.wording(args['text'])):
+            if store.change_if(uow.connection, row['id'], ('running', 'waiting'), state='queued', resume_text=message):
                 self.paused.pop(row['id'], None)
                 return {'session_id': row['id'], 'state': 'queued', 'reopened': True}
         if sent not in (None, 'reopen') and store.change_if(uow.connection, row['id'], ('waiting',), state='running', turn_seen_at=sent):
             return {'session_id': row['id'], 'state': 'running', 'reopened': False}
         return {'session_id': row['id'], 'state': row['state'], 'reopened': False}
+
+    # ----- public acts --------------------------------------------------------------------------------------------------
+
+    def check_prepare(self, ctx, args, options, uow):
+        ctx, row = self.session_of(ctx, uow)
+        builder = self.builder(ctx, 'public_act_check', args, 'Check an approval before a public act')
+        self.marker(builder, uow, row['id'], 'Records that the act is being done, when its approval still holds.')
+        return builder.build()
+
+    def check_external(self, ctx, plan):
+        """Read the approval again, outside the write unit (a message and a preference are read from files)."""
+        with self.app.database.read() as uow:
+            _, row = self.session_of(ctx, uow)
+            act = public_acts.load(uow.connection, row['id'])
+            if act is None:
+                result = {'holds': False, 'reason': public_acts.NONE}
+            else:
+                try:
+                    self.acts.still(act, row['manager_id'], uow)
+                    result = {'holds': True, 'what': act['what'],
+                              'approval': public_acts.approval_words(uow.connection, act['approval']),
+                              **{key: act[key] for key in ('approved_text', 'approved_at') if act[key]}}
+                except DomainError as error:
+                    if error.retryable or error.code == 'operation_unavailable':
+                        raise
+                    result = {'holds': False, 'what': act['what'], 'reason': error.message}
+        self.keep(plan, (act, result))
+
+    def check_apply(self, ctx, plan, uow):
+        _, row = self.session_of(ctx, uow)
+        act, result = self.take(plan)
+        if result['holds']:
+            if public_acts.load(uow.connection, row['id']) != act:
+                raise DomainError('conflict', 'Your public act changed meanwhile; call public_act_check again')
+            public_acts.mark_checked(uow.connection, row['id'], self.now())
+        return result
 
     def model_prepare(self, ctx, args, options, uow):
         ctx = self.manager(ctx, uow)
@@ -886,7 +936,7 @@ class Sessions:
             return {'session_id': row['id'], 'state': shown.state_of(row, None, None), 'already_ended': True}
         self.paused.pop(row['id'], None)
         self.abandon_run(uow.connection, row['id'], 'The session was stopped')
-        return {'session_id': row['id'], 'state': 'ended'}
+        return {'session_id': row['id'], 'state': 'ended', **left.unattended(self.app, uow, ctx.principal_id, row['id'])}
 
     # ----- hosts and memory ---------------------------------------------------------------------------------------------
 
@@ -1025,7 +1075,9 @@ class Sessions:
             if profile is None:
                 raise DomainError('not_found', 'The session agent is not active')
             resume = row['resume_text']
-            text = resume or self.first_message(row)
+            told = task_context.read(self, row, reopened=resume is not None)
+            text = (task_context.added(resume, told.text) if resume
+                    else public_acts.with_opening(self.app, row['id'], self.first_message(row, told)))
             try:
                 from qorqut.managed_runtime import options
                 options.write(self.paths, session_id, client=row['client'], model=choice.resolve(row['model'], None, self.paths)['model'],
@@ -1035,6 +1087,7 @@ class Sessions:
             since = self.now()
             key = f'session-open:{session_id}:{row["started_at"]}' + (':' + hashlib.sha1(resume.encode()).hexdigest()[:8] if resume else '')
             self.runtime.native_chat.opener.open(profile, text, key, new_conversation=resume is None)
+            task_context.remember(self.paths, row, told)
             with self.app.database.transaction(operation='sessions.opened') as uow:
                 opened = store.change_if(uow.connection, session_id, ('starting',), state='running', resume_text=None, turn_seen_at=since)
                 if not opened:      # stopped, ended or reported while it opened: that stays, the new host does not
@@ -1061,11 +1114,13 @@ class Sessions:
         finally:
             self.opening.discard(session_id)
 
-    def first_message(self, row) -> str:
-        """The first message of a session: its brief, or for a workflow the kickoff of its run (the brief is a note to it)."""
+    def first_message(self, row, told=None) -> str:
+        """The first message of a session: its brief, or for a workflow the kickoff of its run (the brief is a note to it),
+        and what holds on its Tasks as it opens (``task_context``)."""
+        told = told or task_context.read(self, row)
         brief = folder.read_brief(self.paths, row) or row['title']
         if not row['workflow_ref']:
-            return brief
+            return task_context.added(brief, told.text)
         from qorqut.workflow_runs.engine import Engine
         from qorqut.workflow_runs.schema import RUNS
         with self.app.database.read() as uow:
@@ -1073,7 +1128,7 @@ class Sessions:
         view = Engine(self.runtime).view(run['engine_run_id']) if run and run['engine_run_id'] else None
         if run is None or view is None:
             raise DomainError('operation_unavailable', 'The workflow engine does not know the run of this session', retryable=True)
-        return run_kickoff(run, (view.get('run') or {}).get('add'), brief)
+        return run_kickoff(run, (view.get('run') or {}).get('add'), brief, told.text)
 
     @staticmethod
     def run_started(connection, row) -> None:

@@ -35,7 +35,7 @@ from qorqut.native_archive import CaptureBinding, CaptureError, FinalCaptureEvid
 from qorqut.native_archive._types import encode_component
 from qorqut.inbox.delivery import InboxDelivery
 
-from . import store
+from . import direct_inputs, store
 from .projection import Lineage, Projector, ProjectorState, PROVENANCE_VERSION, SPEAKER_USER
 from .reader import proven_type
 from .delivery_reconciliation import DeliveryReconciler
@@ -340,7 +340,7 @@ class Indexer:
             # Nothing to record: the row already holds exactly the state this step would write.
             result.finalized = finalized
             return
-        unread = self._unread_notices(archive, session, receipt) if unmarked else []
+        unread, missed = self._unread(archive, session, receipt) if unmarked else ([], [])
         with self.database.transaction(operation="native_chat.index") as uow:
             self.runtime.application.ensure_writes_open(uow)
             conn, now = uow.connection, utc_now()
@@ -386,21 +386,29 @@ class Indexer:
                 for attempt_id in unread:
                     nudge_state.unread(uow, attempt_id, now)
                     InboxDelivery.forget(uow, session["agent_id"], session["conversation_id"], attempt_id)
+                for input_id in missed:     # the inbox notices tell its event again
+                    store.annotate_input(conn, input_id, "ended_unread", {"unread": True})
             if grew and (changes or result.completions):
                 store.bump(conn, session["agent_id"])
             result.finalized = finalized
+        notice = getattr(self.runtime, "owed_notice", None)
+        if notice is not None and (completions or silent) and not final:
+            times = [completion.timestamp for completion in completions] + silent
+            notice.turn_ended(session, max(_turn_time(at, now) for at in times))
 
-    def _unread_notices(self, archive, session, receipt) -> list[str]:
-        """The inbox notices of this ended session that its finished transcript does not hold: they still waited in the client
-        when the process stopped, and resuming the conversation does not bring them back."""
+    def _unread(self, archive, session, receipt) -> tuple[list[str], list[str]]:
+        """What this ended session was given that its finished transcript does not hold: it still waited in the client when the
+        process stopped, and resuming the conversation does not bring it back. The attempts of those inbox notices, and the
+        direct owner inputs (``direct_inputs``) whose event is still pending."""
         with self.database.read() as uow:
             conn, sent = uow.connection, {}
             for attempt_id in nudge_state.open_notices(uow, session["agent_id"], session["id"]):
                 row = store.input_by_key(conn, session["agent_id"], source_key(attempt_id))
                 if row is not None:
                     sent[row["marker"]] = attempt_id
-            start = store.reply_end_before(conn, session, session["observed_at"]) if sent else 0
-        if sent:
+            typed = direct_inputs.unmatched(conn, session)
+            start = store.reply_end_before(conn, session, session["observed_at"]) if sent or typed else 0
+        if sent or typed:
             projector = Projector(session["provider"], session["conversation_id"], ProjectorState(bound=True))
             with archive.iter_records(receipt, offset=start) as records:
                 for record in records:
@@ -408,7 +416,9 @@ class Indexer:
                         break
                     for entry in projector.feed(record).entries:
                         sent.pop(entry.marker, None)
-        return list(sent.values())
+                        if entry.speaker == SPEAKER_USER:
+                            typed.pop(store.text_digest(entry.text), None)
+        return list(sent.values()), [input_id for inputs in typed.values() for input_id in inputs]
 
     def _settle_replies(self, uow, lineage, completions, silent, ended, now):
         """Give the owner messages whose recorded answer is this turn's reply that reply, or reopen them when the turn or the

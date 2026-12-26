@@ -2,11 +2,14 @@
 Global has no timeline: nothing of it is sent, whatever an earlier filing left in the store."""
 import asyncio
 from dataclasses import replace
+import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import PropertyMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 from uuid import uuid4
 
+from mcp import types
+from qorqut_operations.application.batches import descriptor as batch_descriptor
 from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.contracts import OperationResult, Principal, plain
 from qorqut.agents.resolver import AgentConfigResolver as AgentResolver
@@ -51,6 +54,7 @@ class DeliveryTests(Fixture):
         super().setUp()
         Timeline(NS(application=self.app, registry=self.registry)).register()
         self.delivery = TimelineDelivery(NS(database=self.db))
+        self.registry.register(batch_descriptor())
         self.project = str(uuid4())
         with self.db.transaction() as uow:
             uow.repository('projects').insert({'id': self.project, 'name': 'Example project', 'slug': 'example',
@@ -63,7 +67,8 @@ class DeliveryTests(Fixture):
             self.addCleanup(patcher.stop)
         self.headers, self.meta = Headers(), {}
         self.transport = mcp.MCPTransport(NS(application=self.app, registry=self.registry, timeline_delivery=self.delivery,
-                                             database=self.db), None, None, caller=Caller(self.ctx(self.worker)))
+                                             database=self.db, require_authority=lambda: None), None, None,
+                                          caller=Caller(self.ctx(self.worker)))
         patcher = patch.object(type(self.transport.server), 'request_context', new_callable=PropertyMock,
                                return_value=NS(request=NS(headers=self.headers, scope={}), meta=self.meta))
         patcher.start()
@@ -116,18 +121,32 @@ class DeliveryTests(Fixture):
 
     # -- what a Task read carries ---------------------------------------------------------------------------------
 
-    def test_status_only_is_lean_and_does_not_consume_a_changed_timeline(self):
-        task = self.task(self.lead, 'Pay creators')
-        self.file(self.item(task), 'decision', 'The owner set the payment day.')
+    def short(self, task_id):
+        return self.tasks_get(task_id, timeline_detail='omit')['data']
+
+    def test_a_status_read_carries_the_tasks_own_entries_and_names_what_it_left_out(self):
+        parent = self.task(self.lead, 'Pay creators')
+        child = self.task(self.lead, 'Pay October creators', parent_id=parent['id'])
         self.conversation()
-        result = self.tasks_get(task['id'], timeline_detail='omit')
-        self.assertEqual(result['status'], 'ok')
-        self.assertNotIn('timeline', result['data'])
-        self.assertIn('timeline_get', result['data']['timeline_omitted']['read_with'])
-        self.assertEqual(self.recorded(), [])
-        # Omission is never delivery: a subsequent ordinary read must still contain the filed decision.
-        self.assertIn('The owner set the payment day.', self.chain(task['id']))
-        self.assertEqual(len(self.recorded()), 1)
+        # Nothing was ever filed: nothing is said.
+        self.assertEqual({'timeline', 'timeline_omitted'} & set(self.short(child['id'])), set())
+        self.file(self.item(parent), 'decision', 'One provider only.')
+        entry = self.file(self.item(child), 'fact', 'The hold was cleared.')['filed']['entries'][0]
+        data = self.short(child['id'])
+        self.assertIn('The hold was cleared.', data['timeline'])
+        self.assertNotIn('One provider only.', str(data))
+        self.assertEqual(data['timeline_omitted'], {'unseen': ['Task "Pay creators"'], 'read_with': 'tasks_get timeline_detail=normal'})
+        self.assertEqual(self.short(child['id'])['timeline'],
+                         'Task "Pay October creators": unchanged since 14:02; timeline_get reads it again')
+        # The short reads recorded the Task's own level only, so the full read still shows the parent.
+        full = self.chain(child['id']).split('\n\n')
+        self.assertIn('One provider only.', full[0])
+        self.assertIn('unchanged since', full[1])
+        self.assertEqual(self.short(child['id'])['timeline_omitted'],
+                         {'unchanged': ['Task "Pay creators"'], 'read_with': 'tasks_get timeline_detail=normal'})
+        self.ok(self.app.invoke(self.ctx(self.lead), 'timeline_file', {'scope': 'global', 'item': self.item(child),
+                'changes': [{'action': 'remove', 'entry_id': entry}]}, {'idempotency_key': str(uuid4())}))
+        self.assertIn('Task "Pay October creators" — nothing holds now', self.short(child['id'])['timeline'])
 
     def test_receipts_batch_does_not_deliver_task_timeline(self):
         task = self.task(self.lead, 'Pay creators')
@@ -148,22 +167,11 @@ class DeliveryTests(Fixture):
             batches.validate_entries(arguments, self.registry)
             result = asyncio.run(batches.execute(arguments, invoke=invoke, authorize=authorize, registry=self.registry))
             receipt = mcp_outcomes.batch_receipts(mcp_presentation.finalize(result))
-            self.assertTrue(receipt['data']['results'][0]['timeline_omitted'])
+            self.assertEqual(receipt['data']['results'][0]['timeline_omitted'], mcp.TASK_TIMELINE_UNSEEN)
             self.assertIn('normal tasks_get or timeline_get', receipt['result_cut']['note'])
             self.assertEqual(self.recorded(), [])
         self.assertIn('The owner set the payment day.', self.chain(task['id']))
         self.assertEqual(len(self.recorded()), 1)
-
-    def test_status_only_never_consumes_a_newer_revision(self):
-        task = self.task(self.lead, 'Pay creators')
-        self.file(self.item(task), 'decision', 'Pay by card.')
-        self.conversation()
-        self.chain(task['id'])
-        earlier = self.recorded()
-        self.file(self.item(task), 'fact', 'The owner cleared the hold.')
-        self.assertNotIn('timeline', self.tasks_get(task['id'], timeline_detail='omit')['data'])
-        self.assertEqual(self.recorded(), earlier)
-        self.assertIn('The owner cleared the hold.', self.chain(task['id']))
 
     def test_task_timeline_option_does_not_allow_unknown_values_or_other_operations(self):
         task = self.task(self.lead, 'Pay creators')
@@ -178,20 +186,23 @@ class DeliveryTests(Fixture):
         self.file(self.item(task), 'fact', 'The owner cleared the hold.')
         self.conversation()
         short = self.reread(task['id'], timeline_detail='omit')
-        self.assertEqual(self.recorded(), [])
-        self.assertIn('timeline_omitted', short['data'])
-        # Switching view still runs the read and cannot hide the previously omitted context.
-        normal = self.reread(task['id'], token=short['read_state']['token'])
-        self.assertFalse(normal['read_state']['unchanged'])
-        self.assertIn('The owner cleared the hold.', normal['data']['timeline'])
+        self.assertIn('The owner cleared the hold.', short['data']['timeline'])
+        token = short['read_state']['token']
+        # The other view is another read, and the same view stays short until the Task's own level changes.
+        self.assertFalse(self.reread(task['id'], token=token)['read_state']['unchanged'])
+        self.assertEqual(self.reread(task['id'], token, timeline_detail='omit')['data'], {'not_modified': True})
+        self.file(self.item(task), 'fact', 'The payment went out.')
+        again = self.reread(task['id'], token, timeline_detail='omit')['data']
+        self.assertTrue(again['not_modified'])
+        self.assertIn('The payment went out.', again['timeline'])
 
-    def test_status_only_unknown_conversation_keeps_context_for_normal_read(self):
+    def test_a_status_read_in_an_unknown_conversation_carries_the_tasks_entries_every_time(self):
         task = self.task(self.lead, 'Pay creators')
         self.file(self.item(task), 'fact', 'The owner cleared the hold.')
         self.conversation(None)
-        self.assertNotIn('timeline', self.tasks_get(task['id'], timeline_detail='omit')['data'])
+        for _ in range(2):
+            self.assertIn('The owner cleared the hold.', self.short(task['id'])['timeline'])
         self.assertEqual(self.recorded(), [])
-        self.assertIn('The owner cleared the hold.', self.chain(task['id']))
 
     def test_status_only_failed_read_has_no_omission_receipt_or_delivery(self):
         self.conversation()
@@ -634,6 +645,93 @@ class DeliveryTests(Fixture):
                 self.delivery.start(self.worker, FIRST, event, None)
                 self.assertEqual('start text' in self.call('tasks_get', {'task_id': task['id']})['data']['timeline'], known)
                 self.delivery.reset(self.worker, FIRST)
+
+    # -- read only when the answer that goes out holds it --------------------------------------------------------------
+
+    def send(self, name, arguments):
+        """One tool call as the client makes it: the answer's text. What is delivered is recorded against it."""
+        actor = NS(principal=Principal(self.worker, 'agent'), credential_id='credential', registration_id='registration')
+        request = types.CallToolRequest(params=types.CallToolRequestParams(name=name, arguments=arguments))
+        with patch.object(self.transport, '_request_actor', return_value=actor), \
+                patch.object(self.transport, '_authorize_batch', AsyncMock(return_value=actor)):
+            answer = asyncio.run(self.transport.server.request_handlers[types.CallToolRequest](request)).root
+        return answer.content[0].text
+
+    def many_facts(self, item, count):
+        """``count`` long facts on ``item``, written as the store layer takes them."""
+        with self.db.transaction() as uow:
+            for first in range(0, count, 10):
+                filing.write(uow.connection, item, [{'action': 'add', 'kind': 'fact', 'text': f'Fact {number}. ' + 'x' * 380}
+                                                    for number in range(first, min(first + 10, count))], [],
+                             created_by=self.lead, at=DAY)
+
+    @staticmethod
+    def get(task, identity='a', **more):
+        return {'id': identity, 'operation': 'tasks_get', 'arguments': {'scope': 'global', 'task_id': task['id'], **more}}
+
+    def test_an_answer_cut_or_too_large_for_the_client_leaves_the_timeline_unread(self):
+        long = self.task(self.lead, 'Long work')
+        self.many_facts(self.item(long), 120)
+        small = self.task(self.lead, 'Pay creators')
+        self.file(self.item(small), 'fact', 'The hold was cleared.')
+        self.conversation()
+        self.assertIn('result_cut', json.loads(self.send('tasks_get', {'scope': 'global', 'task_id': long['id']})))
+        self.assertEqual(self.recorded(), [])
+        # A client keeps an answer above this size in a file.
+        with patch.object(mcp_outcomes, 'LARGEST_ACCEPTED', 100):
+            self.send('operations_batch', {'operations': [self.get(small)]})
+        self.assertEqual(self.recorded(), [])
+        self.assertIn('The hold was cleared.', self.send('tasks_get', {'scope': 'global', 'task_id': small['id'],
+                                                                       'response_detail': 'text'}))
+        self.assertEqual(len(self.recorded()), 1)
+
+    def test_a_timeline_dropped_from_a_failed_batch_is_sent_again(self):
+        task = self.task(self.lead, 'Long work')
+        self.many_facts(self.item(task), 30)
+        self.conversation()
+        text = self.send('operations_batch', {'operations': [
+            self.get(task), {'id': 'b', 'operation': 'tasks_get', 'arguments': {'scope': 'global', 'task_id': 'no-such-task'}}]})
+        self.assertNotIn('Fact 29.', text)
+        self.assertEqual(self.recorded(), [])
+        self.assertIn('Fact 29.', self.send('tasks_get', {'scope': 'global', 'task_id': task['id']}))
+        self.assertEqual(len(self.recorded()), 1)
+
+    def test_a_level_two_reads_of_a_batch_share_is_sent_once_and_recorded(self):
+        parent = self.task(self.lead, 'Pay creators')
+        first, second = (self.task(self.lead, title, parent_id=parent['id']) for title in ('Pay Mila', 'Pay Oskar'))
+        self.file(self.item(parent), 'decision', 'One provider only.')
+        self.conversation()
+        text = self.send('operations_batch', {'operations': [self.get(first), self.get(second, 'b')]})
+        rows = json.loads(text)['data']['results']
+        self.assertIn('One provider only.', rows[0]['result']['data']['timeline'])
+        self.assertEqual(rows[1]['result']['data']['timeline'].split('\n\n')[0], 'Task "Pay creators": above in this answer')
+        self.assertEqual(len(self.recorded()), 1)
+        self.assertIn('unchanged since', self.send('tasks_get', {'scope': 'global', 'task_id': second['id']}))
+
+    def test_a_receipt_batch_marks_a_task_only_while_it_holds_something_unseen(self):
+        filed, plain_task = self.task(self.lead, 'Pay creators'), self.task(self.lead, 'Plain work')
+        self.file(self.item(filed), 'fact', 'The hold was cleared.')
+        self.conversation()
+
+        def marks():
+            text = self.send('operations_batch', {'result_detail': 'receipts',
+                                                  'operations': [self.get(filed), self.get(plain_task, 'b')]})
+            self.assertNotIn('The hold', text)
+            return [row.get('timeline_omitted') for row in json.loads(text)['data']['results']]
+        self.assertEqual(marks(), [mcp.TASK_TIMELINE_UNSEEN, None])
+        self.assertEqual(self.recorded(), [])
+        self.send('tasks_get', {'scope': 'global', 'task_id': filed['id']})
+        self.assertEqual(marks(), [None, None])
+
+    def test_the_chain_that_rides_with_a_write_counts_as_read_from_the_answer_that_goes_out(self):
+        parent = self.task(self.lead, 'Pay creators')
+        child = self.task(self.lead, 'Pay Mila', parent_id=parent['id'])
+        self.file(self.item(parent), 'decision', 'One provider only.')
+        self.conversation()
+        text = self.send('tasks_update', {'scope': 'global', 'task_id': child['id'], 'changes': {'title': 'Pay Mila today'},
+                                          'idempotency_key': str(uuid4())})
+        self.assertIn('One provider only.', json.loads(text)['data']['timeline'])
+        self.assertEqual(len(self.recorded()), 1)
 
     # -- the same chain rides with a write ----------------------------------------------------------------------------
 

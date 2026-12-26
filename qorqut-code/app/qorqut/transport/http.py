@@ -103,7 +103,7 @@ ROOT_OPERATION_ROUTES = frozenset({
     # (workflow_run_finish) is never here.
     "workflow_run_request", "workflow_run_get", "workflow_runs_list", "workflow_run_cancel",
     "workflow_step_done", "workflow_step_confirm", "workflow_step_skip", "workflow_run_supply",
-    "schedules_session_set", "schedules_message_set", "schedules_message_snooze", "schedules_message_dismiss", "schedules_run_now", "schedules_pause", "schedules_remove",
+    "schedules_session_set", "schedules_tasks_set", "schedules_message_set", "schedules_message_snooze", "schedules_message_dismiss", "schedules_run_now", "schedules_pause", "schedules_remove",
     "schedules_list", "schedules_get", "schedules_history",
     # Script schedules (routines) are read here, never written: the dashboard keeps their reads only.
     "schedules_script_costs", "schedules_preview",
@@ -1692,38 +1692,18 @@ class HTTPAPI:
             await anyio.to_thread.run_sync(self.runtime.require_authority)
             actor = await anyio.to_thread.run_sync(lambda: self.authentication.agent(request.headers.get("authorization")))
             request.scope["qorqut.auth"] = actor
-            # A notes report carries up to twenty paths (``qorqut.notes_hook``); every other action stays small.
+            # A notes report (``qorqut.notes_hook``) is all this route takes; it carries up to twenty paths.
             body = await read_json(request, limit=128 * 1024)
-            checked_fields(body, {'registration_id', 'session_id', 'action', 'claim', 'project_folder', 'paths'},
-                           {'registration_id', 'session_id', 'action'})
+            fields = {'registration_id', 'session_id', 'action', 'project_folder', 'paths'}
+            checked_fields(body, fields, fields)
             if body['registration_id'] != actor.registration_id:
                 raise DomainError('forbidden', 'Attention hook registration does not match credential')
-            action = body['action']
-            if action == 'notes-written':
-                checked_fields(body, {'registration_id', 'session_id', 'action', 'project_folder', 'paths'},
-                               {'registration_id', 'session_id', 'action', 'project_folder', 'paths'})
-                from qorqut import notes_hook
-                context = await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal))
-                value = await anyio.to_thread.run_sync(partial(notes_hook.report, self.runtime, context,
-                    body['session_id'], body['project_folder'], body['paths']))
-                return response(OperationResult.ok({'result': value}, request_id=new_id()))
-            checked_fields(body, {'registration_id', 'session_id', 'action', 'claim'},
-                           {'registration_id', 'session_id', 'action'})
-            attention = self.runtime.attention_runtime
-            if action == 'claim':
-                call = partial(attention.hook_claim, actor.principal.id, actor.registration_id, body['session_id'])
-            elif action in ('begin', 'settle'):
-                claim = body.get('claim')
-                keys = {'id', 'claim_token', 'claim_consumer_id', 'claim_binding_generation',
-                        'focus_generation', 'revision'}
-                if not isinstance(claim, dict) or not keys.issubset(claim) or claim['claim_consumer_id'] != body['session_id']:
-                    raise DomainError('validation_error', 'Invalid attention hook claim')
-                call = partial(attention.hook_begin if action == 'begin' else attention.hook_settle,
-                               actor.principal.id, actor.registration_id, claim)
-            else:
+            if body['action'] != 'notes-written':
                 raise DomainError('validation_error', 'Invalid attention hook action')
-            await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal, diagnostic=True))  # the identity must resolve
-            value = await anyio.to_thread.run_sync(call)
+            from qorqut import notes_hook
+            context = await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal))
+            value = await anyio.to_thread.run_sync(partial(notes_hook.report, self.runtime, context,
+                body['session_id'], body['project_folder'], body['paths']))
             return response(OperationResult.ok({'result': value}, request_id=new_id()))
         if request.method == "POST" and parts == ["agent", "checkpoint"]:
             await anyio.to_thread.run_sync(self.runtime.require_authority)
@@ -1764,6 +1744,19 @@ class HTTPAPI:
             await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal, diagnostic=True))
             value = await anyio.to_thread.run_sync(partial(self._extension_deliveries, actor, body))
             return response(OperationResult.ok(value, request_id=new_id()))
+        if request.method == "POST" and parts == ["agent", "bootstrap", "check"]:
+            await anyio.to_thread.run_sync(self.runtime.require_authority)
+            actor = await anyio.to_thread.run_sync(lambda: self.authentication.agent(request.headers.get("authorization")))
+            request.scope["qorqut.auth"] = actor
+            body = await read_json(request, limit=8192)
+            fields = {"registration_id", "session_id", "runtime", "owner", "state"}
+            checked_fields(body, fields, fields)
+            if body["registration_id"] != actor.registration_id:
+                raise DomainError("forbidden", "Bootstrap registration is not bound to this credential")
+            from qorqut.bootstrap import notice_check
+            body["agent_runtime"] = body.pop("runtime")
+            value = await anyio.to_thread.run_sync(partial(notice_check.unchanged, self.runtime, actor.principal, **body))
+            return response(OperationResult.ok({"unchanged": value}, request_id=new_id()))
         if request.method != "POST" or parts not in (["agent", "bootstrap"], ["agent", "bootstrap", "receipt"]):
             raise DomainError("not_found", "Agent endpoint is not registered")
         await anyio.to_thread.run_sync(self.runtime.require_authority)
@@ -1824,7 +1817,21 @@ class HTTPAPI:
             hooks = await anyio.to_thread.run_sync(partial(self._extension_hook_entries, actor.principal.id))
             if hooks:
                 value['extension_hooks'] = hooks
+            state = await anyio.to_thread.run_sync(partial(self._notice_state, actor.principal, body, value))
+            if state:
+                value['state'] = state
         return response(OperationResult.ok(value, request_id=new_id()))
+
+    def _notice_state(self, principal, body, value):
+        """What the hook keeps to ask later whether a system notice needs a preparation at all; without it, it does."""
+        from qorqut.bootstrap import notice_check
+        try:
+            return notice_check.digest(self.runtime, principal, registration_id=body['registration_id'],
+                session_id=body['session_id'], config_id=value['effective_config_id'],
+                first_conversation=value.get('first_conversation', ''))
+        except Exception:
+            logging.getLogger(__name__).exception('The preparation digest of %s is unavailable', principal.id)
+            return None
 
     def _extension_hook_entries(self, agent_id):
         from qorqut import extension_hooks

@@ -65,9 +65,10 @@ FILE_DESCRIPTION = (
     "fits and keep what you file true. The result is a receipt: the ids it wrote (an add that repeated what already stands is "
     "listed under filed.skipped with the entry it stands as), the item's new revision and how much now stands. Read what holds "
     "now, with the entry ids, with timeline_get; response_detail=full returns the whole state and text. When the standing state "
-    "passes about 3,000 characters the receipt asks you to remove what no longer holds. When a decision or a new goal "
-    "is filed, the receipt's check_stale asks you to check the item and everything under it for stale work. The filing "
-    "is applied at once, without the owner's review.")
+    "passes about 3,000 characters the receipt asks you to remove what no longer holds. After a decision or a new goal, "
+    "the receipt's check_stale lists what it touches, when there is any: standing decisions above the Task, cards waiting "
+    "for the owner and open work below. Remove, change or close what no longer holds. The filing is applied at once, "
+    "without the owner's review.")
 ANSWER_DESCRIPTION = (
     "Coordinator write. Files the owner's answer to one of your question Signoffs on a timeline, at once and without review, "
     "since the words are the owner's: signoff_id is the answered question (signoffs_input_create, now answered), kind is "
@@ -76,8 +77,8 @@ ANSWER_DESCRIPTION = (
     "question asked about no Task or Project needs item, since Global has no timeline. The owner's own answer is quoted on "
     "the entry and linked to the Signoff. Each answer is filed once. The result is the same receipt as timeline_file: the ids "
     "it wrote, the item's new revision and how much now stands; timeline_get reads what holds now, with the entry ids, and "
-    "response_detail=full returns the whole state and text. When the answer is a decision, the receipt's check_stale asks "
-    "you to check the item and everything under it for stale work. File only "
+    "response_detail=full returns the whole state and text. When the answer is a decision, the receipt's check_stale lists what "
+    "it touches, as timeline_file's does. File only "
     "an answer that settles a decision or fact; when the owner says the question is not needed or was settled already, file "
     "nothing. If unclear, please ask the user.")
 # Global has no timeline. A call that names it is told where its content belongs, so the caller is not left to guess.
@@ -123,6 +124,9 @@ ANSWER_REF = "signoff:"
 # Keep ordinary approvals on the timeline. Filter private ones before counting or taking the first page.
 VISIBLE_APPROVAL = "(s.operation_name<>? OR s.id IN (SELECT value FROM json_each(?)))"
 LINKS_LIMIT = 50
+# The cards of a Task: those it waits on and those that are about it. Its parameters: project, Task id, Task id.
+TASK_CARDS = ("SELECT signoff_id FROM signoff_source_links WHERE source_project_id IS ? AND source_type='task' AND source_id=? "
+              "UNION SELECT signoff_id FROM signoff_about_tasks WHERE task_id=?")
 NOT_READABLE = "This item does not exist or you may not read it"
 CLOSED = {"forbidden", "policy_denied", "not_found", "invalid_principal", "record_moved"}
 
@@ -207,10 +211,13 @@ class Timeline:
 
     def visible_briefs(self, ctx, item, uow):
         """Brief links require the Signoff's own read in its original review scope."""
-        rows = uow.connection.execute(
-            "SELECT l.signoff_id,s.review_project_id FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
-            "WHERE l.source_type=? AND l.source_id=? AND l.source_project_id IS ? AND s.operation_name=?",
-            (item["type"], item["id"], item["project_id"], BRIEF_SUBMIT)).fetchall()
+        if item["type"] == "task":
+            linked, parameters = TASK_CARDS, (item["project_id"], item["id"], item["id"])
+        else:
+            linked = "SELECT signoff_id FROM signoff_source_links WHERE source_type=? AND source_id=? AND source_project_id IS ?"
+            parameters = (item["type"], item["id"], item["project_id"])
+        rows = uow.connection.execute(f"SELECT id AS signoff_id,review_project_id FROM signoffs WHERE id IN ({linked}) "
+                                      "AND operation_name=?", (*parameters, BRIEF_SUBMIT)).fetchall()
         if not rows or self.app.signoffs is None:
             return []
         return list(self.app.signoffs.sources.readable(ctx, rows, uow))
@@ -236,9 +243,8 @@ class Timeline:
         connection, project, identity = uow.connection, item["project_id"], item["id"]
         count = lambda sql, *params: connection.execute(sql, (project, identity, *params)).fetchone()[0]
         return {"subtasks": count("SELECT COUNT(*) FROM tasks WHERE project_id IS ? AND parent_id=?"),
-                "approvals": count("SELECT COUNT(*) FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
-                                   f"WHERE l.source_project_id IS ? AND l.source_type='task' AND l.source_id=? AND {VISIBLE_APPROVAL}",
-                                   BRIEF_SUBMIT, json.dumps(briefs)),
+                "approvals": connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE s.id IN ({TASK_CARDS}) AND {VISIBLE_APPROVAL}",
+                                                (project, identity, identity, BRIEF_SUBMIT, json.dumps(briefs))).fetchone()[0],
                 "reports": count("SELECT COUNT(*) FROM signoff_report_tasks WHERE task_project_id IS ? AND task_id=?")}
 
     def trusted(self, ctx, uow):
@@ -258,9 +264,8 @@ class Timeline:
         connection, project, identity = uow.connection, item["project_id"], item["id"]
         title = "json_extract(s.preview_json,'$.title')"
         approvals = connection.execute(
-            f"SELECT s.id, {title} AS title, s.state FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
-            f"WHERE l.source_project_id IS ? AND l.source_type='task' AND l.source_id=? AND {VISIBLE_APPROVAL} "
-            "ORDER BY s.created_at LIMIT ?", (project, identity, BRIEF_SUBMIT, json.dumps(briefs), LINKS_LIMIT)).fetchall()
+            f"SELECT s.id, {title} AS title, s.state FROM signoffs s WHERE s.id IN ({TASK_CARDS}) AND {VISIBLE_APPROVAL} "
+            "ORDER BY s.created_at LIMIT ?", (project, identity, identity, BRIEF_SUBMIT, json.dumps(briefs), LINKS_LIMIT)).fetchall()
         reports = connection.execute(
             f"SELECT s.id, {title} AS title, s.state FROM signoff_report_tasks r JOIN signoffs s ON s.id=r.signoff_id "
             "WHERE r.task_project_id IS ? AND r.task_id=? ORDER BY s.created_at LIMIT ?", (project, identity, LINKS_LIMIT)).fetchall()
@@ -457,10 +462,11 @@ class Timeline:
         result = {"item": held["item"], "revision": held["revision"], "filed": made, "state": held,
                   "text": timeline_state.render(held, title, further, self.state_names(uow, held))}
         # Only the configured coordinator files (``permit`` above); when the filing recorded a decision or a new goal, the
-        # receipt asks him to check the item and everything under it for the work that makes stale.
+        # receipt names what that touches: what it may override or make stale.
         what = stale_check.filed_what(args["changes"], made)
-        if what:
-            result["check_stale"] = stale_check.line(uow.connection, item, title, what=what)
+        touched = stale_check.filed_line(self, ctx, item, title, what, uow) if what and ctx else None
+        if touched:
+            result["check_stale"] = touched
         size = timeline_state.standing_size(held, title)
         if size > timeline_state.WARNING_CHARACTERS:
             result["warning"] = (f"This item's standing state is now {size} characters; about {timeline_state.WARNING_CHARACTERS} "
@@ -499,12 +505,16 @@ class Timeline:
 
     @staticmethod
     def asked_about(row, uow):
-        """The item a question Signoff was asked about: its Task or Project source, else its Project, else None (a question
-        asked at Global about no Task or Project, which has no timeline to hold its answer)."""
+        """The item a question Signoff was asked about: its Task or Project source, else the one Task it is about, else its
+        Project, else None (a question asked at Global about no Task or Project, which has no timeline to hold its answer)."""
         for link in uow.connection.execute(
                 "SELECT source_type, source_id, source_project_id FROM signoff_source_links WHERE signoff_id=? "
                 "AND source_type IN ('task','project') ORDER BY source_type DESC, created_at, id", (row["id"],)).fetchall():
             return {"type": link["source_type"], "id": link["source_id"], "project_id": link["source_project_id"]}
+        about = uow.connection.execute("SELECT t.id, t.project_id FROM signoff_about_tasks a JOIN tasks t ON t.id=a.task_id "
+                                       "WHERE a.signoff_id=? LIMIT 2", (row["id"],)).fetchall()
+        if len(about) == 1:
+            return {"type": "task", "id": about[0]["id"], "project_id": about[0]["project_id"]}
         project = row["review_project_id"]
         return {"type": "project", "id": project, "project_id": project} if project else None
 

@@ -41,7 +41,7 @@ PROJECT_WRITES = GLOBAL_OPERATIONS | {"context_people_update", "context_review",
 CLOSING_SIGNOFFS = frozenset({"signoffs_reject", "signoffs_input_answer_delegated", "signoffs_input_cancel"})
 # Options that make a proposal replace, and so close, an earlier Signoff.
 REPLACING = ("supersedes_signoff_id", "expected_superseded_status_revision")
-NOT_ARGUMENTS = ("idempotency_key", *REPLACING)
+NOT_ARGUMENTS = ("idempotency_key", "about_tasks", *REPLACING)
 SIGNOFF_TOOLS_ONLY = ("Deciding, answering or withdrawing a Signoff goes through signoff_prepare and signoff_confirm, "
                       "which read the decision back to the owner first.")
 

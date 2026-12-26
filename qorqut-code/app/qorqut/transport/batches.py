@@ -10,11 +10,15 @@ START_BUDGET_SECONDS = 30
 logger = logging.getLogger(__name__)
 
 
-def is_task_get(registry, name):
+def is_operation(registry, name, wanted):
     try:
-        return registry.get(name).name == "tasks_get"
+        return registry.get(name).name == wanted
     except DomainError:
         return False
+
+
+def is_task_get(registry, name):
+    return is_operation(registry, name, "tasks_get")
 
 
 def validate_entries(arguments, registry):
@@ -35,6 +39,9 @@ def validate_entries(arguments, registry):
             if is_task_get(registry, name):
                 if entry["arguments"].get("timeline_detail") == "normal":
                     raise DomainError("validation_error", "Use result_detail=full to read Task timelines in a batch")
+            if is_operation(registry, name, "sessions_wait"):
+                # It marks the updates read, and a receipt would not carry them.
+                raise DomainError("validation_error", "Use result_detail=full to read session updates in a batch")
 
 
 async def execute(arguments, *, invoke, authorize, registry=None, clock=None):
@@ -80,7 +87,10 @@ async def execute(arguments, *, invoke, authorize, registry=None, clock=None):
             stop_reason, stopped_after = "dispatch_failed", entry["id"]
         if (arguments.get("result_detail") == "receipts" and registry is not None
                 and is_task_get(registry, entry["operation"]) and result.get("status") == "ok"):
-            row["timeline_omitted"] = True
+            # A receipt drops the data, so the mark, if the read made one, stands on the row.
+            mark = (result.get("data") or {}).get("timeline_omitted")
+            if mark:
+                row["timeline_omitted"] = mark
         attempted += 1
         results.append({**row, "state": "returned", "result": result})
         if result["status"] != "ok" and arguments.get("on_non_ok", "stop") == "stop":

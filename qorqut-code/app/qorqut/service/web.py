@@ -348,7 +348,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     if agent_only:
         agent_paths = [
             "/api/agent/readiness",
-            "/api/agent/bootstrap", "/api/agent/bootstrap/receipt", "/api/agent/extension-deliveries"]
+            "/api/agent/bootstrap", "/api/agent/bootstrap/receipt", "/api/agent/bootstrap/check",
+            "/api/agent/extension-deliveries"]
         routes = [Route(path, agent_request, methods=["POST"]) for path in agent_paths]
     else:
         routes = [Route("/", index), Route("/tables/view", tables_view), Route("/app.css", app_css),

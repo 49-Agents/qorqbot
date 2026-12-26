@@ -267,6 +267,16 @@
       "sha256": "sha256:08d412d0bd6195642db2d21011861a580dbe96318fcd85a73d54187505fcfbb5"
     },
     {
+      "id": "learning-applier",
+      "version": "1.49.0",
+      "sha256": "sha256:b91dbeec4cf8594247f476e31c377143af8da72e919764244721809ec3e79112"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.50.0",
+      "sha256": "sha256:83ac69b94fb6dfe3392467e8c490590cbcedcf887db11288686b0dc6fdd38a89"
+    },
+    {
       "id": "ordubashy",
       "version": "1.74.1",
       "sha256": "sha256:5d946f533f23ebcc334096b65461c18c7a6406eb09c69a281bf274fd2bd0021d"
@@ -717,6 +727,11 @@
       "sha256": "sha256:69b358a18ecbe731c96a2446c64ea214dbd7e64349ec4dcec22f63e26ac45f13"
     },
     {
+      "id": "ordubashy",
+      "version": "1.139.0",
+      "sha256": "sha256:6d434ca39af0be027ee9e226499b4abe70b6701e0de3178ff69c95fb02cf6dd8"
+    },
+    {
       "id": "session",
       "version": "1.0.0",
       "sha256": "sha256:1be6b0027a7172d9801d59e0687930449e692d21d5ea27869661b6c0a087861a"
@@ -760,6 +775,11 @@
       "id": "session",
       "version": "1.0.6",
       "sha256": "sha256:188fe49a7da01584936088efde399ceff9b5b9ac1802bd50ad66a6b4fb3462ef"
+    },
+    {
+      "id": "session",
+      "version": "1.0.7",
+      "sha256": "sha256:e4ca88b751b4922252b524b33a9e346d412cfcc59cb6a8b0cdc9d5a731cdf542"
     },
     {
       "id": "watcher",

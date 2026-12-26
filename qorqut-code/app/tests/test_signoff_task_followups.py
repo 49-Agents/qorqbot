@@ -5,12 +5,16 @@ Synthetic owner data and installed local operations only; no provider calls.
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import sqlite3
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 import unittest
 
+from qorqut.domains.tasks.relocation import HostRelocation
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.storage.database import Database
+import test_inbox_resolve as resolver
 import test_signoff_submissions as fixture
+from test_signoff_submissions import STAMP
 
 
 class FollowupTests(unittest.TestCase):
@@ -242,6 +246,63 @@ class FollowupTests(unittest.TestCase):
         self.assertNotIn('private venue', seen)
         self.assertNotIn('private venue', self.stored_on('project-work'))
 
+    def project_card(self, *requests, about=True):
+        """A card of the Example project, about its Task or not, answered by the owner and resolved into these requests."""
+        def here(ctx):
+            return replace(ctx, project_id=self.project, review_project_id=self.project)
+        def call(name, args, ctx=None):
+            return self.app.invoke(here(ctx or self.worker), name, {'scope': 'project', **args}, {'idempotency_key': new_id()})
+        signoff = self.ok(call('signoffs_input_create', {'request_key': new_id(), 'form': self.form,
+            **({'source': {'type': 'task', 'id': 'project-work', 'project_id': self.project}} if about else {})}))['signoff']
+        self.ok(self.signoffs.respond(here(self.ctx), signoff['id'], proposal_revision=signoff['proposal_revision'],
+            payload_hash=signoff['payload_hash'], expected_status_revision=signoff['status_revision'],
+            idempotency_key=new_id(), notes='; '.join(requests)))
+        identity = self.ok(call('signoffs_get', {'signoff_id': signoff['id']}))['signoff']['decision']['submission_id']
+        def step(name, **args):
+            return call('signoffs_submission_' + name, {'signoff_id': signoff['id'], 'submission_id': identity, **args})
+        generation = self.ok(step('claim', handler_version='followup-v1'))['submission']['processing']['generation']
+        clauses = self.ok(step('resolve', generation=generation,
+            clauses=[{'kind': 'request', 'text': text} for text in requests]))['submission']['processing']['clauses']
+        def track(index, task_id):
+            return step('track', generation=generation, clause_id=clauses[index]['id'], title=clauses[index]['text'],
+                task_id=task_id, evidence_key='exact-artifact:' + clauses[index]['id'],
+                evidence_requirement='Read back the stored artifact', next_check_at='2099-01-01T00:00:00Z')
+        return NS(step=step, track=track, generation=generation)
+
+    def move(self, task_id, source, destination):
+        self.tasks.relocation.adapters = (HostRelocation(self.app),)
+        ctx = replace(self.ctx, project_id=source)
+        with self.db.transaction() as uow:
+            inspection = self.tasks.relocation.inspect(ctx, uow, source, destination, [task_id])
+            self.assertEqual(inspection.blockers, [])
+            self.tasks.relocation.apply(ctx, uow, source, destination, [task_id], inspection.fingerprint(self.owner),
+                                        move_id=new_id(), at=STAMP)
+        return inspection
+
+    def test_an_old_card_is_followed_up_on_its_task_after_the_task_moved(self):
+        card = self.project_card('Book the venue', 'Send the invoice')
+        other = self.project_card('Book the venue', about=False)
+        first = self.ok(card.track(0, 'project-work'))
+        second = self.second_project(authorized=True)
+        counts = self.move('project-work', self.project, second).counts
+        self.assertEqual((counts['promised_results'], counts['card_follow_ups'], counts['input_links']), (1, 1, 1))
+
+        self.assertEqual(self.ok(card.track(0, 'project-work'))['followup'], first['followup'])
+        # Not yet recorded, but the card is about this Task and it has left the card's project.
+        later = self.ok(card.track(1, 'project-work'))
+        dispositions = later['submission']['processing']['dispositions']
+        handled = self.ok(card.step('handle', generation=card.generation, dispositions=dispositions))
+        self.assertEqual(handled['submission']['processing']['status'], 'handled')
+        self.assertEqual(self.count('task_outcomes'), 2)
+
+        # A new link stays as restricted as before: another card, or another Task of that project.
+        self.assertEqual(other.track(0, 'project-work').error['code'], 'forbidden')
+        self.assertEqual(other.track(0, 'second-work').error['code'], 'forbidden')
+
+        # Losing access to the Task's new project stops the old card too.
+        self.worker = replace(self.worker, allowed_project_ids=self.worker.allowed_project_ids - {second})
+        self.assertEqual(card.track(0, 'project-work').error['code'], 'not_found')
+
     def test_global_input_cannot_reach_a_project_ordubashy_is_not_authorized_in(self):
         self.second_project(authorized=False)
         signoff, submission, generation = self.intake('Get screenshots')
@@ -346,6 +407,39 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(replay['task']['outcomes'][0]['state'], 'waived')
         self.assertEqual(self.count('task_outcomes'), 1)
 
+
+class OldCardResolveTests(unittest.TestCase):
+    """``inbox_resolve`` on a project card whose Task has moved since the owner answered."""
+    setUp = resolver.InboxResolveTests.setUp
+    agent, coordinator, item, inbox_result, ok, call, work = (getattr(resolver.InboxResolveTests, name) for name in
+        ('agent', 'coordinator', 'item', 'inbox_result', 'ok', 'call', 'work'))
+    move, second_project = FollowupTests.move, FollowupTests.second_project
+
+    def test_the_answer_is_recorded_on_the_moved_task_and_answered_there(self):
+        here = dict(project_id=self.project, review_project_id=self.project)
+        signoff = self.ok(self.app.invoke(replace(self.worker, **here), 'signoffs_input_create', {'scope': 'project',
+            'request_key': new_id(), 'form': self.form, 'source': {'type': 'task', 'id': 'project-work',
+            'project_id': self.project}}, {'idempotency_key': new_id()}))['signoff']
+        self.ok(self.signoffs.respond(replace(self.ctx, **here), signoff['id'], proposal_revision=signoff['proposal_revision'],
+            payload_hash=signoff['payload_hash'], expected_status_revision=signoff['status_revision'],
+            idempotency_key=new_id(), notes='Book the venue. Is the room free?'))
+        second = self.second_project(authorized=True)
+        self.move('project-work', self.project, second)
+        there = replace(self.worker, project_id=second, review_project_id=second)
+        # Contexts the handling builds itself must see the new project too.
+        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
+            self.worker if principal_id == self.worker.principal_id else self.ctx,
+            project_id=project_id, review_project_id=review_project_id)
+        self.ok(self.app.invoke(there, 'tasks_comment', {'scope': 'project', 'task_id': 'project-work',
+            'text': 'The room is free.', 'for_owner': True}, {'idempotency_key': new_id()}))
+        with self.db.read() as uow:
+            reply = uow.connection.execute('SELECT id FROM thread_messages WHERE recorder_id=?',
+                                           (self.worker.principal_id,)).fetchone()[0]
+        row = self.item(signoff['id'])
+        self.event, self.version = row['id'], row['source_version']
+        receipt = self.ok(self.call([self.work(task_id='project-work', text='Book the venue'),
+                                     {'kind': 'answer', 'text': 'Is the room free?', 'reply_id': reply}], complete=True))
+        self.assertEqual((receipt['event_state'], len(receipt['saved']), receipt['missing']), ('handled', 2, []))
 
 if __name__ == '__main__':
     unittest.main()

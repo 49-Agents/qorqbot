@@ -190,10 +190,21 @@ def _last_firings(connection, firings) -> dict[str, dict[str, Any]]:
     return latest
 
 
+def _linked_tasks(connection, task_ids) -> list[dict[str, Any]]:
+    """The Tasks a session schedule is linked to. The page is the owner's, who reads every Task."""
+    shown = []
+    for task_id in task_ids or ():
+        task = connection.execute("SELECT title, status, archived FROM tasks WHERE id=?", (task_id,)).fetchone()
+        shown.append({"id": task_id} if task is None else
+                     {"id": task_id, "title": task["title"], "status": "archived" if task["archived"] else task["status"]})
+    return shown
+
+
 def _schedule_item(connection, row, now: datetime, operational_tz: str, principals, projects, latest) -> dict[str, Any]:
     when, action = json_dict(row["when_json"]), json_dict(row["action_ref_json"])
     workflow = str(action.get("workflow") or _brief_line(action.get("brief")) or row["name"] or row["id"])
     tz_name = when.get("timezone") or operational_tz or "UTC"
+    tasks = _linked_tasks(connection, action.get("task_ids"))
     return make_item(
         id=row["id"],
         kind="session",
@@ -211,6 +222,7 @@ def _schedule_item(connection, row, now: datetime, operational_tz: str, principa
             "model": action.get("model"),
             "toolkits": action.get("toolkits") or [],
             "arguments": action.get("arguments") or {},
+            **({"tasks": tasks} if tasks else {}),
             "last_slot": row["last_slot"],
             "occurrence_count": row["occurrence_count"],
             "updated_by": principal_name(principals, row["updated_by"]) if row["updated_by"] else None,

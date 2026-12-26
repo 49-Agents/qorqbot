@@ -1,4 +1,4 @@
-"""The receipt of a recorded Action asks the coordinator to check the item, and what is below it, for stale work.
+"""The receipt of a recorded Action names, for the coordinator, the open work below the item.
 
 The fixture is the one that builds a coordinator caller (``task_harness``), with the Action operations of the
 coordinator's own ``actions_record`` over it and the MCP transport's single-call path around both.
@@ -35,27 +35,42 @@ class StaleCheckTests(Harness):
         actor = NS(principal=self.contexts[who].principal)
         return asyncio.run(self.transport._single_result(name, {**arguments, 'idempotency_key': str(uuid4())}, actor))
 
-    def test_the_coordinator_recording_an_action_is_asked_to_check_the_item(self):
+    def named(self, task):
+        return self.rows("SELECT id FROM public_ids WHERE kind='task' AND target=?", task['id'])[0]['id']
+
+    def test_the_coordinator_recording_an_action_is_told_the_open_work_below_the_item(self):
         task = self.task(self.alpha, title='Order the new office chairs')
-        self.task(self.alpha, title='Ask the warehouse', parent_id=task['id'])
+        below = self.task(self.alpha, title='Ask the warehouse', parent_id=task['id'])
         recorded = self.send(self.lead, 'actions_record', {'text': TEXT, 'task_id': task['id']})
         self.assertEqual(recorded['status'], 'ok', recorded)
         self.assertEqual(recorded['data']['check_stale'],
-                         'You recorded an Action on Task "Order the new office chairs". Check now whether this Task or any '
-                         'open subtask below it is stale under it: no longer needed, or going against it. Close or change '
-                         'those. Open subtasks below it now: 1.')
-        # Without a Task the line names the Action's Project, and with neither it names Global.
+                         'Open subtasks below Task "Order the new office chairs": 1 '
+                         f'({self.named(below)}). Close or change what this makes stale.')
+        # Without a Task the line names the Action's Project.
         project = self.send(self.lead, 'actions_record', {'text': TEXT, 'category': 'project-operational',
                                                           'project_ids': [self.alpha]})
         self.assertEqual(project['status'], 'ok', project)
-        self.assertTrue(project['data']['check_stale'].startswith('You recorded an Action on Project "Alpha".'))
-        self.assertIn('Open items below it now: 2 Tasks.', project['data']['check_stale'])
-        general = self.send(self.lead, 'actions_record', {'text': TEXT, 'category': 'global-operational'})
-        self.assertTrue(general['data']['check_stale'].startswith('You recorded an Action in Global.'))
-        self.assertIn('Open Global Tasks now: 0.', general['data']['check_stale'])
+        self.assertTrue(project['data']['check_stale'].startswith('Open Tasks in Project "Alpha" and below it: 2 ('),
+                        project['data']['check_stale'])
+
+    def test_an_action_with_nothing_open_below_adds_no_line(self):
+        task = self.task(self.alpha)
+        for arguments in ({'task_id': task['id']}, {'category': 'global-operational'}):
+            recorded = self.send(self.lead, 'actions_record', {'text': TEXT, **arguments})
+            self.assertEqual(recorded['status'], 'ok', recorded)
+            self.assertNotIn('check_stale', recorded['data'], arguments)
+
+    def test_only_the_first_open_tasks_are_named_and_the_rest_counted(self):
+        parent = self.task(self.alpha)
+        for number in range(7):
+            self.task(self.alpha, title=f'Step {number}', parent_id=parent['id'])
+        line = self.send(self.lead, 'actions_record', {'text': TEXT, 'task_id': parent['id']})['data']['check_stale']
+        self.assertIn(': 7 (', line)
+        self.assertIn(', and 2 more: tasks_list)', line)
 
     def test_another_agent_recording_an_action_is_told_nothing(self):
         task = self.task(self.alpha)
+        self.task(self.alpha, parent_id=task['id'])
         for who in (self.worker, self.applier):
             recorded = self.send(who, 'actions_record', {'text': TEXT, 'task_id': task['id']})
             self.assertEqual(recorded['status'], 'ok', recorded)

@@ -18,8 +18,12 @@ agent's ``submitted`` and ``uncertain`` attempts for it, across its whole histor
   exact binding) announces again only what the ended session never read;
 * an ``uncertain`` attempt suppresses only its own events for its own conversation and never holds back a newer event.
 
+An event the host typed to a conversation by another route (``Visibility.given``) counts as told to that conversation.
+
 Pacing only bounds when a due notice may be typed: one reservation per agent, ``MINIMUM_REPEAT_SECONDS`` between two effective
-notices of the agent and the bounded backoff after a notice that was definitely not typed. Nothing rearms a notice: the host's
+notices of the agent and the bounded backoff after a notice that was definitely not typed. A notice that holds an urgent event
+(``Visibility.urgent``) does not wait out that spacing, only ``URGENT_GATHER_SECONDS`` from the first urgent event it holds, so
+a burst of them comes in one. Nothing rearms a notice: the host's
 ``Observation`` is recorded with each attempt for diagnostics and decides nothing, and a need's ``cycle`` only counts its
 activations.
 """
@@ -37,7 +41,8 @@ from qorqut_operations.local_time import utc_text
 from .contracts import (ATTEMPT_STATES, DEFERRED, DEFERRED_RETRY_SECONDS, EFFECTIVE, FAILED, FAILED_RETRY_SECONDS, IDLE, KIND_FOLLOW_UP,
                         KIND_INITIAL, KIND_NEW_SESSION, MINIMUM_REPEAT_SECONDS, PENDING, PENDING_SAMPLE, PREPARED, SCAN_ROWS,
                         STALE, STATUS_DEFERRED, STATUS_NOTE, STATUS_STALE, STATUS_SUBMITTED, STATUS_UNAVAILABLE,
-                        STATUS_UNCERTAIN, SUBMITTED, UNAVAILABLE, UNAVAILABLE_RETRY_SECONDS, UNCERTAIN, Binding, Observation,
+                        STATUS_UNCERTAIN, SUBMITTED, UNAVAILABLE, UNAVAILABLE_RETRY_SECONDS, UNCERTAIN, URGENT_GATHER_SECONDS,
+                        Binding, Observation,
                         Outcome, Reservation, Waiting, source_key)
 from .ports import Visibility
 
@@ -53,9 +58,10 @@ class Policy:
 
     minimum_repeat_seconds: float = MINIMUM_REPEAT_SECONDS
     backoff_cap_seconds: float = BACKOFF_CAP_SECONDS
+    urgent_gather_seconds: float = URGENT_GATHER_SECONDS
 
     def __post_init__(self):
-        for value in (self.minimum_repeat_seconds, self.backoff_cap_seconds):
+        for value in (self.minimum_repeat_seconds, self.backoff_cap_seconds, self.urgent_gather_seconds):
             if type(value) not in (int, float) or not 0 <= value < float("inf"):
                 raise ValueError("Nudge pacing values are finite nonnegative numbers")
 
@@ -179,6 +185,8 @@ def scan_pending(uow, port: Visibility, agent_id: str, *, after: int = 0, limit:
         rows = _pending_rows(uow, agent_id, cursor, page, coverage, covered)
         read += len(rows)
         granted = _authorized(uow, port, agent_id, rows)
+        if coverage is not None and not covered and granted:
+            granted -= port.given(uow, agent_id, coverage, granted)
         for index, row in enumerate(rows):
             cursor = row["id"]
             if row["id"] in granted:
@@ -320,6 +328,7 @@ class Facts:
     scan: Scan
     active: bool
     announced: bool = False
+    urgent_since: str | None = None  # when the first urgent event of the window was recorded
 
 
 def gather(uow, port: Visibility, agent_id: str, binding: Binding | None = None) -> Facts:
@@ -328,9 +337,15 @@ def gather(uow, port: Visibility, agent_id: str, binding: Binding | None = None)
     scan = scan_pending(uow, port, agent_id, after=need["scan_after"] if need is not None else 0, coverage=coverage)
     announced = False
     if coverage is not None and not scan.ids and scan.empty:
-        covered = scan_pending(uow, port, agent_id, limit=1, coverage=coverage, covered=True)
-        announced = bool(covered.ids) or not covered.empty
-    return Facts(scan, bool(need and need["active"]), announced)
+        # Nothing is eligible: whatever is still pending, the conversation was told, by a notice or by another route.
+        anything = scan_pending(uow, port, agent_id, limit=1)
+        announced = bool(anything.ids) or not anything.empty
+    urgent_since = None
+    if binding is not None and scan.ids:
+        rows = pending_among(uow, agent_id, list(scan.ids))
+        urgent = port.urgent(uow, agent_id, rows)
+        urgent_since = min((row["created_at"] for row in rows if row["id"] in urgent), default=None)
+    return Facts(scan, bool(need and need["active"]), announced, urgent_since)
 
 
 def refresh(uow, facts: Facts, agent_id: str, now: str) -> dict | None:
@@ -400,7 +415,7 @@ def _retry(uow, agent_id: str, latest: dict, key: str, now: str, policy: Policy)
     return Waiting("retry_later", due) if parse_time(now) < parse_time(due) else None
 
 
-def decide(uow, need: dict, binding: Binding | None, now: str, policy: Policy) -> str | Waiting:
+def decide(uow, need: dict, binding: Binding | None, now: str, policy: Policy, urgent_since: str | None = None) -> str | Waiting:
     """Whether a notice of events eligible for ``binding`` may be typed now, and its kind; otherwise why it waits.
 
     Kinds keep their stored names with event-based meanings: ``initial`` is the agent's first notice that may have been typed,
@@ -414,7 +429,11 @@ def decide(uow, need: dict, binding: Binding | None, now: str, policy: Policy) -
     last_effect = uow.connection.execute(
         "SELECT prepared_at,settled_at FROM inbox_nudge_attempts WHERE agent_id=? AND state IN ('submitted','uncertain') "
         "ORDER BY sequence DESC LIMIT 1", (agent_id,)).fetchone()
-    if last_effect is not None:
+    if urgent_since is not None:
+        due = add_seconds(urgent_since, policy.urgent_gather_seconds)
+        if parse_time(now) < parse_time(due):
+            return Waiting("gathering", due)
+    elif last_effect is not None:
         due = add_seconds(last_effect["settled_at"] or last_effect["prepared_at"], policy.minimum_repeat_seconds)
         if parse_time(now) < parse_time(due):
             return Waiting("minimum_spacing", due)
@@ -447,7 +466,7 @@ def prepare(uow, facts: Facts, agent_id: str, binding: Binding | Any | None, obs
             note(uow, agent_id, "coalesced", now)
             return Waiting("coalesced")
         return Waiting("idle", status=IDLE)
-    verdict = decide(uow, need, exact, now, policy)
+    verdict = decide(uow, need, exact, now, policy, facts.urgent_since)
     if isinstance(verdict, Waiting):
         # The position stays where this window began, so the events it found are the ones reserved once a notice is due, with
         # anything that arrives meanwhile.
@@ -490,7 +509,8 @@ def check(uow, port: Visibility, attempt_id: str, binding: Binding | Any) -> str
     rows = pending_among(uow, attempt["agent_id"], json.loads(attempt["event_ids_json"]))
     pending = {row["id"] for row in rows}
     eligible = (_authorized(uow, port, attempt["agent_id"], rows)
-                - covered_among(uow, attempt["agent_id"], conversation(exact), pending))
+                - covered_among(uow, attempt["agent_id"], conversation(exact), pending)
+                - port.given(uow, attempt["agent_id"], conversation(exact), pending))
     if not eligible or eligible != pending:
         return "coverage_handled"
     return None
@@ -552,6 +572,8 @@ def status(uow, port: Visibility, agent_id: str, *, limit: int = 5, binding: Bin
     elif announced.ids:
         state = STATUS_SUBMITTED
         reason = reason or latest["reason"]
+    elif coverage is not None and scan_pending(uow, port, agent_id, limit=1).ids:
+        state, reason = STATUS_SUBMITTED, None   # told by another route (``Visibility.given``)
     else:
         reason = None
     return {"agent_id": agent_id, "state": state, "reason": reason, "cycle": need["cycle"] if need else 0,

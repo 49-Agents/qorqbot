@@ -61,8 +61,9 @@ concise; do not copy an entire email chain into a note or invent a link from an 
 - Fastmail sending always requires this Signoff; a prose waiver, an `allow` override or an earlier "send without asking" cannot
   bypass it. Never substitute a generic `signoffs_input_create` question, and never send again after approval. For the managed
   browser, follow `instructions.md`.
-- Limits: at most 50 recipients per field, 10 attachments, 1 MiB of inline attachment data (base64) in total, and a body of at
-  most 50,000 characters.
+- Attach files by `source` and `expected_sha256`, as `whatsapp_send_file` does.
+  Limits: at most 50 recipients per field, 10 files of 20 MiB together, and a body of at most 50,000 characters.
+  If the answer names a like mail, check it before going on.
 
 ## Delivery and receipts
 

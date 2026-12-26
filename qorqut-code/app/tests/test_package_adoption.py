@@ -57,6 +57,16 @@ class ProfileChangesTest(unittest.TestCase):
     def test_a_role_the_release_does_not_ship_is_left_alone(self):
         self.assertEqual(adoption.profile_changes(profile("retired-role", "1.0.0"), REFS), ({}, []))
 
+    def test_an_assignment_of_an_earlier_release_gets_the_current_one_and_any_other_text_stays(self):
+        earlier = "Coordinate the owner's work across projects and register workers when asked."
+        current = adoption.runtime_text("initial-ordubashy-assignment").strip()
+        held = {**profile("ordubashy", "1.79.0"), "assignment_brief": earlier + "\n"}
+        self.assertEqual(adoption.profile_changes(held, REFS)[0], {"assignment_brief": current})
+        for kept in (current, earlier + " Answer in French."):
+            self.assertEqual(adoption.profile_changes({**held, "assignment_brief": kept}, REFS), ({}, []), kept)
+        other = {**profile("global-worker", "1.9.0"), "assignment_brief": earlier}
+        self.assertEqual(adoption.profile_changes(other, REFS), ({}, []))
+
 
 class Application:
     def __init__(self, refuse=None, fail_with=None):
@@ -166,6 +176,13 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([item["name"] for item in result["profiles"]], ["ordubashy"])
         self.assertEqual(result["conflicts"], [])
         self.assertNotIn("watcher", result, "a release without the watcher role reports nothing to create")
+
+    def test_an_assignment_that_names_a_removed_tool_is_named_and_not_rewritten(self):
+        own = {**profile("ordubashy", "1.79.0"), "assignment_brief": "File each request with brief_submit, then wait."}
+        result = self.plan(self.runtime([], [("a1", "ordubashy", 1, "active", json.dumps(own))]))
+        self.assertEqual(result["profiles"], [])
+        self.assertEqual(result["assignments"],
+                         ["agent ordubashy: the assignment names brief_submit, which no longer exists; it stays as written"])
 
     def test_the_watcher_is_reported_until_the_installation_has_a_holder_of_the_role(self):
         refs = {**REFS, ("role", "watcher"): WATCHER}

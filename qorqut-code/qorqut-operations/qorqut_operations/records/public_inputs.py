@@ -31,7 +31,7 @@ Which positions are ids is read from the argument names and from the schema:
 * the ``message_id`` of a ``note_refs`` item (the owner note an acknowledgement names) and the ``reply_id`` of a
   ``dispositions`` item (the reply that answered a clause). Only inside these lists: any other ``message_id`` is a
   provider's own id (mail, chat, the source of a relayed statement) and is never rewritten;
-* an ``inbox_resolve`` item's ``reply_id``, ``next_actor_id``, ``evidence.id`` and ``ref.id``. The item's ``task_id``
+* an ``inbox_resolve`` item's ``reply_id``, ``next_actor_id``, ``evidence.id``, ``ref.id`` and ``rule.id``. The item's ``task_id``
   and every other Task id are translated by name already, and the item's ``ref`` states its own ``type``. A receipt
   item's ID is the receipt's public name, which ``resolve_receipt_id`` takes, so it is left as given.
 
@@ -64,7 +64,7 @@ ID_SUFFIXES = ("_id", "_ids")
 LIST_ITEM_ID_FIELDS = {
     "note_refs": ("message_id",),
     "dispositions": ("reply_id",),
-    "items": ("reply_id", "next_actor_id", "evidence.id", "ref.id"),
+    "items": ("reply_id", "next_actor_id", "evidence.id", "ref.id", "rule.id"),
 }
 # A reference object states the kind it names, so its own ``id`` is an existing record even though its name is bare.
 REFERENCE_FIELDS = ("type", "id")

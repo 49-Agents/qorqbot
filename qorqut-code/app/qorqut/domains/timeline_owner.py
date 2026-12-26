@@ -13,7 +13,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.signoffs.sources import BRIEF_SUBMIT
 from qorqut_operations.timeline import state as timeline_state
 
-from qorqut.domains.timeline import GET_SCHEMA, LINKS_LIMIT, VISIBLE_APPROVAL
+from qorqut.domains.timeline import GET_SCHEMA, LINKS_LIMIT, TASK_CARDS, VISIBLE_APPROVAL
 
 VIEW_DESCRIPTION = (
     "Owner dashboard read of the timeline of a Task or a Project: item names it as in timeline_get. Returns the title, "
@@ -44,10 +44,14 @@ class TimelineOwner:
     @staticmethod
     def asks(item, uow, *, briefs=()):
         """The pending question Signoffs asked about ``item``, blocking ones first, in the shape of a timeline question."""
+        linked = ("EXISTS (SELECT 1 FROM signoff_source_links l WHERE l.signoff_id=s.id "
+                  "AND l.source_type=? AND l.source_id=? AND l.source_project_id IS ?)")
+        parameters = (item["type"], item["id"], item["project_id"])
+        if item["type"] == "task":
+            linked, parameters = f"s.id IN ({TASK_CARDS})", (item["project_id"], item["id"], item["id"])
         rows = uow.connection.execute(
-            f"{QUESTION_ROW} WHERE {ASKS} AND {VISIBLE_APPROVAL} AND EXISTS (SELECT 1 FROM signoff_source_links l WHERE l.signoff_id=s.id "
-            "AND l.source_type=? AND l.source_id=? AND l.source_project_id IS ?) ORDER BY blocking DESC, s.created_at, s.id LIMIT ?",
-            (BRIEF_SUBMIT, json.dumps(briefs), item["type"], item["id"], item["project_id"], LINKS_LIMIT)).fetchall()
+            f"{QUESTION_ROW} WHERE {ASKS} AND {VISIBLE_APPROVAL} AND {linked} ORDER BY blocking DESC, s.created_at, s.id LIMIT ?",
+            (BRIEF_SUBMIT, json.dumps(briefs), *parameters, LINKS_LIMIT)).fetchall()
         return [{"id": row["id"], "signoff_id": row["id"], "text": row["text"] or "", "blocking": bool(row["blocking"]),
                  "raised_by": "coordinator", "created_at": row["created_at"]} for row in rows]
 

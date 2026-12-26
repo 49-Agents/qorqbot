@@ -42,7 +42,7 @@ RECEIPTS = {
         "id": ALWAYS, "revision": ALWAYS, "project_id": "project_id", "title": "title", "description": "description",
         "columns": "columns", "table_kind": "table_kind", "crm_config": "crm_config", "versioning": ALWAYS}},
     "schedules_message_dismiss": SCHEDULE, "schedules_message_snooze": SCHEDULE, "schedules_pause": SCHEDULE,
-    "schedules_remove": SCHEDULE,
+    "schedules_remove": SCHEDULE, "schedules_tasks_set": {"schedule": {**SCHEDULE["schedule"], "tasks": ALWAYS}},
     "timeline_file": TIMELINE, "timeline_file_answer": TIMELINE,
 }
 # Beside those records: the clock of the call, and what the tool's own description already says.
@@ -104,7 +104,7 @@ def _task(task, arguments):
             kept[field] = {key: value for key, value in kept[field].items() if not _was_sent(value, sent[argument].get(key))}
     if kept.get("work_status") == kept.get("status"):
         kept.pop("work_status", None)
-    for field, names in (("note", ("id",)), ("assignees", ("id", "name")), ("workers", ("id", "name")),
+    for field, names in (("note", ("id",)), ("assignees", ("id", "name")), ("workers", ("id", "name", "ended")),
                          ("input_requests", ("id", "title"))):
         if field in kept:
             kept[field] = _record(kept[field], dict.fromkeys(names, ALWAYS), arguments)

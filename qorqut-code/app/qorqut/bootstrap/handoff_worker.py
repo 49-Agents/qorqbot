@@ -131,8 +131,9 @@ class HandoffWork:
                     self.slot_seen[path] = signature;continue
                 registration = load_registration(Path(item['registration_path']))
                 episode = recovery.read(registration,item['session_id'])
-                # No episode yet: the slot is looked at again on the next pass, since the episode may be recorded later.
-                if not episode or episode.get('code') in recovery.DENIALS:continue
+                # No failure shown to the session (yet): it is not waiting, and news of the recovery would wake it for nothing.
+                # The slot is looked at again on the next pass, since a hook may still show one.
+                if not episode or not episode.get('told') or episode.get('code') in recovery.DENIALS:continue
                 if episode.get('owner') not in (None,item['owner']):continue
                 held = False  # the session already holds this setup (a compaction or clear empties it): the next prompt's hook clears the episode, no wake turn
                 try:

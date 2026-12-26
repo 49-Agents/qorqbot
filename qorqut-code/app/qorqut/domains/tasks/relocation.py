@@ -41,6 +41,7 @@ CORE_CHILDREN = FOREIGN_KEY_CHILDREN
 TASK_COLUMNS = {
     "task_completions.task_id": "followed", "task_snooze_wakes.task_id": "followed",
     "crm_entries.record_task_id": "followed", "crm_activity_events.task_id": "followed",
+    "task_outcomes.task_id": "followed", "signoff_submission_tasks.task_id": "followed",
     "overseer_development_tasks.task_id": "blocking", "overseer_development_tasks.task_ref_json": "blocking",
     "agent_checkpoint_findings.task_id": "historical",
     "task_moves.task_id": "audit", "task_moves.task_created_at": "audit",
@@ -52,6 +53,8 @@ TASK_COLUMNS = {
     "attention_membership_events.task_project_id": "historical",
     # The Task a read-and-acknowledge report belongs to; one row per report, so a move never meets a destination duplicate.
     "signoff_report_tasks.task_id": "followed", "signoff_report_tasks.task_project_id": "followed",
+    # The cards about a Task name it by its id alone, which a move keeps.
+    "signoff_about_tasks.task_id": "followed",
     # A timeline belongs to its Task: its entries and questions get the new Project with the move (the one permitted update of an entry).
     "timeline_entries.item_id": "followed", "timeline_questions.item_id": "followed",
 }

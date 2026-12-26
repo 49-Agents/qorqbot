@@ -21,6 +21,7 @@ from qorqut_operations.roles import ORDUBASHY_ROLE
 from qorqut_operations.tags.catalog import labels_by_item
 from qorqut_operations.tasks.models import snooze_view
 from qorqut_operations.tasks.scope import task_context
+from qorqut_operations.tasks.workers import People
 
 MAX_MATCHES = 20_000
 # How long a Task may sit untouched in a state before the holders view marks it stale. The mark is derived on read
@@ -149,6 +150,7 @@ class TaskOverview:
         current = self.tasks.clock()
         limits = {status: utc_text(current - age) for status, age in STALE_AFTER.items()}
         pairs, people, names, tasks_seen = [], {}, {}, 0
+        workers = People(uow)
 
         def holder(identity):
             if identity not in people:
@@ -160,7 +162,8 @@ class TaskOverview:
                 else:
                     kind, rank = (("self", 0) if identity == ctx.principal_id else ("agent", 1) if principal["kind"] == "agent"
                                   else ("owner", 2) if identity == owner["id"] else ("person", 3))
-                    people[identity] = {"id": identity, "name": principal["display_name"], "kind": kind, "rank": rank}
+                    people[identity] = {"id": identity, "name": principal["display_name"], "kind": kind, "rank": rank,
+                                        **({"ended": True} if workers.ended(identity) else {})}
             return people[identity]
 
         for project_id in [None, *sorted(ctx.allowed_project_ids & effective_project_ids(uow.connection, ctx.principal_id))]:
@@ -196,7 +199,7 @@ class TaskOverview:
         groups = {}
         for pair in pairs:
             entry = pair["holder"]
-            group = groups.setdefault(entry["id"], {"holder": {key: entry[key] for key in ("id", "name", "kind")},
+            group = groups.setdefault(entry["id"], {"holder": {key: entry[key] for key in ("id", "name", "kind", "ended") if key in entry},
                                                     "counts": {**{status: 0 for status in HOLDER_STATES}, "stale": 0, "total": 0},
                                                     "tasks": [], "rank": entry["rank"]})
             if pair["status"] in group["counts"]:

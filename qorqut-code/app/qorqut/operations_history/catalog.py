@@ -230,6 +230,15 @@ def catalog(extensions=()):
                 'created_by': Text(),
                 'created_at': Text(),
             }, ('signoff_id',)),
+            # The Tasks a card is about: identities only.
+            TableExport('signoff_about_tasks', {
+                'id': Text(),
+                'signoff_id': Text(),
+                'task_id': Text(),
+                'revision': Integer(),
+                'created_by': Text(),
+                'created_at': Text(),
+            }, ('id',)),
             TableExport('signoff_notes', {
                 'sequence': Integer(),
                 'id': Text(),
@@ -431,6 +440,7 @@ def catalog(extensions=()):
             TableClassification('schedules', PRIVATE_EXCLUDED, 'A schedule carries its timing, arguments or text; excluded from general history.'),
             TableClassification('sessions', PRIVATE_EXCLUDED, 'A session carries its brief arguments, toolkits and folder; excluded from general history.'),
             TableClassification('session_updates', PRIVATE_EXCLUDED, 'An update carries a session\'s report text to its manager; excluded from general history.'),
+            TableClassification('session_public_acts', PRIVATE_EXCLUDED, 'The public act a session was given quotes the approved text; excluded from general history.'),
             TableClassification('schedule_firings', PRIVATE_EXCLUDED, 'A schedule firing log carries claim outcomes and references; excluded from general history.'),
             TableClassification('watcher_runs', PRIVATE_EXCLUDED, 'The Watcher\'s hourly queue and the summary of its report are operational state about the owner\'s private conversations; excluded from general history.'),
             TableClassification('watcher_items', PRIVATE_EXCLUDED, 'The items of the Watcher\'s reports quote the owner\'s messages and the records as they stand; excluded from general history.'),

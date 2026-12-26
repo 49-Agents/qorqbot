@@ -21,7 +21,8 @@ def quote(value):
 
 def describe(ref, task, projection):
     """Scoped identity, title, status and workers of one Task."""
-    shown = [{'id': worker['id'], 'name': clip(worker.get('name') or worker.get('display_name'), WORKER_NAME)}
+    shown = [{'id': worker['id'], 'name': clip(worker.get('name') or worker.get('display_name'), WORKER_NAME),
+              **({'ended': True} if worker.get('ended') else {})}
              for worker in projection['workers'][:WORKERS]]
     return {'id': ref['id'], 'project_id': ref['project_id'], 'title': clip(task['title'], TITLE),
             'status': task['status'], 'workers': shown, 'workers_omitted': len(projection['worker_ids']) - len(shown),

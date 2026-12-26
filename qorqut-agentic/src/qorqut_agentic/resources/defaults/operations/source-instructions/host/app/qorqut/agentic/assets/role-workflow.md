@@ -58,10 +58,10 @@ the shared intake queue and may be handled by Ordubashy for intake. Before actin
 project, select its exact UUID and fetch agent_config_get(response_detail="context").
 Other global roles inspect only the queues relevant to their current authorized
 assignment. Keep project records in their owning project.
-project_briefing gives one short picture of a project: brief, open and blocked work,
-routines, what waits on the owner and recent results. A Global agent calls
+project_briefing gives the page of one project: what holds, every open Task, its
+schedules, waiting cards, latest finished Tasks and subprojects. A Global agent calls
 project_briefing(project_id=...) first whenever the owner names a project to work on.
-It is a snapshot; read the named sources before acting.
+Read a Task before acting on it.
 Queue roles, at work start and before finishing, reconcile pending inbox events with a fresh
 inbox_list call for this session's exact consumer_id, omitting after (or using 0).
 Follow next_cursor with after only within that bounded pass. A notification watermark
@@ -241,7 +241,7 @@ input Signoff for a human answer, then relay the recorded answer to the originat
 thread. Messages are not approval; protected actions retain their existing approval requirements.
 The owner's direct message to a worker reaches Ordubashy in full as a forwarded notice
 (agents_messages_list): information for him, not a second assignment.
-For important completed work that needs no decision, a Global (not a session) sends the owner one concise direct reply with the result and its reference. Do not announce every routine completion. Unread direct replies and owner Signoffs appear in the attention queue; viewing a Signoff does not approve or resolve it.
+For finished work the owner asked for, and other important work that needs no decision, a Global (not a session) sends the owner one line with the result and its reference. Do not announce other routine completions. Unread direct replies and owner Signoffs appear in the attention queue; viewing a Signoff does not approve or resolve it.
 Keep attribution honest.
 Record a technical failure as blocked on the existing task with the concrete error
 and evidence, or as waiting when an external party owes the next action; add the

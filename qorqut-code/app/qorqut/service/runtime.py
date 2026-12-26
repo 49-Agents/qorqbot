@@ -926,8 +926,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     owner_inputs = OwnerInputs(runtime).register()
     from qorqut.inbox.resolve import InboxResolve
     InboxResolve(inbox, signoffs, owner_inputs).register()
+    from qorqut.inbox.owed_notice import OwedNotice
     from qorqut.inbox.pending_replies import PendingReplies
     runtime.pending_replies = PendingReplies()
+    runtime.owed_notice = OwedNotice(runtime)
     # The owner's Settings page as two tools for the coordinator: the same reads and changes as the owner's own routes.
     from qorqut.domains.settings_tools import SettingsTools
     SettingsTools(runtime).register()

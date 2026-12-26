@@ -26,7 +26,7 @@ from qorqut_operations.application.plans import PlanBuilder, ref, schema, timest
 from qorqut_operations.contracts import DomainError, plain
 
 from qorqut.schedules.operations import register as register_schedules
-from qorqut.sessions import folder, store
+from qorqut.sessions import folder, left, store
 
 from . import access, inbox
 from .engine import needs, unfinished
@@ -331,14 +331,22 @@ class WorkflowRunOperations:
         # A step handed in for confirmation no longer waits: what told the coordinator of it is settled.
         inbox.settle_submissions(uow, run['id'], at=now)
         session = store.get(uow.connection, run['agent_id'])
+        over = {}
         if session is not None:
             if session['state'] in store.OPEN_STATES:
                 store.change(uow.connection, session['id'], state='ended', ended_at=now, end_reason='cancelled')
+                over = left.unattended(self.app, uow, session['manager_id'], session['id'])
+                if over and ctx.principal_id != session['manager_id']:
+                    # Its manager did not cancel this: he is told what the session leaves behind.
+                    inbox.tell(uow, inbox.CANCELLED, run['id'], f'Session "{session["title"]}" ({session["id"]}) ended with its '
+                               'cancelled workflow run and left "working" Tasks that nobody else is on.', session['manager_id'],
+                               actor_id=ctx.principal_id, visibility=over)
+                    over = {}
         elif run['state'] == 'running':
             inbox.tell(uow, inbox.CANCELLED, run['id'], f'Workflow run {run["id"]} ({run["workflow_ref"]}) was cancelled: '
                        f'{args.get("reason") or "no reason was given"}. Stop working on it.', run['agent_id'],
                        actor_id=ctx.principal_id)
-        return {'run': run_view(uow.repository(RUNS).get(run['id']))}
+        return {'run': run_view(uow.repository(RUNS).get(run['id'])), **over}
 
     # ----- finishing ----------------------------------------------------------------------------------------------------
 

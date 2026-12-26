@@ -24,7 +24,7 @@ from qorqut.composition.policy import (HOST_POLICY_RULES, SCHEDULES_DIRECT, SCHE
 SIGNOFF_NAMES = ("schedules_session_set", "schedules_script_set")
 RECIPIENT_NAMES = ("schedules_message_snooze", "schedules_message_dismiss")
 DIRECT_NAMES = (
-    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now",
+    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now", "schedules_tasks_set",
     "schedules_list", "schedules_get", "schedules_history", *RECIPIENT_NAMES,
     "schedules_script_stop", "schedules_script_costs", "schedules_preview",
 )

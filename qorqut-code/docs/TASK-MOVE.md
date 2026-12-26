@@ -42,6 +42,8 @@ again. A state that has become incompatible is `move_blocked` with readable `blo
 |---|---|
 | Tasks | same id; `project_id` changed; revision +1; selected roots become top-level (the old parent stays untouched, shown as `previous_parent_id`); archived and completed descendants move too |
 | thread messages, follows, tags, snooze wakes, completions | scope only; ids, bodies, authors, times and events unchanged; explicit follows and unfollows preserved |
+| promised results, card follow-ups | name a Task by its id alone, so they move with it unchanged (`promised_results`, `card_follow_ups`) |
+| Signoffs naming a Task, timelines | the card's source or report link and the timeline follow (`input_links`, `report_links`, `timeline_rows`); the card itself stays where it was raised |
 | relationships | edges internal to the move follow, and so do a moved Task's links to agents (assignments must remain valid in the destination); every other edge whose other end stays behind stays in the source scope as written, as history (`historical_relationships` counts them). From the record's side its moved Task end is read where the audited resolver says it is now; from the moved Task's side `relationships_list` and the Story's associated records add the links written during its earlier stays |
 | Task links stored on other Tasks | a `$task_links` entry on a Task outside the move that names a moved Task is retargeted to the destination (that Task's revision advances) |
 | typed fields | validated under the destination's configuration; a custom field the Task already holds, unchanged, is kept even when the destination does not define it (as on any edit of older data) |
@@ -68,6 +70,9 @@ Blockers are concrete incompatible data. They are listed in the preview and neve
 - `reviewed_relationship` (an assignment or dependency with immutable Context review decisions; any other reviewed edge
   stays behind as history), `assignee_unavailable` - a dependency or reference that could not be carried without changing
   its meaning;
+- `owed_result` - a Task that still owes a promised result, itself or below it, cannot leave its parent: move the topmost
+  parent the message names, which takes the family, or record the result or an owner waiver first. A closed or archived
+  Task that owes one is not moved either. A move is all or nothing;
 - `unsupported_binding` - an active binding this operation does not rebind: rows of any other table that reference
   `tasks` by foreign key and are not an extension receipt that follows its Task (`TASK_RECEIPTS`, for example Paper's
   `outreach_handoffs`, which moves with its Task), Overseer development bindings, pending or approved
@@ -114,6 +119,11 @@ Global is a real scope: a Global Task that moved to Project A and then to Projec
 is bounded, follows successive moves, never prefers history over a current exact-scope row and gives up on an ambiguous
 identity (a reused bare id) instead of guessing. An agent's MCP call that selects no project finds the Task where it is now
 ([Global tasks](GLOBAL-TASKS.md#finding-a-tasks-scope-from-its-id)); one that selects the old project still gets `record_moved`.
+
+A card answer may still be followed up on a Task that has moved away from the card's project, when the link is not new
+(`signoffs/task_links.py`): the answer already recorded the Task, or the card itself names it and `task_moves` shows that
+it left that project. As for any link into another scope, only the current Ordubashy may do it, with a current read
+permission. Any other card or Task is refused as before.
 
 ### Historical reference scope
 

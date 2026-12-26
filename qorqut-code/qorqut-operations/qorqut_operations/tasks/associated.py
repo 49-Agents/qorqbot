@@ -266,8 +266,8 @@ class TaskAssociatedRecords:
 
     @staticmethod
     def signoff_links(uow, project_id, task_ids):
-        """``(Signoff ID, Task ID, review scope)`` of the Signoffs raised from a Story Task (``signoff_source_links``) or
-        reporting on it (``signoff_report_tasks``).
+        """``(Signoff ID, Task ID, review scope)`` of the Signoffs raised from a Story Task (``signoff_source_links``), about
+        it (``signoff_about_tasks``) or reporting on it (``signoff_report_tasks``).
 
         A link names its Task wherever the Signoff is reviewed, and a relocation carries it along with the Task, so the
         Task's current scope finds it. A host without the Signoff domain has neither table."""
@@ -281,6 +281,12 @@ class TaskAssociatedRecords:
                 found.update(tuple(row) for row in uow.connection.execute(
                     f"SELECT l.signoff_id, l.{task}, s.review_project_id FROM {table} l JOIN signoffs s ON s.id=l.signoff_id "
                     f"WHERE {only}l.{scope} IS ? AND l.{task} IN ({_marks(chunk)})", [project_id, *chunk]))
+        if "signoff_about_tasks" in uow.database.assembly.tables:
+            # An about link names its Task by the id alone, and these ids are the ones of this scope's Tasks.
+            for chunk in _chunks(task_ids):
+                found.update(tuple(row) for row in uow.connection.execute(
+                    "SELECT l.signoff_id, l.task_id, s.review_project_id FROM signoff_about_tasks l "
+                    f"JOIN signoffs s ON s.id=l.signoff_id WHERE l.task_id IN ({_marks(chunk)})", chunk))
         return found
 
     @staticmethod

@@ -7,7 +7,6 @@ function preview(preview, effects, operation) {
   if (!f || !sgNonblank(f.get('from_address')) || !sgStringList(f.get('to')) || !f.get('to').length || typeof f.get('subject') !== 'string' || typeof f.get('body') !== 'string'
       || !optionalList('cc') || !optionalList('bcc') || (attachments != null && !(Array.isArray(attachments) && attachments.every(a => a && sgNonblank(a.filename))))) return sgUnavailable('email');
   const list = k => f.get(k) && f.get(k).length ? sgField(k === 'cc' ? 'Cc' : 'Bcc', esc(f.get(k).join(', '))) : '';
-  const fileLine = a => esc(a.filename);
   const named = prefix => effects.filter(e => e.startsWith(prefix)).map(e => e.slice(prefix.length));
   const sourceBody = effects.find(e => e.startsWith('Source body:\n')), sourceFiles = named('Source attachments: ')[0];
   const forward = sgNonblank(f.get('forward_message_id')) ? f.get('forward_message_id') : null;
@@ -17,7 +16,7 @@ function preview(preview, effects, operation) {
   return { ok: true, effects: effects.filter(effect => !/^(From|To|Cc|Bcc|Subject|Body|Attachments|Source body|Source attachments):|^(Reply|Forward) source message /.test(effect)), hiddenResources: ['gmail_account', 'jobs'], html: `<section class="sg-content sg-email" aria-label="Proposed email">`
     + sgField('From', esc(f.get('from_address'))) + sgField('To', esc(f.get('to').join(', '))) + list('cc') + list('bcc')
     + sgEmailTextHtml(f.get('subject'), f.get('body'))
-    + (attachments && attachments.length ? sgField('Attachments', `<ul class="sg-val-list">${attachments.map(a => `<li>${fileLine(a)}</li>`).join('')}</ul>`) : '')
+    + sgMailFiles('google', attachments)
     + (source ? `<div class="sg-email-source"><h4>${isForward ? 'Forwarded message' : 'Replying to'}</h4>`
       + (sourceBody != null ? `<span class="sg-content-label">Source body</span>${sgTextBlock(sourceBody.slice('Source body:\n'.length), 'Source message body')}` : '')
       + (sourceFiles ? sgField('Source attachments', esc(sourceFiles)) : '') + `</div>` : '') + `</section>` };

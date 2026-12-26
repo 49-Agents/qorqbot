@@ -9,6 +9,10 @@ it, while a recovering session or resume is the same conversation and keeps its 
 identified gets every level in full and nothing is recorded. Global has no timeline, so nothing of it is sent: not with a
 Task read and not in the start-up briefing.
 
+A status read carries the Task's own level alone and names the levels above that hold something; a receipt-only read
+carries none. A level counts as read only when its whole text stands in the answer that goes out: what is delivered inside
+``answering`` waits until ``record_answered`` is given that answer.
+
 A start text can hold the goal and decisions of Projects, but not their facts, progress or questions. What it told is a
 record of its own (``STARTED``) beside a whole level's: the first read of such a Project sends the rest and points to the
 start text for the goal and decisions, unless one of them was filed or removed since.
@@ -16,6 +20,8 @@ start text for the goal and decisions, unless one of them was filed or removed s
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 
 from qorqut_operations.application import Application
@@ -32,7 +38,39 @@ RETENTION = timedelta(days=30)
 # The ``project_id`` of a record that says "the start text held this Project's goal and decisions". A whole level's record
 # carries the Project's own id there.
 STARTED = "start"
+# Inside ``answering``: what was delivered and is not yet recorded, ``(agent, conversation, [(item, revision, text)])``.
+_WAITING: ContextVar[list | None] = ContextVar("timeline_waiting", default=None)
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def answering():
+    """What is delivered inside is not recorded yet but collected in the list yielded, for ``record_answered``."""
+    waiting = []
+    token = _WAITING.set(waiting)
+    try:
+        yield waiting
+    finally:
+        _WAITING.reset(token)
+
+
+def _waits(agent, conversation, item, revision):
+    """Whether an earlier call of the same batch already put this level into the answer."""
+    return any((who, where) == (agent, conversation) and any(row[:2] == (item, revision) for row in sent)
+               for who, where, sent in _WAITING.get() or ())
+
+
+def _timeline_texts(value):
+    """Every ``timeline`` text of an answer."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "timeline" and isinstance(item, str):
+                yield item
+            else:
+                yield from _timeline_texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _timeline_texts(item)
 
 
 class TimelineDelivery:
@@ -106,6 +144,8 @@ class TimelineDelivery:
         if row is not None and row["revision"] == revision:
             return (f'{timeline_state.heading(held, title)}: unchanged since {row["delivered_at"][11:16]}; '
                     "timeline_get reads it again"), None
+        if conversation and _waits(agent, conversation, item, revision):
+            return f"{timeline_state.heading(held, title)}: above in this answer", None
         if timeline_state.empty(held):
             # Everything filed here was removed: say so, or the conversation keeps believing what it was told before.
             return f"{timeline_state.heading(held, title)} — nothing holds now (revision {revision})", revision
@@ -128,7 +168,7 @@ class TimelineDelivery:
         now = timestamp()
         with self.database.transaction() as uow:
             Application.ensure_writes_open(uow)
-            for item, revision in sent:
+            for item, revision, *_ in sent:
                 uow.connection.execute(
                     "INSERT INTO timeline_deliveries(agent_id,conversation_id,item_type,item_id,project_id,revision,delivered_at) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(agent_id,conversation_id,item_type,item_id,project_id) "
@@ -141,8 +181,8 @@ class TimelineDelivery:
                                           for project, revision in projects.items()])
 
     def build(self, agent, conversation, task, *, ctx=None, news=False):
-        """``(lines, sent)``: the text of each level above and including ``task`` and the ``(item, revision)`` pairs sent in
-        full, which are what a record must hold. Reads only."""
+        """``(lines, sent)``: the text of each level above and including ``task`` and ``(item, revision, text)`` of each sent
+        in full, which is what a record must hold. Reads only."""
         return self.build_levels(agent, conversation, lambda uow: self.levels(task, uow), ctx=ctx, news=news)
 
     def build_levels(self, agent, conversation, levels, *, ctx=None, news=False):
@@ -153,20 +193,58 @@ class TimelineDelivery:
             for item, title in levels(uow):
                 text, revision = self.level(uow, agent, conversation, item, title, timeline=self.timeline, ctx=ctx)
                 if revision is not None:
-                    sent.append((item, revision))
+                    sent.append((item, revision, text))
                 elif news:
                     continue
                 lines.append(text)
         return lines, sent
 
     def deliver(self, agent, conversation, lines, sent):
-        """The chain text, recorded as sent. A record that cannot be written is logged and does not cost the agent the text:
-        the levels it holds in full are still true, and the next read sends them again."""
+        """The chain text. What it holds in full counts as read at once, or inside ``answering`` once the answer that goes
+        out holds it."""
+        waiting = _WAITING.get()
+        if waiting is None:
+            self._record_or_log(agent, conversation, sent)
+        elif conversation and sent:
+            waiting.append((agent, conversation, sent))
+        return "\n\n".join(lines)
+
+    def _record_or_log(self, agent, conversation, sent):
+        """A record that cannot be written is logged and does not cost the agent the text: the levels it holds in full are
+        still true, and the next read sends them again."""
         try:
             self.record(agent, conversation, sent)
         except Exception:
             logger.exception("Timeline delivery record failed for agent %s", agent)
-        return "\n\n".join(lines)
+
+    def record_answered(self, waiting, answer):
+        """Record what of ``waiting`` stands whole in ``answer``, the result as it goes out. A level that was cut or left
+        out of it stays unread, and the next read sends it again."""
+        texts = list(_timeline_texts(answer))
+        for agent, conversation, sent in waiting:
+            self._record_or_log(agent, conversation, [row for row in sent if any(row[2] in text for text in texts)])
+
+    def status_read(self, agent, conversation, task, ctx=None, news=False):
+        """``(text, above)`` for a status read. ``text`` is the Task's own level: ``None`` when nothing was ever filed on it
+        and, with ``news``, when this conversation holds it as it is. ``above`` is ``{"unseen": [...], "unchanged": [...]}``,
+        the headings of the levels above that hold something, without the empty lists."""
+        above = {"unseen": [], "unchanged": []}
+        with self.database.read() as uow:
+            *levels, own = self.levels(task, uow)
+            for item, title in levels:
+                if timeline_state.revision(uow.connection, item):
+                    unseen = self.level(uow, agent, conversation, item, title)[1] is not None
+                    above["unseen" if unseen else "unchanged"].append(timeline_state.heading({"item": item}, title))
+            filed = timeline_state.revision(uow.connection, own[0])
+        lines, sent = self.build_levels(agent, conversation, lambda uow: [own] if filed else [], ctx=ctx, news=news)
+        return (self.deliver(agent, conversation, lines, sent) if lines else None,
+                {key: names for key, names in above.items() if names})
+
+    def unseen(self, agent, conversation, task):
+        """Whether the Task's own level holds something this conversation has not been sent. Records nothing."""
+        with self.database.read() as uow:
+            item, title = self.levels(task, uow)[-1]
+            return self.level(uow, agent, conversation, item, title)[1] is not None
 
     def chain(self, agent, conversation, task, ctx=None, news=False):
         """The text of the levels above and including ``task`` (a Task read's ``{id, project_id, parent_id, title}``); for a
