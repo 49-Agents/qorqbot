@@ -12,10 +12,12 @@ from unittest import mock
 from uuid import uuid4
 
 from qorqut.agentic import text
-from qorqut.agents import role_workflow
+from qorqut.agents import context, role_workflow
 from qorqut.bootstrap import preparation
 from qorqut.catalog.packages import content_hash
+from qorqut.instance_paths import InstancePaths
 from qorqut_agentic.behavior import instructions as policy
+from qorqut_agentic.behavior import sources as instruction_sources
 from qorqut_agentic.behavior import workspace
 from qorqut_operations.contracts import DomainError
 
@@ -158,6 +160,99 @@ class StartFile(PreparationFixture):
         self.assertIn("\n@AGENTS.md\n", claude)
         for part in ("work loop", "Inbox", "inbox"):
             self.assertNotIn(part, claude)
+
+    def test_only_a_claude_session_is_left_to_find_the_code_paths_in_its_working_directories(self):
+        self.resolver.paths = InstancePaths(self.root, {})
+        self.connection.execute("INSERT INTO projects VALUES ('p1','alpha',NULL)")
+        code = self.root / "operations" / "projects" / "alpha" / "code"
+        code.mkdir(parents=True)
+        self.coordinator = str(uuid4())
+        listed = self.instructions.render("workspace-code-roots")
+        short = self.instructions.render("workspace-code-roots-listed")
+        for role, runtime, printed in (("session", "claude-code", False), ("session", "codex", True),
+                                       ("worker", "claude-code", True)):
+            with self.subTest(role=role, runtime=runtime):
+                self.data["role"], self.data["runtime"] = {"id": role}, runtime
+                files = preparation.build_projection(self.resolver, self.config, registration_id="reg-1",
+                                                     endpoint="http://127.0.0.1:1096", interpreter=sys.executable).files
+                agents = files["AGENTS.md"].decode()
+                granted = json.loads(files[".claude/settings.local.json"])["permissions"]["additionalDirectories"]
+                self.assertEqual(granted, [str(code)])
+                self.assertEqual(agents.count(f"- `{code}`"), int(printed))
+                self.assertEqual(agents.count(str(code)), int(printed))
+                self.assertIn(listed if printed else short, agents)
+                self.assertIn("\n\nProject code workspaces", agents)
+
+    def projects_with_descriptions(self):
+        """Three projects, one below another, and a context that holds their whole directory."""
+        view = self.resolver.require_agentic_view()
+        view.resource = lambda source, path, symbol=None: {
+            "encoding": "utf-8", "content": instruction_sources.seed_bytes(source, path).decode()}
+        self.resolver.paths = InstancePaths(self.root, {})
+        for column in ("name", "parent_id", "config_json"):
+            self.connection.execute(f"ALTER TABLE projects ADD COLUMN {column}")
+        self.connection.execute("CREATE TABLE tasks (id TEXT, project_id TEXT)")
+        rows = []
+        for identity, parent in (("p-shop", None), ("p-stall", "p-shop"), ("p-blog", None)):
+            row = {"id": identity, "slug": identity[2:], "name": identity[2:].title(), "parent_id": parent,
+                   "config_json": json.dumps({"one_liner": f"What {identity} is for.", "aliases": [f"the {identity}"]})}
+            self.connection.execute("INSERT INTO projects (id,slug,name,parent_id,config_json) VALUES (?,?,?,?,?)",
+                                    tuple(row.values()))
+            rows.append(row)
+        complete = context.project_directory(rows, agentic_view=view)
+        self.data["mandatory_context"] = {"rendered": "", "instructions": RULES,
+                                          "context": f"{FACTS}\n\n## Projects\n{complete}\n\n## Context Home\nGraph."}
+        return complete
+
+    def prepared(self, role="session", **values):
+        self.data["role"] = {"id": role}
+        return preparation.build_projection(self.resolver, self.config, registration_id="reg-1",
+                                            endpoint="http://127.0.0.1:1096", interpreter=sys.executable, **values)
+
+    def task(self, identity, project):
+        self.connection.execute("INSERT INTO tasks VALUES (?,?)", (identity, project))
+        return identity
+
+    def test_a_session_reads_the_descriptions_of_its_tasks_projects_and_the_rest_in_projects_md(self):
+        complete = self.projects_with_descriptions()
+        self.connection.execute("INSERT INTO sessions VALUES (?,?)",
+                                (AGENT, json.dumps([self.task("t1", "p-stall")])))
+        session = self.prepared()
+        agents = session.files["AGENTS.md"].decode()
+        for identity in ("p-shop", "p-stall", "p-blog"):
+            self.assertIn(f"({identity}).", agents)
+            self.assertIn(f"the {identity}", agents)
+        self.assertEqual([agents.count(f"What {name} is for.") for name in ("p-shop", "p-stall", "p-blog")], [1, 1, 0])
+        self.assertIn(self.instructions.render("workspace-project-index").strip(), agents)
+        self.assertEqual(session.files["PROJECTS.md"].decode(), complete + "\n")
+        self.assertIn("PROJECTS.md)", " ".join(json.loads(
+            session.files[".claude/settings.local.json"])["permissions"]["deny"]))
+        # The choice is recorded and kept, so a Task moved later does not change the start file.
+        self.assertEqual(session.metadata["described_projects"], ["p-shop", "p-stall"])
+        self.connection.execute("UPDATE tasks SET project_id='p-blog'")
+        again = self.prepared(described_projects=session.metadata["described_projects"])
+        self.assertEqual((again.files["AGENTS.md"], again.files["PROJECTS.md"]),
+                         (session.files["AGENTS.md"], session.files["PROJECTS.md"]))
+        # Every other role keeps the whole directory, without the line and the file.
+        other = self.prepared(role="worker")
+        self.assertIn(complete, other.files["AGENTS.md"].decode())
+        self.assertNotIn("PROJECTS.md", other.files)
+        self.assertNotIn("PROJECTS.md", other.files["AGENTS.md"].decode())
+        self.assertNotIn("described_projects", other.metadata)
+
+    def test_a_session_whose_projects_are_not_known_keeps_every_description(self):
+        complete = self.projects_with_descriptions()
+        of_shop, without, archived = self.task("t1", "p-shop"), self.task("t2", None), self.task("t3", "p-old")
+        self.connection.execute("INSERT INTO projects (id,slug,name,archived_at) VALUES ('p-old','old','Old','2026-01-01')")
+        for name, tasks in (("no Task", []), ("a Task without a project", [of_shop, without]),
+                            ("a Task that is gone", [of_shop, "gone"]), ("a Task of an archived project", [archived])):
+            with self.subTest(name):
+                self.connection.execute("DELETE FROM sessions")
+                self.connection.execute("INSERT INTO sessions VALUES (?,?)", (AGENT, json.dumps(tasks)))
+                projection = self.prepared()
+                self.assertIn(complete, projection.files["AGENTS.md"].decode())
+                self.assertNotIn("PROJECTS.md", projection.files)
+                self.assertEqual(projection.metadata["described_projects"], [])
 
     def test_the_work_loop_for_ordubashy_leaves_out_what_is_addressed_to_the_other_agents(self):
         self.real_work_loop()

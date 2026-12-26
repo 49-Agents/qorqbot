@@ -13,10 +13,12 @@ from qorqut.native_chat.contracts import InputRequest, InputResult, TYPE_NUDGE
 from qorqut.native_chat import nudges
 from qorqut.native_chat.nudges import HostVisibility, NudgeBackend
 from qorqut.native_chat.projection import marker_text
+from qorqut.sessions import store as session_store
+from qorqut.sessions.service import Sessions
 from qorqut.trace.transcripts import classify_input
 from qorqut.transport import mcp
 from qorqut_agentic.behavior.seeds import runtime_defaults
-from qorqut_operations.contracts import Principal
+from qorqut_operations.contracts import Principal, new_id
 from qorqut_operations.inbox_nudges import Binding, InboxNudges, Reservation, state as nudge_state
 
 import test_inbox_signoff_notes as notes
@@ -80,6 +82,48 @@ class InboxNoticeRowsTests(unittest.TestCase):
         with patch.object(type(transport.server), 'request_context', new_callable=PropertyMock, return_value=request):
             return asyncio.run(transport._single_result('inbox_list', {'scope': 'global'},
                 NS(principal=Principal(self.worker.principal_id, 'agent'))))['data']['items']
+
+    def helper(self):
+        """A session of the notified agent."""
+        row = {'id': self.agent('session').principal_id, 'title': 'Find venues', 'manager_id': self.worker.principal_id}
+        with self.db.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,toolkits_json,client,model,"
+                "folder,created_at) VALUES(?,'general',?,?,'waiting','[]','{}','[]','claude','sonnet','folder',?)",
+                (row['id'], row['title'], row['manager_id'], '2026-01-01T00:00:00Z'))
+        return row
+
+    def report(self, helper, text):
+        """As ``Sessions.deliver`` writes a report: the message to the manager and the update under one id."""
+        with self.db.transaction() as uow:
+            Sessions.deliver(NS(now=lambda: '2026-01-01T00:00:00Z'), uow, helper, 'question', text)
+
+    def test_a_session_report_does_not_show_its_opening_twice(self):
+        helper = self.helper()
+        self.report(helper, 'Two venues fit the date and the budget. ' * 12)
+        self.report(helper, 'Which of the two should I book?')
+        with self.db.transaction() as uow:      # an ordinary message with the very words of a report
+            body = uow.connection.execute('SELECT body FROM agent_messages ORDER BY event_id LIMIT 1').fetchone()[0]
+            session_store.direct_message(uow.connection, new_id(), helper['id'], self.worker.principal_id, body,
+                                         '2026-01-01T00:00:00Z')
+        self.notice()
+        shown, whole = self.rows(self.typed[0]), self.listed(SECOND)
+        self.assertEqual(['summary' in row for row in shown], [False, False, True])
+        # Nothing else differs from what inbox_list answers, and that answer still has the summary.
+        for row, full in zip(shown, whole):
+            self.assertEqual({**row, 'summary': full['summary']}, full)
+            self.assertTrue(row['message']['body'].startswith(full['summary']))
+        self.assertIn('body_cut', shown[0]['message'])
+        self.assertTrue(all('unchanged_since' in row for row in self.listed()))
+
+    def test_a_summary_that_differs_by_one_character_from_the_opening_stays(self):
+        self.report(self.helper(), 'Which of the two should I book?')
+        with self.db.transaction() as uow:
+            uow.connection.execute('DROP TRIGGER inbox_events_immutable_update')    # no service writes such an event
+            uow.connection.execute("UPDATE inbox_events SET summary=substr(summary,1,length(summary)-1)||'!'")
+        self.notice()
+        row = self.rows(self.typed[0])[0]
+        self.assertEqual(row['summary'], row['message']['body'][:len(row['summary']) - 1] + '!')
 
     def test_the_notice_shows_what_inbox_list_gives_and_then_it_is_one_line_there(self):
         self.answered('one')

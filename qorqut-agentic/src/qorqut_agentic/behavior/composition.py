@@ -21,8 +21,10 @@ _GUIDANCE = {  # a text, and the operations that must all be available for it
 }
 
 
-def orientation_tail(available_operations):
+def orientation_tail(available_operations, *, session=False):
     briefing = ("project-briefing",) if "project_briefing" in available_operations else ()
+    if session:  # It asks only its manager, so one text stands for owner replies, owner Tasks and completion labels.
+        return ("owner-decisions", "trusted-handoffs", *briefing, "session-report")
     return ("completion-report", "thread-replies", "owner-decisions", "trusted-handoffs", *briefing, "capability-handoffs")
 
 

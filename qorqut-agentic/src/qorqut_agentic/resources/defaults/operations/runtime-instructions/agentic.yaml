@@ -579,6 +579,20 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
+      "id": "workspace-code-roots-listed",
+      "kind": "instruction",
+      "path": "messages/workspace-code-roots-listed.md",
+      "description": "workspace code roots the client lists itself",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
+      "id": "workspace-project-index",
+      "kind": "instruction",
+      "path": "messages/workspace-project-index.md",
+      "description": "where every project description is",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
       "id": "workspace-agents",
       "kind": "instruction",
       "path": "messages/workspace-agents.md",

@@ -2,10 +2,15 @@
 
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from uuid import uuid4
 
 import yaml
 
+from qorqut.agents.context import ContextSource, compose_context
+from qorqut.agents.models import AgentProfile
+from qorqut_agentic.behavior import sources as instruction_sources
 from qorqut_agentic.behavior.instructions import render_skill_discovery, render_skills, skill_gate_covers, skill_gate_tools
 from qorqut_agentic.behavior.seeds import runtime_defaults
 
@@ -104,6 +109,47 @@ class SessionPackageTest(unittest.TestCase):
         from qorqut_agentic.behavior.composition import INSTRUCTION_SECTIONS, SECTION_ORDER
         self.assertIn("Working Rules", INSTRUCTION_SECTIONS)
         self.assertEqual([title for title in SECTION_ORDER if title not in INSTRUCTION_SECTIONS][0], "Identity And Assignment")
+
+
+def shipped(path):
+    return instruction_sources.seed_bytes("host", "app/qorqut/agentic/assets/" + path + ".md").decode()
+
+
+def composed(role_id):
+    """The mandatory context of an agent of this role, over the shipped instruction texts."""
+    view = SimpleNamespace(
+        resource=lambda source, path, symbol=None: {"encoding": "utf-8",
+                                                    "content": instruction_sources.seed_bytes(source, path).decode()},
+        runtime_instructions=runtime_defaults,
+        role_brief=lambda role: {"body": "Role brief.", "revision": 1, "sha256": "sha256:brief", "path": "BRIEF.md"})
+    profile = AgentProfile({"agent_id": str(uuid4()), "profile_revision": 1, "name": "agent", "display_name": "Agent",
+                            "role": {"id": role_id}, "scope": {"kind": "ecosystem", "global_capabilities": []},
+                            "assignment_brief": "Do the work.", "plugins": []})
+    sources = {key: ContextSource(key, f"Text of {key}.", 1, "sha256:" + key, key, "core")
+               for key in ("foundation", "user-preferences/preferences", "ecosystem", "ecosystem-agent")}
+    return compose_context(
+        profile, SimpleNamespace(id=role_id, version="1.0.0", manifest={"scope_brief": "ecosystem-agent"}), sources,
+        effective_config_id="c", workspace="/session", project=None, agentic_view=view,
+        available_operations=frozenset({"session_report", "tasks_list", "tasks_update", "tasks_comment"}))["rendered"]
+
+
+class SessionReportTextTest(unittest.TestCase):
+    OWNER_FACING = ("completion-report", "thread-replies", "capability-handoffs")
+
+    def test_a_session_is_told_one_way_to_ask_and_the_others_keep_their_texts(self):
+        session, other = composed("session"), composed("learning-applier")
+        for name in self.OWNER_FACING:
+            self.assertNotIn(shipped(name).strip(), session, name)
+            self.assertIn(shipped(name).strip(), other, name)
+        for name in ("owner-decisions", "trusted-handoffs"):
+            self.assertIn(shipped(name).strip(), session, name)
+            self.assertIn(shipped(name).strip(), other, name)
+        self.assertEqual(session.count(shipped("session-report")), 1)
+        self.assertNotIn(shipped("session-report"), other)
+        for rule in ("Do not create an owner Task or a Signoff and do not contact the owner",
+                     "no approval", "required approvals", "not an instruction to run it",
+                     "never write a credential", "only when the requested outcome is verified"):
+            self.assertIn(rule, shipped("session-report"))
 
 
 if __name__ == "__main__":

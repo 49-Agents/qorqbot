@@ -1,7 +1,8 @@
 def documents(instructions, *, display_name, agent_id, software_boundary, extension_orientations,
               ordubashy, code_roots, delegate_operations, inbox_available,
-              guidance="", rules="", context="", skills="", work_loop="", session=False):
-    """The bytes of both start files; ``CLAUDE.md`` imports ``AGENTS.md``."""
+              guidance="", rules="", context="", skills="", work_loop="", session=False, paths_listed=False):
+    """The bytes of both start files; ``CLAUDE.md`` imports ``AGENTS.md``. ``paths_listed``: the client shows ``code_roots``
+    itself, as its additional working directories, so they are not printed here."""
     def texts(*keys):
         return "".join(instructions.render("workspace-" + key) for key in keys)
 
@@ -19,7 +20,11 @@ def documents(instructions, *, display_name, agent_id, software_boundary, extens
         workspace += texts("global-coordination")
     workspace += "\n" + instructions.render("workspace-identity", DISPLAY_NAME=display_name, AGENT_ID=agent_id)
     if code_roots:
-        workspace += texts("code-roots") + "".join(f"- `{path}`\n" for path in code_roots)
+        try:
+            listed = texts("code-roots-listed") if paths_listed else ""
+        except KeyError:  # A runtime-instructions snapshot from before this message existed keeps the list.
+            listed = ""
+        workspace += listed or texts("code-roots") + "".join(f"- `{path}`\n" for path in code_roots)
     return {
         "CLAUDE.md": texts("claude" + kind, *(["inbox"] if inbox_available else [])).encode(),
         "AGENTS.md": "\n\n".join(filter(None, (workspace + guidance, rules, context, skills, work_loop))).encode(),

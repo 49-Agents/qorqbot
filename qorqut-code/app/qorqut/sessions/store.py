@@ -109,6 +109,14 @@ def add_update(connection, *, update_id, session_id, kind, text, output=None, ev
                         event_id, at))
 
 
+def update_events(connection, events) -> list[int]:
+    """Those of the inbox ``events`` that announce a session update: ``deliver`` writes the message and the update under one
+    id and links the update to the message's event."""
+    return [row[0] for row in connection.execute(
+        "SELECT e.id FROM inbox_events e JOIN session_updates u ON u.id=e.source_id AND u.event_id=e.id "
+        "WHERE e.source_type='agent_messages' AND e.id IN (SELECT value FROM json_each(?))", (json.dumps(list(events)),))]
+
+
 def update_view(row):
     if row is None:
         return None

@@ -72,6 +72,7 @@ class Fixture(unittest.TestCase):
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("CREATE TABLE projects (id TEXT, slug TEXT, archived_at TEXT)")
         self.connection.execute("CREATE TABLE agent_profiles (agent_id TEXT)")
+        self.connection.execute("CREATE TABLE sessions (id TEXT, task_ids_json TEXT)")
 
         @contextmanager
         def read():

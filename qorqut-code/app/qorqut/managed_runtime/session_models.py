@@ -16,7 +16,11 @@ from .clients import CLIENTS, CODEX, runtime_client
 LOG = logging.getLogger(__name__)
 PICTURE_HOOK = Path(__file__).with_name("text_only_hook.py")
 MIN_CONTEXT_TOKENS = 100_000
-_FIELDS = {"name", "client", "model", "command", "home", "pictures", "web_search", "context_tokens", "note"}
+# The fields of an entry. model: the id the client is given (default: the name). command and home: a wrapper's program and
+# client home. pictures and web_search: false when the model has neither. context_tokens: what it holds. note: one line for
+# the manager. tool_search: false when its client cannot load tool forms later, so a session is sent them at its start
+# (the common ones whole, the rest by name: ``transport/mcp.py``).
+_FIELDS = {"name", "client", "model", "command", "home", "pictures", "web_search", "context_tokens", "note", "tool_search"}
 
 
 def path(instance) -> Path:
@@ -48,8 +52,8 @@ def _entry(source, taken) -> dict:
              "A session model command must be an executable file")
     _require("home" not in source or isinstance(home, str) and os.path.isabs(home) and "\0" not in home,
              "A session model home must be an absolute path")
-    _require(all(isinstance(source.get(key, True), bool) for key in ("pictures", "web_search")),
-             "pictures and web_search of a session model are true or false")
+    _require(all(isinstance(source.get(key, True), bool) for key in ("pictures", "web_search", "tool_search")),
+             "pictures, web_search and tool_search of a session model are true or false")
     _require(type(tokens) is int and tokens >= MIN_CONTEXT_TOKENS,
              f"context_tokens of a session model is a number of at least {MIN_CONTEXT_TOKENS}")
     _require(isinstance(note, str) and note.strip() and len(note) <= 200 and note.isprintable(),
@@ -185,7 +189,8 @@ def limited_arguments(client, entry, args) -> list:
 
 def _fixed(entry):
     """What a running client was started with and cannot change."""
-    return [entry["client"], *map(entry.get, ("command", "home")), *(entry.get(key, True) for key in ("pictures", "web_search"))]
+    return [entry["client"], *map(entry.get, ("command", "home")),
+            *(entry.get(key, True) for key in ("pictures", "web_search", "tool_search"))]
 
 
 def change(host_client, old, new, effort=None) -> bool:

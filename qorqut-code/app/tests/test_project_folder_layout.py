@@ -158,7 +158,7 @@ class PreparationLeavesCodeAlone(PreparationFixture):
         self.resolver.profile = lambda principal, connection=None: (SimpleNamespace(revision=1), {})
         self.resolver.locks = SimpleNamespace(recovery=self.root / "recovery.lock")
         principal = SimpleNamespace(id="agent-1")
-        with (mock.patch.object(preparation, "build_projection", return_value=projection),
+        with (mock.patch.object(preparation, "build_projection", return_value=projection) as built,
               mock.patch.object(preparation, "SUPPORTED_GLOBAL_ROLES", {"worker"}),
               mock.patch.object(preparation, "preparation_lock", lambda paths, principal_id: contextmanager(lambda: (yield))()),
               mock.patch("qorqut_operations.storage.admission.InstallationRecoveryLock",
@@ -188,6 +188,9 @@ class PreparationLeavesCodeAlone(PreparationFixture):
             preparation._prepare_agent_locked(self.resolver, principal, endpoint="http://127.0.0.1:1096",
                                               versions={"claude-code": "2.1.0"}, interpreter=sys.executable)
         self.assertEqual((self.workspace / "AGENTS.md").read_bytes(), projection.files["AGENTS.md"])
+        # The first preparation chooses which projects a session's start file describes; a later one keeps the recorded
+        # choice, and a registration from before the choice keeps every description.
+        self.assertEqual([call.kwargs["described_projects"] for call in built.call_args_list], [None, []])
         self.assertEqual([path.exists() for path in retired], [False, False, False, False])
         # The role skill an earlier preparation installed is gone, file by file; a file an owner put beside it stays.
         self.assertEqual([path.exists() for path in old_skills], [False, False])

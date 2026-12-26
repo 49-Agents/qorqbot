@@ -792,6 +792,24 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
+      "id": "workspace-code-roots-listed",
+      "path": "messages/workspace-code-roots-listed.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared native agent",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
+      "id": "workspace-project-index",
+      "path": "messages/workspace-project-index.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared native agent",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
       "id": "workspace-agents",
       "path": "messages/workspace-agents.md",
       "parameters": [],

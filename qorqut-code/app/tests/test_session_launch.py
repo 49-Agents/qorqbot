@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock
 
 from qorqut.managed_runtime import session_models, session_timing
 from qorqut_operations.contracts import DomainError
@@ -105,9 +106,17 @@ class LoaderTests(ModelListCase):
         limited = {"name": "text", "client": "claude", "model": "x", "pictures": False, "web_search": False,
                    "context_tokens": 200_000, "note": "For long plain work."}
         self.assertEqual(session_models.validate({"default": "text", "models": [limited]})["models"], [limited])
-        for bad in ({"pictures": "no"}, {"context_tokens": 5}, {"context_tokens": True}, {"note": "two\nlines"}):
+        for bad in ({"pictures": "no"}, {"context_tokens": 5}, {"context_tokens": True}, {"note": "two\nlines"},
+                    {"tool_search": "no"}):
             with self.subTest(bad), self.assertRaises(DomainError):
                 session_models.validate({"default": "text", "models": [{**limited, **bad}]})
+        # How the tool forms reach the client is not a limit of the work, and the client takes it at its start.
+        plain = {"name": "text", "client": "claude", "model": "x"}
+        self.assertEqual(session_models.limits({**plain, "tool_search": False}), [])
+        host = Mock()
+        host.close.return_value = {"status": "ok"}
+        self.assertFalse(session_models.change(host, plain, {**plain, "name": "wrapped", "tool_search": False}))
+        host.command.assert_not_called()
 
 
 class SessionLaunchTests(ManagerFixture, ModelListCase):

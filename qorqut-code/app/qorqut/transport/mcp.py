@@ -21,12 +21,15 @@ from mcp.shared.exceptions import McpError
 from starlette.requests import Request
 
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
+from qorqut.agents.roles import SESSION_ROLE, stored_role
 from qorqut.browser.operations import AGENT_BROWSER_MANAGE, BROWSER_OPERATION, WEBSITE_SIGN_IN
 from qorqut.composition import public_ids as public_names
 from qorqut.domains.timeline_delivery import answering
 from qorqut.errors import domain_error_from_agentic
+from qorqut.managed_runtime import session_models
 from qorqut.native_chat.references import MAX_MESSAGE_CHARS, InputError, normalize
 from qorqut.native_chat.user_input import NAME as SHOW_OPERATION
+from qorqut.sessions import store as session_store
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application.batches import NAME as BATCH_NAME
@@ -57,6 +60,18 @@ CARD_AND_LINK_OPERATIONS = (CARD_OPERATION, "signoffs_source_link")
 # filing then needs no request to load it first. Any other agent would carry the description for nothing.
 HANDOFF = "compaction_handoff_file"
 ALWAYS_LOADED = {"anthropic/alwaysLoad": True}
+# A session whose client cannot load tool forms later (``tool_search`` false in its model entry) is sent these whole, and what
+# a skill gates or the owner approves. The rest it may use is named at the end of DESCRIBE's description and run in a batch.
+LISTED_IN_FULL = frozenset("""session_report compaction_handoff_file compaction_handoff_get public_act_check
+    agent_context_get agent_config_get operations_batch operations_describe browser_turn tables_list tables_get
+    tables_rows_list tables_rows_write tasks_get tasks_list tasks_notes_list tasks_comment personal_get
+    inbox_list inbox_acknowledge""".split())
+DESCRIBE = "operations_describe"
+CLIENT_DESCRIPTION_LIMIT = 4096  # Claude Code cuts a longer tool description, which would lose names
+NAMED_ONLY = (" More operations you may use. They are not in your tool list, so calling one directly fails: read its form with "
+              "this tool, then run it as one entry in operations_batch, also when an instruction says to call it. The same "
+              "permissions and approvals apply. Table rows are read with tables_rows_list and "
+              "changed with tables_rows_write. Names: ")
 # How many cards whose chat line is taken are remembered (``_takes_line``).
 LINES_KEPT = 1000
 
@@ -711,6 +726,7 @@ class MCPTransport:
                 definitions = self._definitions if generation is not None and generation == self._generation else {}
             # None when it cannot be told: the relay parameter stays listed and the forms stay whole.
             coordinator, tools = self._may_relay(actor), []
+            short, by_name = coordinator is False and self._sends_short_list(actor, inventory), set()
             cards = any(row["available"] and row["canonical_operation"] == SHOW_OPERATION for row in inventory)
             for row in inventory:
                 if not row["available"]:
@@ -725,7 +741,35 @@ class MCPTransport:
                     if key not in definitions:
                         definitions[key] = self._definition(registry, descriptor, instructions, *key)
                     tools.append(definitions[key].model_copy(deep=True))
+                    if short and not (skill or asks_owner or descriptor.name in LISTED_IN_FULL):
+                        by_name.add(name)
+            return self._name_only(tools, by_name) if by_name else tools
+
+    def _sends_short_list(self, actor, inventory) -> bool:
+        """Whether the caller is a session whose model entry says ``tool_search`` false and who may use both tools that
+        reach a form it is not sent. False when that cannot be told."""
+        usable = {row["canonical_operation"] for row in inventory
+                  if row["available"] and row.get("effective_mode") == "allow"}
+        if not self._for_agent() or not {DESCRIBE, BATCH_NAME} <= usable:
+            return False
+        try:
+            with self.runtime.database.read() as uow:
+                if stored_role(uow.connection, actor.principal.id) != SESSION_ROLE:
+                    return False
+                row = session_store.get(uow.connection, actor.principal.id)
+            return session_models.entry_for_row(self.runtime.paths, row).get("tool_search") is False
+        except Exception:  # noqa: BLE001 - it cannot be told: every form is listed
+            return False
+
+    @staticmethod
+    def _name_only(tools, names):
+        """``tools`` with those in ``names`` only named; every form when the client would cut the text that names them."""
+        describe = next(tool for tool in tools if tool.name == DESCRIBE)
+        text = describe.description + NAMED_ONLY + " ".join(sorted(names))
+        if len(text) > CLIENT_DESCRIPTION_LIMIT:
             return tools
+        describe.description = text
+        return [tool for tool in tools if tool.name not in names]
 
     @staticmethod
     def _definition(registry, descriptor, instructions, name, skill, coordinator, asks_owner, cards):
