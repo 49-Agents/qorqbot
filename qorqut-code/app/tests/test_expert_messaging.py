@@ -16,7 +16,7 @@ from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.composition.policy import HOST_POLICY_RULES, resolve_operation_policy
 from qorqut.expert_agents import classes, credentials, found as found_module, hook, identity
 from qorqut.expert_agents import runtime as runtime_module
-from qorqut.expert_agents.messages import ExpertMessages, send_expert_message
+from qorqut.expert_agents.messages import ExpertMessages
 from qorqut.expert_agents.store import SessionStore
 from qorqut.inbox.messages import Messages
 from qorqut.transport.auth import human_global_capabilities
@@ -412,14 +412,6 @@ class ExpertMessaging(unittest.TestCase):
         self.assertEqual(
             self.launcher.hosts[grouped['uuid']].client().sent,
             [('From Ordubashy:\n\nClause 4', frozen_uuid, True)],
-        )
-
-        # Shared helper supports Owner prefix too.
-        owner_uuid = new_id()
-        send_expert_message(self.expert_runtime, grouped['id'], 'Owner', 'Direct owner reply', owner_uuid)
-        self.assertEqual(
-            self.launcher.hosts[grouped['uuid']].client().sent[-1],
-            ('From Owner:\n\nDirect owner reply', owner_uuid, True),
         )
 
 

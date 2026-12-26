@@ -4,17 +4,15 @@
 // becomes a distinct placeholder that carries only what the endpoint DTO itself states.
 const GLOBAL_CONTEXT_GRAPH_PAGE_SIZES = Object.freeze([4, 8, 12]);
 
-function contextPublishedGraphModel(homeNodes, totals = null) {
+function contextPublishedGraphModel(homeNodes) {
   const nodes = Array.isArray(homeNodes) ? homeNodes : [];
   const clip = (text, size) => { const value = String(text || ""); return value.length > size ? value.slice(0, size - 1).trimEnd() + "…" : value; };
-  const canonical = [], byId = new Map(), byRef = new Map();
-  const add = node => { canonical.push(node); byId.set(node.id, node); byRef.set(node.item.ref, node); return node; };
+  const canonical = [], byId = new Map();
+  const add = node => { canonical.push(node); byId.set(node.id, node); };
   nodes.forEach(dto => {
     if (!dto || typeof dto.ref !== "string" || byId.has(dto.ref)) return;
-    add({ id: dto.ref, kind: "node", label: clip(dto.summary, 60) || "Item", tip: String(dto.summary || ""), color: "#849a75",
-      displayRole: "knowledge", displayReason: "",
-      item: { type: "node", id: dto.ref, ref: dto.ref, kind: "node", summary: String(dto.summary || ""), attributes: dto.attributes || {},
-        truncated: dto.truncated === true, relationshipCount: dto.relationship_count, relationshipsTruncated: dto.relationships_truncated === true } });
+    add({ id: dto.ref, kind: "node", label: clip(dto.summary, 60) || "Item",
+      item: { ref: dto.ref, summary: String(dto.summary || ""), attributes: dto.attributes || {}, relationshipCount: dto.relationship_count, relationshipsTruncated: dto.relationships_truncated === true } });
   });
   const edges = new Map();
   nodes.forEach(dto => (Array.isArray(dto?.relationships) ? dto.relationships : []).forEach(edge => {
@@ -22,26 +20,21 @@ function contextPublishedGraphModel(homeNodes, totals = null) {
   }));
   const placeholder = endpoint => {
     if (byId.has(endpoint.ref)) return;
-    add({ id: endpoint.ref, kind: "endpoint", label: endpoint.summary == null || endpoint.summary === "" ? "Item" : clip(endpoint.summary, 60), tip: String(endpoint.summary || ""),
-      color: "#aaaaaa", displayRole: "knowledge", displayReason: "",
-      item: { type: "endpoint", id: endpoint.ref, ref: endpoint.ref, kind: "node", placeholder: true, summary: endpoint.summary == null ? "" : String(endpoint.summary),
-        truncated: endpoint.truncated === true, attributes: {} } });
+    add({ id: endpoint.ref, kind: "endpoint", label: endpoint.summary == null || endpoint.summary === "" ? "Item" : clip(endpoint.summary, 60),
+      item: { ref: endpoint.ref, placeholder: true, summary: endpoint.summary == null ? "" : String(endpoint.summary), attributes: {} } });
   };
   edges.forEach(edge => { placeholder(edge.from); placeholder(edge.to); });
-  const objects = canonical.slice();
+  const knowledge = canonical.slice(), knowledgeIds = new Set(byId.keys());
   const relationships = [];
   const incident = new Map(canonical.map(node => [node.id, []]));
   const membership = [];
-  const relationshipEndpoints = new Map(), neighborSets = new Map(objects.map(node => [node.id, new Set()]));
+  const neighborSets = new Map(knowledge.map(node => [node.id, new Set()]));
   edges.forEach(edge => {
     const selfLoop = edge.from.ref === edge.to.ref;
     const refs = selfLoop ? [edge.from.ref] : [edge.from.ref, edge.to.ref];
-    const node = { id: edge.ref, kind: "relationship", label: clip(edge.summary, 60) || "Relationship", tip: String(edge.summary || ""), color: "#b69861",
-      displayRole: "relationship", displayReason: "", defaultCanvas: true, bookkeeping: false, selfLoop,
-      item: { type: "relationship", id: edge.ref, ref: edge.ref, kind: "edge", summary: String(edge.summary || ""), attributes: edge.attributes || {},
-        truncated: edge.truncated === true, endpoints: refs, from: edge.from.ref, to: edge.to.ref, unavailableEndpointCount: 0, malformedEndpointCount: 0 } };
+    const node = { id: edge.ref, kind: "relationship", label: clip(edge.summary, 60) || "Relationship", selfLoop,
+      item: { ref: edge.ref, summary: String(edge.summary || ""), attributes: edge.attributes || {}, endpoints: refs } };
     add(node); relationships.push(node);
-    relationshipEndpoints.set(node.id, refs.slice());
     refs.forEach((ref, index) => {
       incident.get(ref).push(node.id);
       membership.push({ id: `endpoint:${edge.ref}:${index}`, source: node.id, target: ref, kind: "endpoint", role: "endpoint", membership: true });
@@ -49,12 +42,6 @@ function contextPublishedGraphModel(homeNodes, totals = null) {
     if (!selfLoop) { neighborSets.get(refs[0]).add(refs[1]); neighborSets.get(refs[1]).add(refs[0]); }
   });
   incident.forEach(list => list.sort((a, b) => a.localeCompare(b)));
-  const knowledge = objects, knowledgeIds = new Set(knowledge.map(node => node.id));
-  const graph = {
-    rootId: null, nodes: canonical.slice(), edges: membership,
-    counts: { objects: knowledge.length, relationships: relationships.length, endpointLinks: membership.length, eligibleRelationships: relationships.length,
-      storedObjects: knowledge.length, storedRelationships: relationships.length, storedEndpointLinks: membership.length, storedRecords: canonical.length }
-  };
   const byLabel = new Map();
   canonical.forEach(node => {
     const key = String(node.label || "").trim().toLocaleLowerCase();
@@ -105,24 +92,15 @@ function contextPublishedGraphModel(homeNodes, totals = null) {
     state.pages[ownerId] = Math.max(0, Math.min(Math.floor(start / info.pageSize) * info.pageSize, max));
   };
   const reveal = (state, id, shownKinds = null) => {
-    const node = byId.get(id);
-    if (!node) return false;
-    let targets = [];
-    if (node.kind === "relationship") targets = node.item.endpoints.map(ref => byRef.get(ref)).filter(endpoint => endpoint && knowledgeIds.has(endpoint.id));
-    else if (knowledgeIds.has(id)) targets = [node];
+    const targets = byId.get(id)?.item.endpoints || [id];
     for (const ownerId of state.expanded) {
-      const info = page(state, ownerId, shownKinds), list = neighbors(ownerId, shownKinds);
-      const target = targets.find(item => list.some(candidate => candidate.id === item.id));
-      if (target) { const index = list.findIndex(item => item.id === target.id); setPage(state, ownerId, index, shownKinds); state.pageOwner = ownerId; return true; }
-      if (info.total && info.items.some(item => targets.some(targetNode => targetNode.id === item.id))) { state.pageOwner = ownerId; return true; }
+      const list = neighbors(ownerId, shownKinds).map(node => node.id), target = targets.find(item => list.includes(item));
+      if (target) { setPage(state, ownerId, list.indexOf(target), shownKinds); state.pageOwner = ownerId; return; }
     }
-    return false;
   };
   const setCapacity = (state, nextSize, selectedId = null, shownKinds = null) => {
-    if (!GLOBAL_CONTEXT_GRAPH_PAGE_SIZES.includes(nextSize) || nextSize === state.pageSize) return false;
-    const selectedNode = byId.get(selectedId || state.selectedId), selectedRefs = selectedNode?.kind === "relationship"
-      ? selectedNode.item.endpoints.map(ref => byRef.get(ref)?.id).filter(Boolean)
-      : selectedNode && knowledgeIds.has(selectedNode.id) ? [selectedNode.id] : [];
+    if (nextSize === state.pageSize) return;
+    const selectedNode = byId.get(selectedId || state.selectedId), selectedRefs = selectedNode ? selectedNode.item.endpoints || [selectedNode.id] : [];
     const nextPages = { ...state.pages }, owners = new Set([...state.expanded, state.focusId, ...Object.keys(state.pages)]);
     owners.forEach(ownerId => {
       const list = neighbors(ownerId, shownKinds), oldPage = page(state, ownerId, shownKinds), oldAnchor = oldPage.items[0]?.id;
@@ -131,10 +109,9 @@ function contextPublishedGraphModel(homeNodes, totals = null) {
       const index = list.findIndex(node => node.id === anchor), max = Math.max(0, Math.floor((list.length - 1) / nextSize) * nextSize);
       nextPages[ownerId] = index < 0 ? 0 : Math.min(Math.floor(index / nextSize) * nextSize, max);
     });
-    state.pages = nextPages; state.pageSize = nextSize; return true;
+    state.pages = nextPages; state.pageSize = nextSize;
   };
-  const connecting = (objectIds, node) => (relationshipEndpoints.get(node.id) || []).filter(id => objectIds.has(id)).length >=
-    (node.selfLoop ? 1 : 2);
+  const connecting = (objectIds, node) => node.item.endpoints.every(id => objectIds.has(id));
   const visible = (state, { shownKinds = null, maxOrdinaryNodes = 48 } = {}) => {
     const owners = [...new Set([state.focusId, ...state.expanded].filter(id => knowledgeIds.has(id)))];
     if (owners.length > maxOrdinaryNodes) {
@@ -168,10 +145,7 @@ function contextPublishedGraphModel(homeNodes, totals = null) {
   const searchText = node => `${node.label || ""} ${node.item.summary || ""} ${node.item.ref} ${JSON.stringify(node.item.attributes || {})}`.toLocaleLowerCase();
   const loadedNodes = knowledge.filter(node => node.kind === "node").length;
   return {
-    canonical, graph, byId, byRef, objects, knowledge, relationships, searchNodes: canonical,
-    objectCount: objects.length, knowledgeCount: knowledge.length, relationshipCount: relationships.length,
-    loadedNodes, placeholderCount: knowledge.length - loadedNodes, totals,
-    neighborSets, relationshipEndpoints, incident, knowledgeIds, resultLabel, neighbors, page, setPage, reveal,
+    canonical, graph: { nodes: canonical, edges: membership }, byId, knowledge, loadedNodes, neighborSets, incident, knowledgeIds, resultLabel, neighbors, page, setPage, reveal,
     setCapacity, visible, setFocus, stateFrom, searchText
   };
 }

@@ -34,12 +34,3 @@ def table_files(table: ExportedTable) -> dict[str, bytes]:
 
 def manifest_file(export: HistoryExport) -> bytes:
     return export.manifest_bytes() + b"\n"
-
-
-def export_files(export: HistoryExport) -> dict[str, bytes]:
-    """``{tree path: bytes}`` for the rows of every table checked in this export and the coverage/schema manifest."""
-    files: dict[str, bytes] = {}
-    for table in export.tables.values():
-        files.update(table_files(table))
-    files[MANIFEST] = manifest_file(export)
-    return files

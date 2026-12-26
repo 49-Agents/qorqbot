@@ -12,14 +12,13 @@ from dataclasses import replace
 from datetime import date
 
 from qorqut_operations.application.plans import ref, timestamp
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, namespace_of
 from qorqut_operations.tags.catalog import labels_by_item
 from qorqut_operations.tables.crm_model import CUSTOM_TYPES
 from qorqut_operations.tables.operations import table_context
 from qorqut_operations.tasks.scope import task_context
 from qorqut_operations.tasks.types import attributes, custom_fields
 
-from .refs import namespace_of
 
 # Errors that mean "this caller cannot see that Task right now" (an archived Project is excluded from active work, so its
 # Tasks are unavailable like any other revoked source). Any other error is a real failure and propagates.
@@ -86,12 +85,6 @@ class RecordAccess:
             raise DomainError("policy_denied", "Reading Tasks in this scope is not permitted")
         return cache.contexts[project_id][0]
 
-    def table_scoped(self, ctx, project_id, uow):
-        """``(context, scope arguments)`` of a Table scope, as the Table operations would run there."""
-        if project_id is None:
-            return table_context(replace(ctx, project_id=None, review_project_id=None), {"scope": "global"}, uow), {"scope": "global"}
-        return ctx.select_project(project_id), {}
-
     def source_readable(self, ctx, project_id, table_id, uow, cache: ScopeCache):
         """Whether the caller may read this Table's discussion now: the Table and its thread, each for this exact Table.
 
@@ -99,7 +92,8 @@ class RecordAccess:
         key = (project_id, table_id)
         if key not in cache.threads:
             try:
-                scoped, _ = self.table_scoped(ctx, project_id, uow)
+                scoped = (ctx.select_project(project_id) if project_id is not None else
+                          table_context(replace(ctx, project_id=None, review_project_id=None), {"scope": "global"}, uow))
                 application = self.crm.application
                 allowed = all(application.authorize(scoped, application.registry.get(name), (), uow, namespace=namespace_of(project_id)
                                                     ).mode == "allow" for name in ("tables_get", "tables_thread_get"))
@@ -118,16 +112,16 @@ class RecordAccess:
     def resolve(self, ctx, reference, uow, builder=None):
         """The Task's normal public DTO under current Task read policy; pins its exact row on ``builder`` when preparing."""
         scoped, args, _ = self.authorize(ctx, reference["project_id"], reference["id"], uow)
-        row = self.row(reference["project_id"], reference["id"], uow)
-        if row is None:
-            raise DomainError("not_found", "Task does not exist in this scope")
-        if builder is not None:
-            builder.expect(task_resource(reference["project_id"], reference["id"]), row)
+        self.pinned(reference, uow, builder)
         return self.crm.tasks.read("tasks_get", scoped, {"task_id": reference["id"], **args}, uow)["task"]
 
     def require(self, ctx, reference, uow, builder=None):
         """Authorize and pin the Task without building its DTO; returns the raw row."""
         self.authorize(ctx, reference["project_id"], reference["id"], uow)
+        return self.pinned(reference, uow, builder)
+
+    def pinned(self, reference, uow, builder):
+        """The raw row of a Task already authorized, pinned on ``builder`` when preparing."""
         row = self.row(reference["project_id"], reference["id"], uow)
         if row is None:
             raise DomainError("not_found", "Task does not exist in this scope")

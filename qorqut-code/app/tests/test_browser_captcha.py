@@ -14,7 +14,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut.bootstrap import browser
-from qorqut.browser import captcha, captcha_solver, live, tab_reference
+from qorqut.browser import captcha, captcha_solver, control, idle_tabs, live, tab_reference
 from qorqut.browser.access import BrowserAccess
 from qorqut.browser.captcha import Frame
 from qorqut_system import locks, private_files
@@ -494,7 +494,7 @@ class TabTest(unittest.TestCase):
         socket.recv.side_effect = chatter
         with self.assertRaises(captcha.CdpError):
             captcha.Tab(socket, "SOURCE", clock=time.clock).call("Page.enable")
-        self.assertLessEqual(time.now, captcha.CALL_LIMIT + 1)
+        self.assertLessEqual(time.now, control.CALL_LIMIT + 1)
 
 
 class CommandTest(unittest.TestCase):
@@ -593,7 +593,7 @@ class CommandTest(unittest.TestCase):
         pages = [{"id": TAB, "title": "Mercury sign in", "url": "https://mercury.example/login"}]
         with mock.patch.object(live, "tabs", return_value=pages) as tabs:
             reply = json.loads(self.run_command(outcome, f"configured:{AGENT}")[1])
-        tabs.assert_called_once_with(captcha._port(self.target[0]))
+        tabs.assert_called_once_with(idle_tabs._port(self.target[0]))
         self.assertEqual((reply["title"], reply["url"], set(reply["reference"])), ("Mercury sign in", "https://mercury.example/login", {"type", "id"}))
         with mock.patch.object(live, "tabs", side_effect=DomainError("browser_not_ready", "stopped")):
             reply = json.loads(self.run_command(outcome, f"configured:{AGENT}")[1])

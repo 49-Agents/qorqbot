@@ -7,10 +7,8 @@
 }
 .split.global-agents.agsplit { grid-template-columns: 114px minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
 .split.global-agents.agsplit.pad-off { grid-template-columns: 114px minmax(0, 1fr) 0; }
-.split.global-agents.agsplit.nav-off { grid-template-columns: 0 minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
-.split.global-agents.agsplit.nav-off.pad-off { grid-template-columns: 0 minmax(0, 1fr) 0; }
 /* Agents share one navigation column; it is a compact icon strip, slightly wider where the screen has room.
-   The nav-off rules above still win (higher specificity), and narrower screens keep 114px. */
+   Narrower screens keep 114px. */
 @media (min-width: 1000px) {
   .split.global-agents.agsplit { grid-template-columns: 134px minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
   .split.global-agents.agsplit.pad-off { grid-template-columns: 134px minmax(0, 1fr) 0; }
@@ -19,10 +17,8 @@
    session and right-hand workspace with one centered state. Nothing is mounted
    behind it and no third/fourth column is reserved. */
 .split.global-agents.agsplit.overseer-gated { grid-template-columns: 114px minmax(0, 1fr); }
-.split.global-agents.agsplit.overseer-gated.nav-off { grid-template-columns: 0 minmax(0, 1fr); }
 @media (min-width: 1000px) {
   .split.global-agents.agsplit.overseer-gated { grid-template-columns: 134px minmax(0, 1fr); }
-  .split.global-agents.agsplit.overseer-gated.nav-off { grid-template-columns: 0 minmax(0, 1fr); }
 }
 .overseer-gated > .global-agent-session,
 .overseer-gated > .agent-pane-divider,
@@ -76,26 +72,9 @@
      pre-divider three-column behavior for both agent layouts. */
   .split.agsplit { grid-template-columns: 228px minmax(0, var(--ag-chat-fr)) minmax(0, var(--ag-pane-fr)); }
   .split.global-agents.agsplit { grid-template-columns: 114px minmax(0, var(--ag-chat-fr)) minmax(0, var(--ag-pane-fr)); }
-  .split.agsplit.nav-off,
-  .split.global-agents.agsplit.nav-off { grid-template-columns: 0 minmax(0, var(--ag-chat-fr)) minmax(0, var(--ag-pane-fr)); }
   .split.agsplit.pad-off { grid-template-columns: 228px minmax(0, 1fr) 0; }
   .split.global-agents.agsplit.pad-off { grid-template-columns: 114px minmax(0, 1fr) 0; }
-  .split.agsplit.nav-off.pad-off,
-  .split.global-agents.agsplit.nav-off.pad-off { grid-template-columns: 0 minmax(0, 1fr) 0; }
 }
-
-.agent-nav-actions { display: inline-flex; align-items: center; gap: 6px; }
-.agent-nav-toggle { width: 30px; height: 30px; padding: 5px; display: inline-flex; align-items: center; justify-content: center; }
-.agent-nav-toggle svg { width: 17px; height: 17px; }
-.agent-nav-toggle .agent-nav-show { display: none; }
-.agsplit.nav-off .agent-nav-toggle .agent-nav-hide { display: none; }
-.agsplit.nav-off .agent-nav-toggle .agent-nav-show { display: block; }
-.agsplit.nav-off > .listcol .crows { display: none; }
-.agsplit.nav-off > .listcol .ctop { padding-left: 11px; padding-right: 11px; }
-.agsplit.nav-off > .listcol .agent-nav-heading { justify-content: center; }
-.agsplit.nav-off > .listcol .agent-nav-heading h1, .agsplit.nav-off > .listcol .agent-nav-heading h2 { display: none; }
-
-
 
 /* Content uses the shared .tasks surface, header, tabs, rows, and scrolling body. */
 .agpad { min-width: 0; }
@@ -109,28 +88,11 @@
   color:var(--fg-2); opacity:.6; line-height:1;
 }
 
-.agsplit.nav-off > .listcol .global-eyebrow{display:none}
-
-/* Restore navigation without reserving a sidebar column. */
-.agsplit.nav-off{position:relative}
-.agsplit.nav-off > .listcol{visibility:hidden;overflow:visible;padding:0;border:0;pointer-events:none}
-.agsplit.nav-off > .listcol .agent-nav-toggle{visibility:visible;pointer-events:auto;position:absolute;top:12px;left:12px;z-index:6;margin:0;background:var(--bg);border:1px solid var(--line);box-shadow:0 2px 8px #0003}
-
 /* One control size for the agent pane's navigation tabs. */
 .agsplit{--ag-ctl:49.5px;--ag-ctl-icon:21.375px}
 .agpad .ttab{position:relative;flex:0 0 var(--ag-ctl);width:var(--ag-ctl);height:var(--ag-ctl)}
 .agpad .ttab svg{width:var(--ag-ctl-icon);height:var(--ag-ctl-icon)}
 .agpad .tind{height:var(--ag-ctl)}
-/* Ordubashy auto-ping switch at the right end of the pane's tab row. */
-.agpad .thead.agpad-ping-head { display:flex; align-items:flex-start; gap:12px; padding-right:28px; }
-.agpad-ping-head > .ttabs { flex:1 1 auto; min-width:0; }
-.agpad-ping.switch { flex:none; height:var(--ag-ctl); padding:0 4px; border-radius:8px; background:none; color:var(--fg-3); font-weight:400; font-size:12px; }
-.agpad-ping.switch:hover { background:none; color:var(--fg-2); transform:none; }
-.agpad-ping.switch.on { color:var(--fg); }
-.agpad-ping.switch:focus-visible { outline:2px solid var(--fg-2); outline-offset:-2px; }
-.agpad-ping.switch:disabled { opacity:.5; }
-.agpad-ping-next { color:var(--fg-3); font-variant-numeric:tabular-nums; }
-.agpad-ping-next[hidden] { display:none; }
 
 .agsplit .agpad, .agsplit .agpad .thead, .agsplit .agpad .tbody { background: var(--bg); }
 

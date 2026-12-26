@@ -31,10 +31,9 @@ TEXT = "Stopped by the restore of 2026-12-01. It may already be done. Check, the
 PAST = "2020-01-01T00:00:00.000000Z"
 # Every operation that can be approved and is not on the inside list. A new operation belongs to one of the two.
 KNOWN_OUTSIDE = {
-    "calendar_event_invite", "expert_message_send", "extensions_install", "extensions_remove",
-    "fastmail_forward", "fastmail_reply",
-    "fastmail_send", "google_gmail_forward", "google_gmail_reply", "google_gmail_send", "google_setup_start",
-    "sessions_type_save", "slack_send", "whatsapp_send", "whatsapp_send_file",
+    "calendar_event_invite", "expert_message_send", "extensions_install", "extensions_remove", "fastmail_forward",
+    "fastmail_reply", "fastmail_send", "google_gmail_forward", "google_gmail_reply", "google_gmail_send",
+    "google_setup_start", "sessions_type_save", "slack_send", "whatsapp_send", "whatsapp_send_file",
 }
 # What a second call must leave as it is.
 KEPT = ("signoffs", "jobs", "signoff_notes", "native_session_owners", "native_inputs", "telegram_owner_inputs",

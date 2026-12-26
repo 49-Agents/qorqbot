@@ -36,9 +36,6 @@ function crmNode(tag, className, text) {
   return node;
 }
 const crmButton = (label, className = 'quiet', text = label) => { const button = crmNode('button', className, text); button.type = 'button'; button.setAttribute('aria-label', label); return button; };
-// The Project slug a scoped reference lives in; Global (null) has none and never falls back to a current Project.
-const crmSlug = ref => ref?.project_id == null ? null
-  : ref.project_slug || (state.projects || []).find(b => b.id === ref.project_id || b.project_id === ref.project_id || b.slug === ref.project_id)?.slug || null;
 
 // ---------------------------------------------------------------- records
 function crmRecordRef(entry) {
@@ -176,7 +173,8 @@ function crmThreadMount(host, {project, table: initialTable, navigate = null}) {
     try {
       await crmCall(project, 'tables_comment', {table_id: table.id, text, idempotency_key: attempt.key});
       attempt = null;
-      if (alive && field.value === sent) { field.value = ''; _crmThreadDrafts.delete(key); }
+      if (_crmThreadDrafts.get(key)?.text === sent) _crmThreadDrafts.delete(key);
+      if (alive && field.value === sent) field.value = '';
       if (alive) await load();
     } catch (failure) {
       if (failure.code === 'channel_required') {

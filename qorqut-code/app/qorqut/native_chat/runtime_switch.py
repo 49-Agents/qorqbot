@@ -447,7 +447,7 @@ class RuntimeSwitch:
         committed, closed, message = False, [], None
         try:
             if to == TERMINAL:
-                message = self._to_terminal(force, plan, closed)
+                message = self._to_terminal(plan, closed)
             else:
                 message = self._to_managed(force, plan, closed)
             committed = True
@@ -498,7 +498,7 @@ class RuntimeSwitch:
 
     # ----- managed to terminals ----------------------------------------------------------------------------------------
 
-    def _to_terminal(self, force, plan, closed) -> str:
+    def _to_terminal(self, plan, closed) -> str:
         managed = self._managed()
         labels = plan["labels"]
         ids = sorted(set(plan["ending"]) | ({host["agent_id"] for host in managed.running_hosts()} if managed is not None else set()))
@@ -528,7 +528,7 @@ class RuntimeSwitch:
             except Exception:  # noqa: BLE001 - the switch is done; without the consent nothing is started below
                 LOGGER.warning("The agent folders could not be marked as trusted after the switch", exc_info=True)
         try:
-            return self._start_terminals(labels)
+            return self._start_terminals()
         except Exception:  # noqa: BLE001 - the switch is done; only the starting went wrong
             LOGGER.warning("The terminals could not be started after the switch", exc_info=True)
             return f"{DONE[TERMINAL]} Some agents could not be started; start them from their Terminals."
@@ -570,7 +570,7 @@ class RuntimeSwitch:
         shutdown.end_by_pid(directory)
         shutdown.finish(directory)
 
-    def _start_terminals(self, labels) -> str:
+    def _start_terminals(self) -> str:
         """After the commit, best effort: a terminal for every agent that is on and has a Claude Code conversation to resume."""
         backend = self._backend()
         wanted = [item for item in self._agents() if item["on"] and item["resumable"] and item["client"] == "claude"]

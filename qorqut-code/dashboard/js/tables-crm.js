@@ -391,6 +391,8 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
         pending.attempts.set(entryId, attempt);
         const result = await crmCall(project, 'crm_entries_update', {...args, idempotency_key: attempt.key});
         revision = result.table.revision; pending.baseRevision = revision; pending.edits.delete(entryId); pending.attempts.delete(entryId);
+        const shown = changes.cells && entries.find(entry => entry.id === entryId);
+        if (shown) shown.local_cells = {...(shown.local_cells || shown.cells), ...changes.cells};     // seen also when a later edit fails
         adopt(result.table);
       }
       drafts.delete(draftKey); editingCell = null;

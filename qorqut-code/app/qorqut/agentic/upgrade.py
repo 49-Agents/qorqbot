@@ -434,7 +434,6 @@ def apply_upgrade(paths, plan, *, attribution, acknowledge_grants=False):
     if recovered:
         # A partial earlier attempt is a strict prefix: same inputs and targets, fewer remaining changes. Any other
         # change is a divergence and is refused. The freshly prepared plan is the remainder actually applied.
-        identity = ("export", "selected_extensions", "binding", "management_seed", "overseer_seed", "grants")
         same = all({key: value for key, value in plan[section].items() if key != "changes"} ==
                    {key: value for key, value in current[section].items() if key != "changes"}
                    for section in ("binding", "management_seed", "overseer_seed"))

@@ -1,11 +1,12 @@
 """Every native user turn is indexed once as a pointer into the archive, never as text."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import sqlite3
 from types import SimpleNamespace
 import unittest
 
 from qorqut.native_chat import projection, schema, store
 from qorqut.native_chat.captures import Indexer, StepResult
+from qorqut.native_chat.delivery_reconciliation import DeliveryReconciler
 from qorqut.native_chat.contracts import (InputRequest, STATE_SUBMITTED, STATE_SUBMITTING, STATE_WAITING, TYPE_BROADCAST, TYPE_CHAT,
                                           TYPE_NUDGE, TYPE_TELEGRAM)
 
@@ -132,6 +133,63 @@ class OwnerTurnIndexTests(unittest.TestCase):
         self.setUp()
         self.index([claude(ASK, "one"), silent, reply("silent")])
         self.assertEqual([bool(answer) for _, answer in self.ends], [True])
+
+    def test_a_reply_after_the_empty_first_record_of_its_message_still_answers_the_owner(self):
+        def said(uuid, message, *blocks):
+            value = reply(uuid)
+            value["message"].update(id=message, content=list(blocks))
+            return value
+
+        thought, text = {"type": "thinking", "thinking": "Hm."}, {"type": "text", "text": "Done."}
+        replies = "SELECT identity_key,origin,user_work FROM native_replies ORDER BY raw_offset"
+        self.index([claude(ASK, "one"), said("a", "m1", thought), said("b", "m1", text)])
+        self.assertEqual([tuple(row) for row in self.conn.execute(replies)], [("m1", "user", 1)])
+        # A reply of another message, with no input before it, is not the owner's.
+        self.setUp()
+        self.index([claude(ASK, "one"), said("a", "m1", thought), said("b", "m2", text)])
+        self.assertEqual([tuple(row) for row in self.conn.execute(replies)], [("m2", "unknown", 0)])
+        # Nor does a silent turn pass its origin on to the notice that starts the next one.
+        self.setUp()
+        projector = projection.Projector("claude", "session", resolver=lambda marker, kind: TYPE_NUDGE)
+        notice = claude(projection.marker_text("marker-12345678", TYPE_NUDGE, "You have 2 unread inbox items."), "nudge")
+        done = [projector.feed(record(value, offset)).completion for offset, value in enumerate(
+            [claude(ASK, "one"), said("a", "m1", thought), notice, said("b", "m2", text)])]
+        self.assertEqual((done[-1].origin, done[-1].user_work), (projection.ORIGIN_NUDGE, False))
+
+    def test_a_recorded_message_confirms_one_uncertain_input_of_the_same_text(self):
+        records = [record(claude("Yes", uuid, timestamp=at), offset) for uuid, at, offset in (
+            ("one", "2099-11-12T09:00:00Z", 0), ("two", "2099-11-12T10:00:00Z", 10))]
+        conn = self.conn
+
+        @contextmanager
+        def unit(**kwargs):
+            with conn:
+                yield SimpleNamespace(connection=conn)
+
+        def iter_records(receipt, offset=0):
+            return nullcontext(iter(row for row in records if row.offset >= offset))
+
+        source = SimpleNamespace(reconcile=lambda *args: None)
+        runtime = SimpleNamespace(database=SimpleNamespace(read=unit, transaction=unit),
+                                  application=SimpleNamespace(ensure_writes_open=lambda uow: None),
+                                  selection=SimpleNamespace(owner_input_sources={TYPE_TELEGRAM: source}))
+        conn.execute("UPDATE native_sessions SET transcript_path=?", (self.session["transcript_path"],))
+
+        def uncertain(key):
+            row = self.admit("Yes", TYPE_TELEGRAM, state=STATE_SUBMITTING, key=key)
+            store.settle_input(conn, row["id"], "uncertain", "no_answer", {}, (STATE_SUBMITTING,))
+
+        def confirm(boundary):          # a new reconciler each time, as after a restart: it keeps no position
+            DeliveryReconciler(runtime).step(SimpleNamespace(iter_records=iter_records), self.session, SimpleNamespace(
+                archive_id="archive", receipt_id="receipt", record_boundary=boundary))
+            return [(row[0], row[1]) for row in conn.execute(
+                "SELECT reason,json_extract(evidence_json,'$.raw_offset') FROM native_inputs ORDER BY sequence")]
+
+        uncertain("telegram:1")
+        uncertain("telegram:2")
+        self.assertEqual(confirm(10), [("transcript_confirmed", 0), ("no_answer", None)])
+        self.assertEqual(confirm(10), [("transcript_confirmed", 0), ("no_answer", None)])
+        self.assertEqual(confirm(20), [("transcript_confirmed", 0), ("transcript_confirmed", 10)])
 
     def test_a_codex_user_message_is_indexed(self):
         self.bind("codex", generation=2)

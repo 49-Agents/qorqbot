@@ -914,7 +914,6 @@ async function ntNavigate({id, create, rename}) {
   // The "+" opens the new page's navigation row for renaming straight away.
   if (id && rename) ntStartRename(id, {toBody: true});
 }
-const ntGoHome = () => ntSelect(null);
 
 // ---- pin / rename / delete
 const ntPendingPins = new Map();

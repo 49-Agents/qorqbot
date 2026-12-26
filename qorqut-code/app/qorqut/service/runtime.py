@@ -614,7 +614,7 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
     if not Path(workspace).is_absolute():
         raise DomainError("invalid_configuration", "The protected configuration workspace must be an absolute path")
     job_programs = job_programs if job_programs is not None else ProgramRegistry()
-    root, workspace = paths.operations, Path(workspace).resolve()
+    workspace = Path(workspace).resolve()
     selection = installed_selection() if extensions is None else extensions
     if not isinstance(selection, ExtensionSet):
         raise DomainError("invalid_configuration", "Extensions are the owner's startup selection")

@@ -297,7 +297,7 @@ class SubprocessHostTest(SubprocessHost):
             self.assertEqual(launcher.inspect_host(self.state).reason, "host_command")
         with mock.patch.object(layout, "descends_from", return_value=False):
             self.assertEqual(launcher.inspect_host(self.state).reason, "claude_not_descendant")
-        self.assertIsNotNone(launcher.verify_host(self.state))
+        self.assertEqual(launcher.inspect_host(self.state).status, "running")
         self.assertTrue(layout.host_command_matches(verified.host_pid, self.state))
         self.assertFalse(layout.host_command_matches(os.getpid(), self.state))
 
@@ -439,11 +439,8 @@ class UserUnitLauncherTest(ManagedTestCase):
 
 
 class StateHelpersTest(ManagedTestCase):
-    def test_host_owner_round_trip(self):
+    def test_host_owner(self):
         self.assertEqual(layout.host_owner(42, "boot-id:98765"), "host:42:98765")
-        self.assertEqual(layout.parse_host_owner("host:42:98765"), (42, "98765"))
-        for bad in ("42:98765", "host:x:1", "host:1", None, "host:1:2:3"):
-            self.assertIsNone(layout.parse_host_owner(bad))
 
     def test_private_files_are_refused_when_others_can_read_them(self):
         path = self.state / "x.json"

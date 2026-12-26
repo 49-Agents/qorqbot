@@ -520,7 +520,8 @@ class AgentActivity:
             for row in uow.connection.execute(
                     'SELECT agent_id,state,last_seen_at FROM (SELECT agent_id,state,last_seen_at,ROW_NUMBER() OVER ('
                     "PARTITION BY agent_id ORDER BY COALESCE(last_seen_at,work_updated_at,activity_at,'') DESC) AS newest "
-                    'FROM agent_activity) WHERE newest<=20'):
+                    "FROM agent_activity WHERE agent_id IN (SELECT agent_id FROM agent_profiles WHERE status='active')) "
+                    'WHERE newest<=20'):
                 states.setdefault(row['agent_id'], set()).add(self.observed_state(row, now))
             agents = []
             for raw in uow.connection.execute('SELECT a.agent_id,a.profile_json,a.status,p.kind,p.active '

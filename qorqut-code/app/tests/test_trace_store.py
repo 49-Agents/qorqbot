@@ -1,4 +1,5 @@
 """The Trace store: schema and rebuild, ids and times, writing events with their agents and search text, and reading a body."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -94,6 +95,22 @@ class SchemaTests(StoreCase):
         self.conn.execute("PRAGMA user_version=0")
         with self.assertRaises(store.TraceUnavailable):
             store.open_trace(self.root, readonly=True)
+
+
+class FolderNameTests(unittest.TestCase):
+    def test_an_installation_folder_with_signs_of_an_address_in_its_name_is_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("a#b", "a?b", "a%20b"):
+                with self.subTest(name):
+                    root = Path(folder) / name
+                    store.open_trace(root).close()
+                    reader = store.open_trace(root, readonly=True)
+                    self.assertEqual(reader.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+                    reader.close()
+                    with closing(sqlite3.connect(root / "operations/.runtime/operations.sqlite3")) as database, database:
+                        database.execute("CREATE TABLE signoffs(id TEXT)")
+                        database.execute("INSERT INTO signoffs VALUES('one')")
+                    self.assertEqual(store._read_row(root, "signoffs", "one"), {"id": "one"})
 
 
 class IdAndTimeTests(unittest.TestCase):

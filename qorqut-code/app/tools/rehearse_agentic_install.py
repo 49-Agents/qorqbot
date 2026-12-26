@@ -7,8 +7,6 @@ lifetime, native model or product agent starts.
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import io
 import json
 import os
@@ -20,12 +18,12 @@ import time
 from unittest.mock import patch
 
 from starlette.testclient import TestClient
-from qorqut_operations.contracts import Principal, InvocationOptions, new_id
+from qorqut_operations.contracts import Principal
 from qorqut.agentic import client as native
 from qorqut.agentic.installation import open_installation
 from qorqut.agentic.support import digest
 from qorqut.bootstrap import preparation, skill_refresh
-from qorqut.bootstrap.initialize import initialize, load_prepared, owner_context
+from qorqut.bootstrap.initialize import initialize, load_prepared
 from qorqut.bootstrap.mcp_reconnect import ReconnectBridge
 from qorqut.bootstrap.bridge_binding import BridgeBinding as ProcessBinding
 from qorqut.extensions import installed_selection
@@ -84,7 +82,6 @@ def run(prepared, scratch):
     runtime = build_runtime(prepared / "src", paths=paths, extensions=selection)
     layer = runtime.agentic_layer
     manager = Principal(receipt["agents"]["ordubashy"], "agent")
-    owner = owner_context(receipt["owner_principal_id"])
     evidence = {"transport": "in-process ASGI with real MCP authentication/registration and descriptor",
                 "initialization_seconds": round(time.monotonic() - started, 3), "instance_id": layer.instance_id,
                 "selected_extensions": list(selection.ids), "catalog_valid": layer.catalog.validate()["valid"]}

@@ -158,7 +158,7 @@ class StartupText(unittest.TestCase):
     def text(self, *, copied=(), live=(), projects=(), now=NOW):
         with mock.patch.object(startup, "coordinator_sections", lambda application, resolver: list(copied)), \
                 mock.patch.object(startup, "active_projects", lambda application: list(projects)), \
-                mock.patch.object(startup.snapshot, "render", lambda call, projects, now: list(live)):
+                mock.patch.object(startup.snapshot, "render", lambda call, projects: list(live)):
             return startup.startup_text(None, None, now=now)
 
     def test_the_header_states_the_moment_and_the_block_is_evidence_not_instructions(self):
@@ -313,7 +313,7 @@ class OwnerCallReads(unittest.TestCase):
         return identity
 
     def render(self, call):
-        return dict(snapshot.render(call, [{"id": self.project, "name": "Northfield"}], NOW))
+        return dict(snapshot.render(call, [{"id": self.project, "name": "Northfield"}]))
 
     def test_a_pending_read_without_a_scope_is_refused(self):
         """Without a scope the read raises, and the block would leave "Waiting on you" out."""

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from qorqut_operations.application.plans import IDENTITY, PAGE, page, page_position, schema
+from qorqut_operations.application.plans import IDENTITY, page, page_position, schema
 from qorqut_operations.contracts import DomainError, new_id, utc_now
 from qorqut_operations.conversations import author, normalize_summary
 from qorqut_operations.discussion.follows import ThreadItem
@@ -84,7 +84,6 @@ def relay_refusal(arguments, field_errors):
             + json.dumps({"relay": relay_shape(kind or RELAY_KINDS[0])}, ensure_ascii=False))
 
 
-THREAD_READ = {**PAGE}
 SELF = {"kind": "self"}
 NOTE_REF_LIMIT = 10
 OWNER_RELAYS = ("explicit_owner_statement", "owner_intent")
@@ -122,11 +121,6 @@ class DiscussionReferences:
                 "items": schema({"type": {"enum": list(self.types)}, "id": IDENTITY}, ("type", "id"))}
 
 
-def _registered_coordinator(uow, principal_id) -> bool:
-    """Whether the principal is the installation's configured, current Global Ordubashy."""
-    return is_coordinator(uow.connection, principal_id)
-
-
 def relay_text(relay: Mapping) -> str:
     """The relayed words of a relay as a tool takes it (``text``), or of one in the earlier per-kind shape that a plan
     prepared before the change may still carry."""
@@ -155,13 +149,12 @@ def attribution(ctx, uow, relay: Mapping | None) -> tuple[str, dict]:
         return ctx.principal_id, dict(SELF)
     relay = dict(relay)
     kind = relay.get("kind")
-    if (ctx.principal_kind != "agent"
-            or not _registered_coordinator(uow, ctx.principal_id)):
+    if ctx.principal_kind != "agent" or not is_coordinator(uow.connection, ctx.principal_id):
         raise DomainError("forbidden", "Only the registered coordinator may relay a statement")
     text = relay_text(relay)
     if not text.strip() or len(text) > RELAY_TEXT_LIMIT:
         raise DomainError("validation_error", f"A relay's text must be 1 to {RELAY_TEXT_LIMIT:,} characters")
-    if kind in {"explicit_owner_statement", "owner_intent"}:
+    if kind in OWNER_RELAYS:
         owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
         if owner is None or not owner["owner_principal_id"]:
             raise DomainError("validation_error", "The installation has no registered owner to relay")
@@ -290,16 +283,16 @@ def plan_comment(ctx, uow, builder, item: ThreadItem, *, note, summary, refs, re
     return values
 
 
-def system_entry(uow, item: ThreadItem, *, recorder_id, body, change, event_id=None, at=None) -> str:
+def system_entry(uow, item: ThreadItem, *, recorder_id, body, change, at=None) -> str:
     """A derived account of what an operation changed (state, details), written beside the event it produced.
 
     ``at`` is the operation's own timestamp when its domain keeps one clock for everything it writes; omitted, now."""
     identity = new_id()
     uow.connection.execute(
         "INSERT INTO thread_messages(project_id,id,item_type,item_id,kind,body,recorder_id,attribution_json,change_json,"
-        "event_id,created_at) VALUES(?,?,?,?, 'system',?,?, '{\"kind\":\"system\"}',?,?,?)",
+        "created_at) VALUES(?,?,?,?, 'system',?,?, '{\"kind\":\"system\"}',?,?)",
         (item.project_id, identity, item.item_type, item.item_id, body, recorder_id, json.dumps(change, sort_keys=True),
-         event_id, at or utc_now()))
+         at or utc_now()))
     return identity
 
 

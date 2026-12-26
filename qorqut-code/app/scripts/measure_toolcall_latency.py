@@ -20,7 +20,6 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[3]

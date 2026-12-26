@@ -198,6 +198,15 @@ class RestoreCommand(unittest.TestCase):
         self.assertEqual({item["state"] for item in provision_plan(self.paths)["items"]}, {"ready"})
         self.opens()
 
+    def test_a_backup_that_was_cut_off_is_not_listed(self):
+        cut = self.base / "backups" / f"{restore.maintenance_gate.UNFINISHED_COPY}{self.kept['new']['backup']}-1"
+        cut.mkdir()
+        self.addCleanup(shutil.rmtree, cut)
+        # ``generation.json`` is written before the backup is verified and gets its name.
+        shutil.copy(self.base / "backups" / self.kept["new"]["backup"] / "generation.json", cut)
+        listed = self.call("--from", self.base / "backups", "--list")["result"]["backups"]
+        self.assertEqual(sorted(row["id"] for row in listed), sorted(row["backup"] for row in self.kept.values()))
+
     def test_nightly_backup_after_the_loss_of_operations_and_the_next_update(self):
         self.lose(whole=False)
         write(self.receipt(), b'{"synthetic": "a receipt of other folders"}')

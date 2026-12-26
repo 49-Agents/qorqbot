@@ -88,6 +88,11 @@ browserTest('paintSessions hides ended/crashed rows, formats today vs older loca
     assert.match(rowTexts[1],new RegExp(`^weekly-report · ${expectedOlder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · cannot continue\\d+ h(?: \\d+ min)?$`));
     assert.equal(rowTexts[2],`weekly-report · ${expectedOldest} · queued<1 min`);
     assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state .mchat-dots i').count(),3);
+    // The pulse never stops while an agent works: animating anything but opacity would restyle the page on every frame.
+    assert.deepEqual(await page.evaluate(()=>{
+      const pulses=document.getAnimations().filter(a=>a.effect.target.matches('.mchat-dots i'));
+      return [pulses.length,[...new Set(pulses.flatMap(a=>a.effect.getKeyframes().flatMap(Object.keys)))].filter(name=>!['offset','easing','composite','computedOffset'].includes(name))];
+    }),[6,['opacity']]);
     assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state').getAttribute('aria-label'),'running');
     assert.equal(await page.locator('[data-session-id="s-full"] .mchat-dots').count(),0);
     assert.equal(await page.locator('[data-session-id="s-full"] .wfpanel-session-state').getAttribute('title'),'Its conversation is too long.');

@@ -130,15 +130,6 @@ function agfocusClearSelection(p) {
   if(p.focusLayoutScroll!=null && !p.surface)layout.scrollTop=p.focusLayoutScroll;
   p.focusLayoutScroll=null;
 }
-// Eviction, lost access or a source disappearing closes the mounted record without a save prompt.
-function agfocusForceClose(p) {
-  void agfocusPairedSource(null,null);
-  p.focusWorkspace?.dispose();
-  p.focusWorkspacePaired=false;
-  const board=p.focusMount;if(board?.isConnected)p.focusWorkspace=recordWorkspaceMount($('.agfocus-dock-content',board),agfocusWorkspaceOptions(p));
-  agfocusClearSelection(p);
-  agfocusPaint(p);
-}
 function agfocusWorkspaceOptions(p) {
   return {entry:'focus',
     paired:!!p.focusWorkspacePaired && p.workspaceRole === 'ordubashy',

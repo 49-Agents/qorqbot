@@ -33,14 +33,14 @@ class NoteMoves(TableMoves):
     SOURCE_OPERATIONS, DESTINATION_OPERATIONS = ("notes_get", "notes_update"), ("notes_create", "notes_update")
     DESCRIPTIONS = ("moves-owner-and-configured-ordubashy-read-exactly-what-moving-notes",
                     "moves-owner-and-configured-ordubashy-move-the-previewed-notes")
-    ATTRIBUTE = "note_moves"
+    TITLE, ATTRIBUTE = "Move notes to project", "note_moves"
 
     def __init__(self, application, documents, **options):
         super().__init__(application, documents=documents, relocation=documents, **options)
 
     @staticmethod
     def listed(inspection):
-        return inspection.documents
+        return {"notes": inspection.documents}
 
     @staticmethod
     def expect(builder, inspection, source, uow):

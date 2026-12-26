@@ -7,7 +7,6 @@ const replyNotifications=(()=>{
   // Main chats and task DMs share the same per-agent unread marker, for every scope.
   const unreadReply=item=>(item.chat===true || item.kind==='thread') && item.unread;
   const unreadAgent=agentId=>loaded?items.some(item=>unreadReply(item) && item.agent_id===agentId):null;
-  const unreadChat=()=>loaded?items.some(unreadReply):null;
   const viewing=item=>item.chat===true && typeof globalChatReadable==='function' && globalChatReadable(item.agent_id);
   const eligible = id => primaryAgent(globalAgentProfile(id));
   function paintDots(){
@@ -104,5 +103,5 @@ const replyNotifications=(()=>{
   onTabBack(()=>void refresh(),{focus:false});
   // The server says when a reply source changed (the change kind `attention`); the poll above goes on at its own pace.
   if(typeof onChange==='function')onChange(['attention'],null,()=>void refresh());
-  return {start:poll,refresh,unread,unreadAgent,unreadChat,paint:paintDots,open};
+  return {start:poll,refresh,unread,paint:paintDots,open};
 })();

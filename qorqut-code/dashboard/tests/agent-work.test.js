@@ -332,8 +332,8 @@ test('a row opens the record reader in place of the list; closing it brings the 
   await page.waitForFunction(() => calls.some(([url]) => url.endsWith('/tasks_list')));
   assert.equal(await page.evaluate(() => window.sawLoading), false);
   assert.equal(await page.evaluate(() => p.workWorkspace), null);
-  // A quiet re-read that fails keeps the rows it could not refresh, with no notice.
-  await page.evaluate(() => { fail.add('alpha'); routineFail.add('/project/alpha/routines'); });
+  // A quiet re-read that fails keeps the rows it could not refresh, with no notice, and rows that did not change are not rebuilt.
+  await page.evaluate(() => { window.row = document.querySelector('[data-task=":g1"]'); fail.add('alpha'); routineFail.add('/project/alpha/routines'); });
   await page.click('[data-task=":g1"]');
   await page.waitForFunction(() => document.querySelector('.agwork-record:not([hidden]) .rw-title')?.textContent === 'Global chore');
   await page.evaluate(() => { calls.length = 0; });
@@ -343,6 +343,7 @@ test('a row opens the record reader in place of the list; closing it brings the 
   await page.waitForTimeout(50);
   assert.equal(await page.locator('[data-task="alpha:a1"]').count(), 1);
   assert.equal(await page.locator('[role=alert]').count(), 0);
+  assert.equal(await page.evaluate(() => row.isConnected), true);
   assert.deepEqual(await page.locator('.rtrow .rttitle').allTextContents(), ['Weekly review', 'Needs a key', 'Alpha paused']);
   await page.evaluate(() => { fail.clear(); routineFail.clear(); });
   // The state survives leaving the tab.

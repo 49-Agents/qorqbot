@@ -97,3 +97,32 @@ test('a dismissed reminder reads as Dismissed and an unreadable link says so', {
     assert.equal(await page.locator('#host button').count(), 0);
   });
 });
+
+test('Tomorrow and Next week are 9 AM in the app timezone, whatever zone the browser is in', {skip: !available}, async () => {
+  await fixture(async page => {
+    const shown = await page.evaluate(() => {
+      const now = new Date('2026-11-11T03:00:00Z');      // still the 10th in New York, already the 11th in Tokyo
+      return ['America/New_York', 'Asia/Tokyo'].map(zone => {
+        sjConfigure(zone);
+        return ['tomorrow', 'week'].map(option => remInputOf(remSnoozeTime(option, now)));
+      });
+    });
+    assert.deepEqual(shown, [['2026-11-11T09:00', '2026-11-17T09:00'], ['2026-11-12T09:00', '2026-11-18T09:00']]);
+  });
+});
+
+test('a chosen snooze time survives a return to the window and a refused time', {skip: !available}, async () => {
+  await fixture(async page => {
+    await mount(page, 'false');
+    await page.waitForFunction(() => reads.length >= 1);
+    await page.click('#host button:has-text("Snooze…")');
+    const until = page.locator('#host input[aria-label="Snooze until"]');
+    await until.fill('2099-03-04T15:30');
+    await page.evaluate(async () => { window.dispatchEvent(new Event('focus')); await new Promise(done => setTimeout(done, 50)); });
+    assert.equal(await until.inputValue(), '2099-03-04T15:30');
+    await until.fill('2001-03-04T15:30');
+    await page.click('#host .rem-snooze-custom button');
+    await page.locator('#host .rem-error', {hasText: 'Choose a future date and time.'}).waitFor();
+    assert.equal(await until.inputValue(), '2001-03-04T15:30');
+  });
+});

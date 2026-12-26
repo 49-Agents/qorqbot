@@ -119,6 +119,17 @@ class Fixture(unittest.TestCase):
                                    "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>no</system-reminder>"}]}}])
         self.assertEqual(self.finder.scan(), [])
 
+    def test_a_scan_places_each_folder_once_however_many_conversations_name_it(self):
+        outside = self.base / "elsewhere"
+        for number in range(8):
+            self.claude_file(self.root, f"{number}1111111-1111-4111-8111-111111111111", records=[self.typed(self.root)])
+            self.codex_file(outside, f"{number}2222222-2222-4222-8222-222222222222", records=[
+                {"type": "session_meta", "payload": {"cwd": str(outside)}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "Hello"}}])
+        with mock.patch.object(found_module, "within", side_effect=within) as placed:
+            self.assertEqual(len(self.finder.scan()), 8)
+        self.assertEqual(sorted(call.args[0] for call in placed.call_args_list), sorted([str(self.root), str(outside)]))
+
     def test_a_subagent_folder_and_a_not_jsonl_file_are_never_conversations(self):
         folder = self.claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.root))
         subagents = folder / "55555555-5555-4555-8555-555555555555"
@@ -167,6 +178,37 @@ class Fixture(unittest.TestCase):
             self.assertEqual(len(self.finder.scan()), 1)
         self.assertGreater(first, 1, "the head grew to reach the first message and the tail was read")
         self.assertEqual(len(reads), first, "an unchanged file is not read again")
+
+    def test_a_conversation_scanned_before_its_first_message_is_found_once_it_has_one(self):
+        claude = self.claude_file(self.root, "78787878-7878-4787-8787-787878787878",
+                                  records=[{"type": "attachment", "cwd": str(self.root)}])
+        codex = self.codex_file(self.root, "0199c0de-8888-7000-8000-000000000000", records=[
+            {"type": "session_meta", "payload": {"cwd": str(self.root)}}])
+        self.assertEqual(self.finder.scan(), [])
+        _append(claude, self.typed(self.root, "Plan the quarter"))
+        _append(codex, {"type": "event_msg", "payload": {"type": "user_message", "message": "Build the plan"}})
+        self.assertEqual({item.client: item.first_message for item in self.finder.scan()},
+                         {"claude": "Plan the quarter", "codex": "Build the plan"})
+
+    def test_a_head_searched_in_full_is_not_read_again_when_the_file_grows(self):
+        path = self.claude_file(self.root, "79797979-7979-4797-8797-797979797979",
+                                records=[self.assistant(self.root) for _ in range(20)])
+        reads = []
+        real = found_module._read_bytes
+
+        def counted(name, start, length):
+            reads.append(start)
+            return real(name, start, length)
+
+        with mock.patch.object(found_module, "HEAD_LIMIT", 1024), mock.patch.object(found_module, "TAIL_BYTES", 256), \
+                mock.patch.object(found_module, "_read_bytes", counted):
+            self.assertGreater(path.stat().st_size, found_module.HEAD_LIMIT)
+            self.assertEqual(self.finder.scan(), [])
+            self.assertEqual(reads.count(0), 1, "the head was searched")
+            _append(path, self.typed(self.root, "Far behind the window"))
+            self.assertEqual(self.finder.scan(), [])
+        self.assertEqual(reads.count(0), 1, "a head without a message is not searched for ever")
+        self.assertEqual(len(reads), 3, "only the tail was read of the grown file")
 
     # -- Codex
 
@@ -220,10 +262,10 @@ class Fixture(unittest.TestCase):
         with open(path, "a", encoding="utf-8"):
             self.assertIsNone(self.finder.elsewhere(item, fresh=True))
         # A process that is not the Codex client holds the file too (an editor, a backup): never the conversation's client.
-        editor = self.holder(path, argv0="editor")
+        self.holder(path, argv0="editor")
         self.assertIsNone(self.finder.elsewhere(item, fresh=True))
         # The Codex client reading the file holds nothing: only the client writing it does.
-        reader = self.holder(path, argv0="codex", writing=False)
+        self.holder(path, argv0="codex", writing=False)
         self.assertIsNone(self.finder.elsewhere(item, fresh=True))
         writer = self.holder(path, argv0="codex")
         held = self.finder.elsewhere(item, fresh=True)
@@ -358,6 +400,11 @@ class Fixture(unittest.TestCase):
                          ("work", CLASS, SESSION))
         self.assertTrue(within(link / "expert-agents", self.root))
         self.assertFalse(within(self.base / "elsewhere", self.root))
+
+
+def _append(path, record):
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
 
 
 def _opens(pid, path):

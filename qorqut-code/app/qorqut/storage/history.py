@@ -30,7 +30,6 @@ from qorqut_docs_versioning import HistoryStore, ImportConflict, NotFound, initi
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.document_history.files import DocumentReceiptHistory
 from qorqut_operations.document_history.records import RecordHistory
-from qorqut_operations.document_history.schema import HISTORY_TABLES
 from qorqut_operations.document_history.text import BASELINE_AUTHOR, SqlDocuments, append_event, aware, latest, namespace, save_text
 
 WORKING_MEMORY = "working_memory"
@@ -40,18 +39,12 @@ SQL_DOCUMENTS = {
     "learning_candidates": ("learning-candidate", "id", ("candidate_json", "agent_note")),
     "learning_decisions": ("learning-decision", "candidate_id", ("feedback", "changes_json")),
 }
-# Append-only source facts of the host's own tables, summarised as project activity (Action logs are generic).
-FACT_TABLES = ("learning_history",)
 SOURCE_KINDS = {"learning_candidate": "learning_candidates", "learning_decision": "learning_decisions"}
 SQL = SqlDocuments(SQL_DOCUMENTS)
 
 
 def sql_document_id(table, row):
     return SQL.document_id(table, row)
-
-
-def projection(table, row):
-    return SQL.projection(table, row)
 
 
 def baseline_sql_documents(connection, *, reason, apply=True):
@@ -124,40 +117,6 @@ def _import_memory_version(history, space, legacy, text=None):
             legacy["author_id"], created_at=legacy["created_at"], reason="Imported from working_memory_versions")
     except ImportConflict as exc:
         raise DomainError("migration_conflict", "Working-memory history is gapped or conflicts with shared history") from exc
-
-
-def has_schema(connection):
-    """Whether migration 100's history and provenance tables exist (offline tools on older copies)."""
-    names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    return {*HISTORY_TABLES, "working_memory_provenance"} <= names
-
-
-def import_converted_memory(connection, legacy):
-    """An offline conversion's new working-memory version: provenance plus shared content, no legacy row."""
-    _copy_provenance(connection, legacy)
-    return _import_memory_version(HistoryStore(connection), namespace(legacy["project_id"]), legacy)
-
-
-def working_memory_version(connection, project_id, document_id, version=None):
-    """One committed version joined with its provenance, shaped like the legacy row; None if absent."""
-    if version is None:
-        provenance = connection.execute("SELECT * FROM working_memory_provenance WHERE document_id=? AND project_id IS ? "
-            "ORDER BY version DESC LIMIT 1", (document_id, project_id)).fetchone()
-    else:
-        provenance = connection.execute("SELECT * FROM working_memory_provenance WHERE document_id=? AND project_id IS ? "
-            "AND version=?", (document_id, project_id, version)).fetchone()
-    if provenance is None:
-        return None
-    try:
-        content = HistoryStore(connection).get_document(namespace(project_id), document_id, version=provenance["version"])
-    except NotFound as exc:
-        raise DomainError("memory_drift", "Working-memory version content is missing from shared history") from exc
-    return {"document_id": document_id, "version": provenance["version"], "project_id": project_id,
-            "file_bytes": base64.b64encode(content.content.encode("utf-8")).decode("ascii"),
-            "content_hash": provenance["content_hash"],
-            "source_refs_json": json.loads(provenance["source_refs_json"]),
-            "legacy_plan_json": json.loads(provenance["legacy_plan_json"]),
-            "author_id": provenance["author_id"], "created_at": provenance["created_at"]}
 
 
 # Schema migration 100
@@ -276,11 +235,6 @@ TRACKED_TABLES = RECORDS.tracked_tables
 def record_applied(uow, plan, table, before, after, *, actor_id=None):
     """History and activity for one committed record change, in its own transaction."""
     return RECORDS.record_applied(uow, plan, table, before, after, actor_id=actor_id)
-
-
-def capture_receipt(uow, receipt, plan):
-    """Final verified file effects of an applied receipt, in its finalising transaction."""
-    return RECEIPTS.capture_receipt(uow, receipt, plan)
 
 
 # Whole-instance maintenance

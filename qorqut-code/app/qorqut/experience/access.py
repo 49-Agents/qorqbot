@@ -8,8 +8,6 @@ from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE, WATCHER_ROLE
 from qorqut.management.identity import configured_ordubashy, installation_owner
 
-CAPABILITY = 'manage_agentic_layer'
-
 
 def at_global(app, ctx, uow):
     return app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
@@ -58,13 +56,3 @@ def reader(app, ctx, uow):
             configured_ordubashy(uow), active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)} - {None}:
         return ctx
     raise DomainError('forbidden', 'Observations and delta proposals are read by the owner, Ordubashy and the Learning Applier')
-
-
-def coordinator_context(app, uow):
-    """Ordubashy's own Global context. The Learning Applier reads the owner's conversations and decisions exactly as Ordubashy
-    may read them: the owner asked for every message, thread and Signoff decision to reach the extraction, and Ordubashy is
-    the one agent that already reads them all. Refused when no coordinator is configured."""
-    coordinator = configured_ordubashy(uow)
-    if not coordinator:
-        raise DomainError('operation_unavailable', 'No coordinator is configured, so the owner\'s conversations cannot be read')
-    return app.policy.context_for(coordinator, project_id=None, review_project_id=None, uow=uow)

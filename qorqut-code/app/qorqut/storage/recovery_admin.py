@@ -30,7 +30,7 @@ from qorqut_system import channel, private_files
 from qorqut_system.errors import PathChanged, UnsafePath
 
 _MAX_REQUEST = 4096
-_MAX_RESPONSE = 8192
+_MAX_RESPONSE = 4 * 1024 * 1024    # the list of every backup that the longest retention keeps
 _SOCKET_MODE = 0o600
 _CONFIG_LIMIT = 16 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")

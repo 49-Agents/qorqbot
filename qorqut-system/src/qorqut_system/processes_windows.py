@@ -38,8 +38,6 @@ from .errors import PipeExchange, UnsupportedSystem
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_VM_READ = 0x0010
-PROCESS_SET_QUOTA = 0x0100
-PROCESS_TERMINATE = 0x0001
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 CREATE_SUSPENDED = 0x00000004
@@ -1065,8 +1063,8 @@ def open_files(pid):
     raise UnsupportedSystem("This first Windows version does not list the files another process holds open")
 
 
-def opened_for_writing(pid, descriptor):
-    raise UnsupportedSystem("This first Windows version does not read how another process opened a file")
+def open_flags(pid, name):
+    raise UnsupportedSystem("This first Windows version does not show how another process opened a file")
 
 
 

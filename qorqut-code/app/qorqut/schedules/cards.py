@@ -30,10 +30,10 @@ class ScheduleStateDescription:
     next_run: str = ""
 
 
-def _read_field(schedule, field: str, default=None):
+def _read_field(schedule, field: str):
     if isinstance(schedule, Mapping):
-        return schedule.get(field, default)
-    return getattr(schedule, field, default)
+        return schedule.get(field)
+    return getattr(schedule, field, None)
 
 
 def _normalize(schedule) -> ScheduleStateDescription:

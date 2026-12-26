@@ -13,16 +13,11 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.plans import PAGE, PlanBuilder, apply_records, page, ref, schema, utc_clock
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import DomainError, new_id, selected_namespace
 from qorqut_operations.tags.catalog import LABEL_SCHEMA, catalog_row, display_label, label_key
 
 TAG_ENTRIES = (CatalogEntry("tags_list", False, "read"), CatalogEntry("tags_create", True, "records"))
 SCOPE_KINDS = frozenset({"project", "global"})
-
-
-def tag_namespace(ctx, arguments):
-    """The caller's own namespace: its selected project, otherwise Global (which needs a global capability)."""
-    return "project:" + ctx.project_id if ctx.project_id else "global"
 
 
 def tag_view(row) -> dict:
@@ -37,7 +32,7 @@ class TagOperations:
         return CatalogContribution("tags", TAG_ENTRIES, self.descriptors())
 
     def descriptors(self):
-        common = dict(scope_kinds=SCOPE_KINDS, global_capability="read_global_context", resolve_namespace=tag_namespace)
+        common = dict(scope_kinds=SCOPE_KINDS, global_capability="read_global_context", resolve_namespace=selected_namespace)
         return (
             OperationDescriptor("tags_list", schema({**PAGE, "query": {"type": "string", "maxLength": 64}}),
                 effect_kind="read", supports_signoff=False, read=self.list_tags, **common,

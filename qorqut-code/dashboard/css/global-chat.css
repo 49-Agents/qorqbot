@@ -26,12 +26,15 @@
 .gchat-working-tag[hidden] { display:none; }
 .gchat-session.gchat-session-working { padding:4px 0; }
 .gchat-working-tag { display:inline-flex; align-items:center; padding:0; border:0; border-radius:0; background:none; }
-.gchat-working-dots { display:flex; align-items:center; gap:4px; color:var(--fg-2); }
-.gchat-working-dots i { width:4px; height:4px; border-radius:50%; background:currentColor; opacity:.3; animation:gchat-working-pulse 1.5s ease-in-out infinite; }
-.gchat-working-dots i:nth-child(2) { animation-delay:.18s; }
-.gchat-working-dots i:nth-child(3) { animation-delay:.36s; }
-@keyframes gchat-working-pulse { 0%, 65%, 100% { opacity:.3; box-shadow:none; } 30% { opacity:1; box-shadow:0 0 4px currentColor; } }
-@media (prefers-reduced-motion:reduce) { .gchat-working-dots i { animation:none; opacity:.65; } }
+.gchat-working-dots, .mchat-dots { display:flex; align-items:center; gap:4px; color:var(--fg-2); }
+/* Only opacity moves: an animated box-shadow would restyle the page on every frame, so the glow is a still shadow that fades with its dot. */
+.gchat-working-dots i, .mchat-dots i { width:4px; height:4px; border-radius:50%; background:currentColor; opacity:.3; animation:gchat-working-pulse 1.5s ease-in-out infinite; }
+.gchat-working-dots i::after, .mchat-dots i::after { content:""; display:block; height:100%; border-radius:50%; box-shadow:0 0 4px currentColor; opacity:0; animation:gchat-working-glow 1.5s ease-in-out infinite; animation-delay:inherit; }
+.gchat-working-dots i:nth-child(2), .mchat-dots i:nth-child(2) { animation-delay:.18s; }
+.gchat-working-dots i:nth-child(3), .mchat-dots i:nth-child(3) { animation-delay:.36s; }
+@keyframes gchat-working-pulse { 0%, 65%, 100% { opacity:.3; } 30% { opacity:1; } }
+@keyframes gchat-working-glow { 0%, 65%, 100% { opacity:0; } 30% { opacity:1; } }
+@media (prefers-reduced-motion:reduce) { .gchat-working-dots i, .mchat-dots i { animation:none; opacity:.65; } .gchat-working-dots i::after, .mchat-dots i::after { animation:none; } }
 /* Unread marker for a global agent's main chat: the navigation tab and the agent's roster row. */
 .chat-unread-dot { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.45); flex: none; vertical-align: middle; }
 .chat-unread-dot[hidden] { display: none; }

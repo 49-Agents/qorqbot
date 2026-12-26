@@ -17,7 +17,7 @@ class NativeLauncher:
         self.root = Path(state_root)
 
     def directory(self, unit):
-        from .agent_browsers import UNIT, _read_json, unit_name
+        from .agent_browsers import UNIT, unit_name
         if not UNIT.fullmatch(unit):
             raise ValueError('Invalid browser supervisor identity')
         if self.root.is_dir():

@@ -38,6 +38,8 @@ class _Text(HTMLParser):
         self.parts, self.skipping, self.links = [], 0, []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            self.skipping = 0       # the head has ended, also when its own end tag was left out
         if tag in _SKIPPED:
             self.skipping += tag not in _VOID
             return
@@ -59,7 +61,8 @@ class _Text(HTMLParser):
             self.links.append((href if _LINKED.match(href) else "", len(self.parts)))
 
     def handle_startendtag(self, tag, attrs):
-        self.handle_starttag(tag, attrs)
+        if tag not in _SKIPPED:     # written as ``<title/>`` it holds nothing, and no end tag follows
+            self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
         if tag in _SKIPPED:

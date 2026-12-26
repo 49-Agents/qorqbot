@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from qorqut_operations.background.programs import ProgramPending
 from qorqut_operations.contracts import DomainError
 
 from background_fixture import WriteUnits, build, context, project, rows, routine
@@ -126,6 +127,39 @@ class ScriptHandler(unittest.TestCase):
             stopped = self.fixture.service.stop(uow, context_, identity, made['job_ids'][0])
         self.assertEqual(stopped['state'], 'cancel_requested')
         self.assertEqual(rows(self.fixture.database, 'SELECT state FROM jobs')[0]['state'], 'cancel_requested')
+
+    def test_a_stop_while_the_program_runs_holds_when_the_job_is_put_back_in_the_queue(self):
+        def restart():
+            self.background._stop.set()
+            raise DomainError('service_stopping', 'Background service is stopping')
+
+        def busy():
+            raise DomainError('busy', 'Another writer is active', retryable=True)
+        for name, leave in (('pending', ProgramPending), ('restart', restart), ('busy', busy)):
+            with self.subTest(name):
+                calls = []
+
+                def run(control, arguments):
+                    calls.append(arguments)
+                    with fixture.database.transaction() as uow:
+                        fixture.service.stop(uow, context(fixture), identity, job)
+                    return leave()
+                folder = tempfile.TemporaryDirectory()
+                self.addCleanup(folder.cleanup)
+                fixture = build(Path(folder.name), run=run)
+                self.addCleanup(fixture.database.close)
+                self.background = fixture.background
+                identity = routine(fixture, '0 0 1 1 *')
+                with fixture.database.transaction() as uow:
+                    job, = fixture.service.manual_run(uow, context(fixture), identity)['job_ids']
+                fixture.background.run_one(job)
+                self.assertEqual(rows(fixture.database, 'SELECT state FROM jobs'), [{'state': 'cancel_requested'}])
+                self.background._stop.clear()
+                # The next pass ends it at once and the program is not started again.
+                fixture.background.run_one()
+                self.assertEqual(rows(fixture.database, 'SELECT state FROM jobs'), [{'state': 'cancelled'}])
+                self.assertEqual(rows(fixture.database, 'SELECT state FROM routine_runs'), [{'state': 'cancelled'}])
+                self.assertEqual(calls, [{}])
 
     def test_a_cron_without_a_zone_or_an_unknown_program_is_refused_before_anything_is_written(self):
         context_ = context(self.fixture)

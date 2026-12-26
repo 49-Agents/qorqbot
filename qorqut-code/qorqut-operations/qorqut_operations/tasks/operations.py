@@ -23,7 +23,7 @@ from qorqut_operations.application.registry import CatalogEntry, OperationDescri
 from qorqut_operations.project_lifecycle import active_project_ids, owner_may_act
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.conversations import SUMMARY, participants
-from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state
+from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state, plan_follow
 from qorqut_operations.discussion.threads import (AUDIENCE, BODY, FOR_OWNER, RELAY, DiscussionReferences, plan_comment,
                                                   read_messages, relay_refusal)
 from qorqut_operations.global_agents import global_agent_ids, is_global_agent
@@ -430,7 +430,6 @@ class TaskOperations:
                     "record_types": self.record_types.for_caller(ctx, uow).public()}
         if operation in {"assignees_list", "workers_list"}:
             return self.assignees_list(ctx, uow, workers=operation == "workers_list")
-        repository = uow.repository("tasks", project_id=ctx.project_id)
         now = timestamp(self.clock)
         if operation in {"tasks_thread_get", "tasks_notes_list"}:
             task = self.require(ctx, uow, arguments["task_id"])
@@ -683,8 +682,7 @@ class TaskOperations:
                 raise DomainError("validation_error", "Give changes, evidence, or both", field_errors={"changes": "required"})
         ctx = task_context(ctx, arguments, uow)
         builder = PlanBuilder(ctx, operation, arguments, operation.replace("_", " ").title(), clock=self.clock,
-                              namespace=task_namespace(ctx, arguments),
-                              affected_scope={"kind": "project", "project_id": ctx.project_id} if ctx.project_id else {"kind": "global"})
+                              namespace=task_namespace(ctx, arguments))
         configuration, config_row = self.configuration(ctx, uow)
         fields = configuration["fields"]
         builder.expect(ref("project_configs", "tasks", ctx.project_id), config_row)
@@ -775,7 +773,7 @@ class TaskOperations:
         if current["parent_id"] and (before or {}).get("parent_id") != current["parent_id"]:
             builder.expect(ref("tasks", current["parent_id"], ctx.project_id),
                            uow.repository("tasks", project_id=ctx.project_id).get(current["parent_id"], required=True))
-        closing = lifecycle.check(ctx, uow, arguments, before, current,
+        closing = lifecycle.check(ctx, uow, arguments, before, current, at=builder.at,
                                   blocked_by=blockers if blockers is not None else events.blockers(uow, ctx.project_id, identity))
         if creating and current["kind"] == "owner_request":
             installation = uow.repository("installation").get("service")
@@ -822,7 +820,7 @@ class TaskOperations:
         # Open work under a Task closed with ``children: close`` closes with it, after the Task's own record so that record
         # stays the plan's first Task change.
         for child in closing:
-            builder.record("tasks", child["id"], child, lifecycle.closed_values(child, current["status"], builder.at),
+            builder.record("tasks", child["id"], child, lifecycle.closed_values(current["status"], builder.at),
                            label=child["title"])
         builder.effects.append("Updates the task in its owning scope. No agent session is started, resumed, or notified through a terminal.")
         return builder.build()
@@ -1034,16 +1032,9 @@ class TaskOperations:
         if not can_follow(uow, item, ctx.principal_id):
             raise DomainError("forbidden", "Only an active participant of this namespace can follow its items")
         builder = PlanBuilder(ctx, "tasks_follow", arguments, "Follow task" if arguments["following"] else "Unfollow task", clock=self.clock,
-                              namespace=task_namespace(ctx, arguments),
-                              affected_scope={"kind": "project", "project_id": ctx.project_id} if ctx.project_id else {"kind": "global"})
+                              namespace=task_namespace(ctx, arguments))
         builder.expect(ref("tasks", task["id"], ctx.project_id), task)
-        key = {"item_type": "task", "item_id": task["id"], "principal_id": ctx.principal_id}
-        existing = uow.repository("thread_follows", project_id=ctx.project_id).get(key)
-        values = {"following": int(arguments["following"]), "explicit": 1, "reason": "explicit", "updated_at": builder.at}
-        if existing:
-            builder.record("thread_follows", key, existing, values, label="follow")
-        else:
-            builder.record("thread_follows", key, None, {**key, **values, "created_at": builder.at}, label="follow")
+        plan_follow(builder, uow, item, arguments["following"])
         builder.effects.append("Changes only your own optional subscription to this task's discussion; responsibility updates are unaffected.")
         return builder.build()
 

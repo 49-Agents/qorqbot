@@ -4,6 +4,7 @@ import json
 import logging
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,7 +12,9 @@ from unittest.mock import patch
 from starlette.testclient import TestClient
 
 from engine_email.http import create_app
-from engine_email.models import IntegrationClient
+from engine_email.fastmail import ProviderError
+from engine_email.models import IntegrationClient, Mailbox
+from engine_email.project import ProjectMailService
 from engine_email.service import EmailService
 from engine_email.store import Store
 from test_accounts_support import (ADMIN_HEADERS, READ_HEADERS, SECRET_MARKERS, FakeFastmailProvider, FakeProvider,
@@ -283,6 +286,23 @@ class WithFastmailTests(unittest.TestCase):
         self.assertEqual(self.client.delete("/accounts/fastmail", headers=ADMIN_HEADERS).status_code, 409)
         self.assertEqual(self.client.put("/accounts/jmap-acct", headers=ADMIN_HEADERS, json=gmail_body()).status_code,
             409)
+
+    def test_project_search_drafts_and_configure_answer_with_their_own_result_and_errors(self):
+        box = Mailbox(ref="box", folder_id="f", address="box@example.test", project_id="p")
+        self.service.settings = replace(self.settings, mailboxes=(box,))
+        for name in ("search", "drafts"):
+            with patch.object(ProjectMailService, name, side_effect=[{"from": name}, ProviderError("gone", status=404),
+                    ProviderError("down")]) as called:
+                answers = [self.client.get(f"/mailboxes/box/{name}?q=x", headers=READ_HEADERS) for _ in range(3)]
+            self.assertEqual([(a.status_code, a.json()) for a in answers],
+                [(200, {"from": name}), (404, {"error": "gone"}), (502, {"error": "down"})])
+            called.assert_called_with(box, {"q": "x"})
+            self.assertEqual(self.client.get(f"/mailboxes/none/{name}", headers=READ_HEADERS).status_code, 400)
+            self.assertEqual(self.client.get(f"/mailboxes/box/{name}", headers=ADMIN_HEADERS).status_code, 401)
+        for headers, body, expected in ((READ_HEADERS, b"{}", (401, "unauthenticated")),
+                (ADMIN_HEADERS, b"{}", (400, "invalid_mailbox")), (ADMIN_HEADERS, b" " * 65537, (413, "request_too_large"))):
+            answer = self.client.post("/mailboxes/configure", headers=headers, content=body)
+            self.assertEqual((answer.status_code, answer.json()["error"]), expected)
 
     def test_the_fastmail_service_cannot_see_a_gmail_receipt(self):
         self.store.begin_account_operation("g-req", "0" * 64, "message_update",

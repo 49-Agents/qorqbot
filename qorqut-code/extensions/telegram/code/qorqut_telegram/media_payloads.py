@@ -64,7 +64,6 @@ LOGGER = logging.getLogger(__name__)
 
 DIRECTORY = "outbound-media"
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-STORAGE_NAME = re.compile(r"^[0-9a-f]{32}$")
 FILE_NAME = re.compile(r"^([0-9a-f]{32})\.(part|media)$")
 OPEN_DELIVERY = ("queued", "dispatching", "uncertain")
 TERMINAL_DELIVERY = ("sent", "failed", "cancelled")
@@ -205,7 +204,7 @@ class MediaPayloads:
             found = uow.connection.execute(
                 f"SELECT * FROM {TABLE} WHERE installation_id=? AND principal_id=? AND operation_name=? AND request_key=?", identity).fetchone()
             if found is not None:
-                return self._repeated(uow, store.decode(found), request, now)
+                return self._repeated(store.decode(found), request, now)
             # The reservation's lookup decides whether a new copy can start, even if the earlier read saw a row.
             if request.get("source_kind") == "document":
                 _require_document_access(copy=True)
@@ -220,7 +219,7 @@ class MediaPayloads:
                 "expires_at": store.plus(now, self.RETENTION_SECONDS), "created_at": now, "updated_at": now})
             return "copy", row
 
-    def _repeated(self, uow, row, request, now):
+    def _repeated(self, row, request, now):
         if (row["arguments_hash"], row["expected_sha256"], row["filename"], row["send_as"]) != (
                 request["arguments_hash"], request["expected_sha256"], request["filename"], request["send_as"]) or (
                 canonical_bytes(row["source_binding_json"]) != request["canonical_binding"]):
@@ -604,7 +603,7 @@ class MediaPayloads:
         stream = None
         try:
             info = os.fstat(fd)
-            problem = self._unsafe(info) or ("payload_corrupt" if info.st_size != row["size_bytes"] else None)
+            problem = self._problem(info, row)
             if problem:
                 raise self._integrity(problem)
             stream = os.fdopen(fd, "rb")
@@ -629,6 +628,9 @@ class MediaPayloads:
             raise
         return stream
 
+    def _problem(self, info, row):
+        return self._unsafe(info) or ("payload_corrupt" if info.st_size != row["size_bytes"] else None)
+
     @staticmethod
     def _unsafe(info):
         """The private-file invariants: a regular, singly linked, 0600 file owned by this user."""
@@ -652,7 +654,7 @@ class MediaPayloads:
             raise self._integrity("payload_missing") from None
         except OSError:
             raise self._integrity("payload_unsafe") from None
-        problem = self._unsafe(info) or ("payload_corrupt" if info.st_size != row["size_bytes"] else None)
+        problem = self._problem(info, row)
         if problem:
             raise self._integrity(problem)
 
@@ -733,7 +735,7 @@ class MediaPayloads:
                 else:
                     try:
                         info = os.stat(f"{row['storage_name']}.media", dir_fd=directory, follow_symlinks=False)
-                        code = self._unsafe(info) or ("payload_corrupt" if info.st_size != row["size_bytes"] else None)
+                        code = self._problem(info, row)
                     except FileNotFoundError:
                         code = "payload_missing"
                     except OSError:
@@ -794,13 +796,10 @@ class MediaPayloads:
                 "message_id": row["message_id"], "outbox_id": row["outbox_id"], "attached_at": row["attached_at"],
                 "failure_code": row["failure_code"], "error_code": row["error_code"], "revision": row["revision"]}
 
-    def _state_root(self):
-        return Path(self.bridge.wall_state_dir())
-
     def _directory_fd(self, *, create=False):
         """An open descriptor of the private ``outbound-media`` directory, validated; every file operation goes through it
         (``dir_fd``) so a swapped path cannot redirect it. ``create`` is only for ``stage``."""
-        state = self._state_root()
+        state = Path(self.bridge.wall_state_dir())
         try:
             if create:
                 require_private_directory(state, create=True)

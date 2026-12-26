@@ -258,7 +258,7 @@ FIELD_LIMITS = ("type", "enum", "const", "format", "minimum", "maximum", "minLen
 ENUM_LIMIT = 50
 
 
-def _field_limits(schema, path, properties):
+def _field_limits(path, properties):
     """The limits the schema states for one failing path, or for the deepest part of it the schema describes."""
     node, found = {"properties": properties}, {}
     for part in path.split("."):
@@ -289,7 +289,7 @@ def accepted_arguments(schema, field_errors):
         # Missing required names are reported on the object itself ("$"), inside the message.
         names = re.findall(r"'([^']+)' is a required property", str(message)) if path == "$" else [path]
         for name in names:
-            limits = _field_limits(schema, name, properties) if name.split(".")[0] in properties else {}
+            limits = _field_limits(name, properties) if name.split(".")[0] in properties else {}
             if limits:
                 fields[name] = limits
     if fields:

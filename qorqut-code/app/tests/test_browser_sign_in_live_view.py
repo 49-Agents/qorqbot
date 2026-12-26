@@ -10,7 +10,7 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import qorqbot_guide
-from qorqut.browser import agent_browsers, live, operations, setup, sign_in
+from qorqut.browser import agent_browsers, control, live, operations, setup, sign_in
 from qorqut.browser.agent_browsers import SHARED_ID
 from qorqut_system import private_files
 
@@ -61,7 +61,7 @@ class LiveViewSignInTest(unittest.TestCase):
                 mock.patch.object(agent_browsers, "supervisor_state", lambda *_args: self.ready),
                 # The tab is the only thing done to the browser: no window, no page command, no other DevTools call.
                 mock.patch.object(sign_in, "_cdp", side_effect=AssertionError("a page was driven")),
-                mock.patch.object(sign_in, "_get_json", side_effect=AssertionError("a browser was asked"))):
+                mock.patch.object(control, "devtools_json", side_effect=AssertionError("a browser was asked"))):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -251,7 +251,7 @@ class DevToolsTest(unittest.TestCase):
     def call(self, replies, function, *args):
         socket = self.Socket(replies)
         version = {"webSocketDebuggerUrl": "ws://127.0.0.1:41000/devtools/browser/x"}
-        with mock.patch.object(sign_in, "_get_json", return_value=version) as asked, \
+        with mock.patch.object(control, "devtools_json", return_value=version) as asked, \
                 mock.patch("websockets.sync.client.connect", return_value=socket) as connect:
             result = function(41000, *args)
         asked.assert_called_once_with(41000, "/json/version")

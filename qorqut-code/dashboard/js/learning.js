@@ -69,18 +69,18 @@ const lnNote = it => (it && it.decision && it.decision.note) || "";
 const lnErr = r => r?.error?.message || r?.error || "No reply from the server";
 const lnWho = a => String(a || "").replace(/^(agent|human|system):/, "");
 // "in 3h" / "2h ago" / "in 1d"; `t` is an ISO string or epoch seconds
-function lnRel(t, now = Date.now()) {
+function lnRel(t) {
   const ms = typeof t === "number" ? t * 1000 : Date.parse(t);
   if (isNaN(ms)) return "";
-  const d = ms - now, a = Math.abs(d);
+  const d = ms - Date.now(), a = Math.abs(d);
   if (a < 60e3) return "now";
   const u = a < 3600e3 ? `${Math.round(a / 60e3)}m` : a < 129600e3 ? `${Math.round(a / 3600e3)}h` : `${Math.round(a / 86400e3)}d`;
   return d < 0 ? `${u} ago` : `in ${u}`;
 }
-function lnSourceAge(t, now = Date.now()) {
+function lnSourceAge(t) {
   const at = Date.parse(t || "");
   if (!Number.isFinite(at)) return "";
-  const minutes = Math.max(0, Math.floor((now - at) / 60000));
+  const minutes = Math.max(0, Math.floor((Date.now() - at) / 60000));
   if (minutes < 1) return "just now";
   const [n, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 1440 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / 1440), "day"];
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
@@ -96,12 +96,6 @@ function lnSplit(items) {
     open: all.filter(lnOpenItem).slice().sort((a, b) => lnCreated(b) - lnCreated(a)),
     decided: all.filter(it => !lnOpenItem(it)).slice().sort((a, b) => lnDecided(b) - lnDecided(a)),
   };
-}
-// how many open candidates of each type; the status pane draws one line per LN_TAGS key
-function lnCountsByTag(items) {
-  const c = Object.fromEntries(LN_TAGS.map(([k]) => [k, 0]));
-  for (const it of (items || []).filter(lnOpenItem)) if (it.tag in c) c[it.tag]++;
-  return c;
 }
 // Who a decision would touch: every
 // person the text names. Pure so the test can check it without a DOM.
@@ -394,9 +388,16 @@ function lnPaintCols(loading) {
   const cnt = (col, n, total) => { const c = v.querySelector(`${col} .cnt`); if (c) c.textContent = q && n !== total ? `${n}/${total}` : String(total); };
   cnt(".lnq", open.length, all.open.length); cnt(".lndone", decided.length, all.decided.length);
   const lb = v.querySelector(".lnq .lnbody"), rb = v.querySelector(".lndone .lnbody");
+  // Another card's decision may be saved while a note is typed: that note keeps its focus and caret over the repaint.
+  const note = document.activeElement?.matches?.(".lncard .lnnote") ? document.activeElement : null;
+  const typing = note && { id: note.closest(".lncard").dataset.id, start: note.selectionStart, end: note.selectionEnd };
   if (lb) lb.innerHTML = left;
   if (rb) rb.innerHTML = right;
   lnWire(v);
+  const again = typing && [...v.querySelectorAll(".lncard")].find(card => card.dataset.id === typing.id)?.querySelector(".lnnote");
+  if (!again) return;
+  if (again.closest("details")) again.closest("details").open = true;
+  again.focus({ preventScroll: true }); again.setSelectionRange(typing.start, typing.end);
 }
 
 // ---------------------------------------------------------------- historical inventory & detail
@@ -820,7 +821,7 @@ function lnOpenNote(card) {
   if (document.activeElement !== ta) ta.focus();
 }
 function lnWire(root) {
-  root.querySelectorAll(".lncard").forEach(card => { if (_ln.busy[card.dataset.id]) lnReviewBusy(card.dataset.id, true); });
+  root.querySelectorAll(".lncard").forEach(card => { if (_ln.busy[card.dataset.id]) lnReviewBusy(card.dataset.id); });
   root.querySelectorAll(".lncard:not(.done)").forEach(card => {
     card.onfocus = () => lnOpenNote(card);
     card.onclick = e => { if (!e.target.closest || !e.target.closest("button, a, summary, details")) lnOpenNote(card); };
@@ -858,20 +859,20 @@ function lnUndecide(it) {
 async function lnRefetch() { const d = await lnFetch(); if (d && !d.error && lnActive()) lnPaintCols(); }
 // Context decisions share an index: commit one review at a time, without blocking card interaction.
 let lnReviewQueue = Promise.resolve();
-function lnReviewBusy(id, busy, label = 'Saving…') {
+function lnReviewBusy(id) {
   const card = document.querySelector(`.lncard[data-id="${id}"]`);
   if (!card) return;
-  card.setAttribute('aria-busy', String(busy));
-  card.querySelectorAll('button, textarea').forEach(el => { el.disabled = busy; });
+  card.setAttribute('aria-busy', 'true');
+  card.querySelectorAll('button, textarea').forEach(el => { el.disabled = true; });
   let status = card.querySelector('.lnsaving');
-  if (busy && !status) { status = document.createElement('span'); status.className = 'lnsaving'; status.setAttribute('role', 'status'); card.querySelector('.mkfoot')?.prepend(status); }
-  if (status) { if (busy) status.textContent = label; else status.remove(); }
+  if (!status) { status = document.createElement('span'); status.className = 'lnsaving'; status.setAttribute('role', 'status'); card.querySelector('.mkfoot')?.prepend(status); }
+  status.textContent = 'Saving…';
 }
 async function lnSend(it, st, note, apply, label) {
   const id = it.id, project = lnWorkspace(), base = lnBase(), model = _ln;
   if (model.busy[id]) return;
   model.busy[id] = 1;
-  lnReviewBusy(id, true);
+  lnReviewBusy(id);
   const previous = lnReviewQueue;
   let release; lnReviewQueue = new Promise(resolve => { release = resolve; });
   await previous;

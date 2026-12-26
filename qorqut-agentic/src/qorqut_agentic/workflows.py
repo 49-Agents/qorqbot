@@ -16,8 +16,6 @@ for a step's context or hook (``run_step_tool``) and records the run's result
 """
 from __future__ import annotations
 
-import sqlite3
-from typing import Any
 
 from .catalog import Selection, load_catalog
 from .changes import normalize_actor

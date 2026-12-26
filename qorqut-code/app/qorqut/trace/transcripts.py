@@ -29,7 +29,7 @@ import re
 import sqlite3
 
 from qorqut.transcript_provenance import is_compaction
-from qorqut.native_chat.compaction import ended_within_cut_window
+from qorqut.native_chat.compaction import _codex_text, ended_within_cut_window
 from qorqut.oncall.actions import unmarked
 
 from . import store
@@ -397,7 +397,6 @@ class Joins:
         self.requests: dict[str, list] = {}    # conversation id -> [(requested_at, compaction_id, tokens)]
         self.session_ended_at = []
         self.finalized = False
-        self.loaded = conn is not None
         if conn is not None:
             self._load()
 
@@ -549,16 +548,6 @@ def _address(message, address):
         if isinstance(entry, dict) and entry.get("emailAddress") == address and entry.get("displayName"):
             return f"{entry['displayName']} <{address}>"
     return address or ""
-
-
-def _mail_text(message):
-    head = [f"From: {_address(message, message.get('sender'))}",
-            "To: " + ", ".join(_address(message, a) for a in message.get("toRecipients") or [])]
-    if message.get("ccRecipients"):
-        head.append("Cc: " + ", ".join(_address(message, a) for a in message["ccRecipients"]))
-    head += [f"Date: {message.get('date') or ''}", f"Subject: {message.get('subject') or ''}"]
-    body = message.get("plaintextBody") or message.get("htmlBody") or message.get("snippet") or ""
-    return "\n".join(head) + "\n\n" + body
 
 
 def gmail_read(tool, inp, data):
@@ -766,7 +755,7 @@ def tool_event(use, result_text, is_error, ts_end, ctx, *, resolved=True, extra_
             refs["signoff_kind"] = form.get("kind") or signoff.get("input_kind")
         summary = compose(f"Signoff raised: {title or '?'}", tail)
     else:
-        label = tool if server in LOCAL_SERVERS else display_name(server, tool)
+        label = display_name(server, tool)
         extra = ""
         if refs.get("task_title") and tool.startswith("tasks_") and "title" not in inp:
             extra = f' "{store.one_line(refs["task_title"], 60)}"'
@@ -830,12 +819,17 @@ class State:
         return None
 
 
+def telegram_refs(info) -> dict:
+    keys = ("telegram_message_id", "correlation", "telegram_context", "signoff_title", "signoff_note_id")
+    return {"via": "telegram", **{key: info[key] for key in keys if info.get(key)}}
+
+
 class Parser:
     """Common part of the two providers. ``fetch(offset, length)`` re-reads one archived record (its parsed value) so that a
     tool call that waited for its result across slices can be rebuilt; ``persisted(name, limit)`` reads a tool result that was
     moved to a file from the archived ``tool-results/`` folder."""
 
-    def __init__(self, agent_id, provider, conv, joins, state, *, fetch=None, persisted=None, now=None, fresh=True):
+    def __init__(self, agent_id, provider, conv, joins, state, *, fetch=None, persisted=None, now=None):
         self.agent_id, self.provider, self.conv = agent_id, provider, conv
         self.me = f"agent:{agent_id}"
         self.joins = joins or Joins()
@@ -916,10 +910,7 @@ class Parser:
         if cls in ("owner_chat", "owner_telegram"):
             body = info["text"]
             if cls == "owner_telegram":
-                refs["via"] = "telegram"
-                for key in ("telegram_message_id", "correlation", "telegram_context", "signoff_title", "signoff_note_id"):
-                    if info.get(key):
-                        refs[key] = info[key]
+                refs.update(telegram_refs(info))
             else:
                 refs["via"] = "typed" if not row_in or row_in["input_type"] not in ("chat", "broadcast", "direct_message") \
                     else "chat"
@@ -940,11 +931,6 @@ class Parser:
                      text=info["text"])
         elif cls == "bootstrap_recovery":
             refs["marker"] = info["marker"]
-            self.add(**base, actor="system", kind="bootstrap_recovery", summary="instructions refreshed (bootstrap recovery)",
-                     refs=refs, text=info["text"])
-        elif cls == "wake":
-            self.add(**base, actor="system", kind="wake", refs=refs,
-                     summary="session resumed: Qorqut started it because input was waiting")
         elif cls == "handoff_request":
             hit = joins.nearest(self.conv, base["ts"])
             following = joins.continued_by.get(self.conv)
@@ -955,8 +941,6 @@ class Parser:
             if following:
                 refs["next_conversation"] = following["next"]
                 refs["compaction_id"] = refs.get("compaction_id") or following["compaction_id"]
-            self.add(**base, actor="system", kind="handoff_request", refs=refs, text=info["text"],
-                     summary="context nearly full: Qorqut asked the agent to file a handoff")
         elif cls == "handoff":
             self.handoff_seen = True
             self.add(**self.session_fields(at, ts, handoff=True, uuid=uuid, text=info["text"]))
@@ -967,7 +951,22 @@ class Parser:
                 refs["dropped_prompt_uuids"] = dropped
             if ids:
                 refs["dropped_native_input_ids"] = ids
-            if joins.session_cut(base["ts"]):
+        self.system_input(cls, info, base, refs)
+        return cls
+
+    def system_input(self, cls, info, base, refs):
+        """The row of an input whose class alone decides it, the same for Claude and Codex; other classes add nothing here."""
+        if cls == "bootstrap_recovery":
+            self.add(**base, actor="system", kind="bootstrap_recovery", summary="instructions refreshed (bootstrap recovery)",
+                     refs=refs, text=info["text"])
+        elif cls == "wake":
+            self.add(**base, actor="system", kind="wake", refs=refs,
+                     summary="session resumed: Qorqut started it because input was waiting")
+        elif cls == "handoff_request":
+            self.add(**base, actor="system", kind="handoff_request", refs=refs, text=info["text"],
+                     summary="context nearly full: Qorqut asked the agent to file a handoff")
+        elif cls == "owner_interrupt":
+            if self.joins.session_cut(base["ts"]):
                 self.add(**base, actor="system", kind="session_cut", summary="cut off when Qorqbot ended the session", refs=refs,
                          text=info["text"])
             else:
@@ -977,7 +976,6 @@ class Parser:
             actor, summary, body, extra = notice_event(info)
             refs.update(extra)
             self.add(**base, actor=actor, kind="system_notice", summary=summary, refs=refs, text=body)
-        return cls
 
     handoff_seen = False
 
@@ -1005,7 +1003,7 @@ class Parser:
 class ClaudeParser(Parser):
     def __init__(self, agent_id, conv, joins, state, **kwargs):
         super().__init__(agent_id, "claude", conv, joins, state, **kwargs)
-        self.start_open = kwargs.get("fresh", True) or state.start is not None   # "conversation started" still to decide
+        self.start_open = state.off == 0 or state.start is not None   # "conversation started" still to decide
         self.first = list(state.start) if state.start is not None else [None, None, None, 0]  # offset, length, ts, records
         self.pending: dict[str, dict] = {}
         self.next_start = None
@@ -1016,12 +1014,10 @@ class ClaudeParser(Parser):
 
     def _reload(self, tid, off, length, turn):
         value = self.fetch(off, length) if self.fetch else None
-        for block in ((value or {}).get("message") or {}).get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == tid:
-                return {"id": tid, "name": block.get("name") or "?", "input": block.get("input"),
-                        "ts": value.get("timestamp"), "off": off, "len": length, "turn": turn,
-                        "made_with": self.model_of(value)}
-        return None
+        block = _tool_block(value, tid)
+        return block and {"id": tid, "name": block.get("name") or "?", "input": block.get("input"),
+                          "ts": value.get("timestamp"), "off": off, "len": length, "turn": turn,
+                          "made_with": self.model_of(value)}
 
     def model_of(self, value) -> dict:
         return self.made_with(model=value["message"].get("model"), effort=value.get("effort"))
@@ -1058,7 +1054,7 @@ class ClaudeParser(Parser):
                 self.queued(at, value, attachment)
 
     def finish(self):
-        """Settle what a slice leaves open; returns the pending tool calls for the next slice's state."""
+        """Settle what a slice leaves open."""
         for use in self.pending.values():
             self.add_tool(tool_event(use, None, False, None, self, resolved=False))
         self.next_start = None
@@ -1070,7 +1066,6 @@ class ClaudeParser(Parser):
                 self.add(**self.session_fields((self.first[0], self.first[1]), self.first[2], handoff=False))
             else:                                     # too young to say there is no handoff: decide on a later slice
                 self.next_start = list(self.first)
-        return {tid: [use["off"], use["len"], use.get("turn")] for tid, use in self.pending.items()}
 
     def note_record(self, at, value):
         self.first[3] += 1
@@ -1243,9 +1238,12 @@ class CodexParser(Parser):
         self.fresh_rows: dict[str, dict] = {}   # turn id -> the last agent message row emitted in this slice
         self.pending_cut_calls = {}
         self.last_input_offset = None
+        self.abort_offset = None   # the abort message whose own ``turn_aborted`` event has not come yet
         for key, value in state.pending.items():
             if key == "codex:last_input" and isinstance(value, list) and value:
                 self.last_input_offset = value[0]
+            elif key == "codex:abort" and isinstance(value, list) and value:
+                self.abort_offset = value[0]
             elif key.startswith("codex:call:") and isinstance(value, list) and len(value) >= 5:
                 self.pending_cut_calls[key[len("codex:call:"):]] = value
 
@@ -1255,13 +1253,18 @@ class CodexParser(Parser):
             if self.last_input_offset is None or self.last_input_offset < call[0]:
                 self.interrupt((call[0], call[1]), call[3], "[Request interrupted by user for tool use]", turn=call[2])
             self.pending_cut_calls.clear()
-        return {}
 
-    def state_after(self, off, seen):
+    def carried(self):
+        """What the next slice needs to tell a cut call from an answered one, in the form of ``State.pending``."""
         pending = {"codex:call:" + call_id: call for call_id, call in self.pending_cut_calls.items()}
         if self.last_input_offset is not None:
             pending["codex:last_input"] = [self.last_input_offset]
-        return State(off, self.turn, pending, None, self.last_agent, seen, self.run)
+        if self.abort_offset is not None:
+            pending["codex:abort"] = [self.abort_offset]
+        return pending
+
+    def state_after(self, off, seen):
+        return State(off, self.turn, self.carried(), None, self.last_agent, seen, self.run)
 
     def feed(self, record):
         value = record.value
@@ -1284,14 +1287,18 @@ class CodexParser(Parser):
                          refs={"originator": payload.get("originator"), "cwd": payload.get("cwd")})
             return
         if kind == "event_msg" and payload.get("type") == "turn_aborted":
-            self.interrupt(at, payload.get("timestamp") or value.get("timestamp"), "[Request interrupted by user]",
-                           turn=payload.get("turn_id"))
+            # Codex writes one abort twice, first as a developer message: that one is the event.
+            if self.abort_offset is None:
+                self.interrupt(at, payload.get("timestamp") or value.get("timestamp"), "[Request interrupted by user]",
+                               turn=payload.get("turn_id"))
+            self.abort_offset = None
             return
         if kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "developer":
             text = _codex_text(payload.get("content")).lstrip()
             if text.startswith("<turn_aborted>"):
                 self.interrupt(at, payload.get("timestamp") or value.get("timestamp"), text,
                                turn=payload.get("turn_id"))
+                self.abort_offset = record.offset
             return
         if kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
             if classify_input(_codex_text(payload.get("content")), "human")[0] is not None:
@@ -1313,6 +1320,7 @@ class CodexParser(Parser):
         inner = payload.get("type")
         if inner == "task_started":
             self.turn = payload.get("turn_id") or self.turn
+            self.abort_offset = None
         elif inner == "task_complete":
             self.task_complete(payload)
         elif inner == "item_completed" and isinstance(payload.get("item"), dict):
@@ -1430,52 +1438,24 @@ class CodexParser(Parser):
         if cls in ("owner_chat", "owner_telegram", "nudge", "bootstrap_recovery", "wake", "handoff_request"):
             self.last_input_offset = at[0]
         # A Codex notice or recovery has no application marker to join on; the typed text stands for it.
-        self.input_row_codex(at, item, cls, info, text, ts, turn)
-
-    def input_row_codex(self, at, item, cls, info, text, ts, turn):
-        stamp = _ts(ts)
         refs = {"record_uuid": item.get("id"), "client_id": item.get("client_id")}
-        base = {"at": at, "ts": stamp, "target": self.me, "sub": item.get("id") or "u", "turn_id": turn}
+        base = {"at": at, "ts": _ts(ts), "target": self.me, "sub": item.get("id") or "u", "turn_id": turn}
         if cls in ("owner_chat", "owner_telegram"):
             if cls == "owner_telegram":
-                refs["via"] = "telegram"
-                for key in ("telegram_message_id", "correlation", "telegram_context", "signoff_title", "signoff_note_id"):
-                    if info.get(key):
-                        refs[key] = info[key]
+                refs.update(telegram_refs(info))
             else:
                 refs["via"] = "chat"
             self.add(**base, actor="owner", kind="owner_message", summary=store.one_line(info["text"]) or "(empty message)",
                      refs=refs, text=info["text"])
         elif cls == "nudge":
             self.add(**base, actor="system", kind="nudge", summary="inbox nudge", refs=refs, text=info["text"])
-        elif cls == "bootstrap_recovery":
-            self.add(**base, actor="system", kind="bootstrap_recovery", summary="instructions refreshed (bootstrap recovery)",
-                     refs=refs, text=info["text"])
-        elif cls == "wake":
-            self.add(**base, actor="system", kind="wake", refs=refs,
-                     summary="session resumed: Qorqut started it because input was waiting")
-        elif cls == "handoff_request":
-            self.add(**base, actor="system", kind="handoff_request", refs=refs, text=info["text"],
-                     summary="context nearly full: Qorqut asked the agent to file a handoff")
-        elif cls == "owner_interrupt":
-            if self.joins.session_cut(stamp):
-                self.add(**base, actor="system", kind="session_cut", summary="cut off when Qorqbot ended the session", refs=refs,
-                         text=info["text"])
-            else:
-                self.add(**base, actor="owner", kind="owner_interrupt", summary=interrupt_summary(info["text"]), refs=refs,
-                         text=info["text"])
-        elif cls == "notice":
-            actor, summary, body, extra = notice_event(info)
-            refs.update(extra)
-            self.add(**base, actor=actor, kind="system_notice", summary=summary, refs=refs, text=body)
+        else:
+            self.system_input(cls, info, base, refs)
 
 
 def new_parser(provider, agent_id, conv, joins, state, **kwargs):
     """The parser of one conversation, ready for the slice that starts at ``state.off``."""
-    kwargs.setdefault("fresh", state.off == 0)
     cls = ClaudeParser if provider == "claude" else CodexParser
-    if provider != "claude":
-        kwargs.pop("fresh", None)
     return cls(agent_id, conv, joins, state, **kwargs)
 
 

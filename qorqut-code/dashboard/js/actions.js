@@ -22,11 +22,11 @@ function acPerson(action) {
   if (action.attribution === "performed" && performed) return performed.id === recorded?.id ? performed.name : `${performed.name} · recorded by ${recorded?.name || "unknown"}`;
   return recorded ? `Recorded by ${recorded.name}` : "Unknown recorder";
 }
-function acRowHtml(action, i) {
+function acRowHtml(action) {
   const refs = Object.entries(action.refs || {}).filter(([key]) => key !== "task");
   const task = typeof action.refs?.task === "string" ? action.refs.task : "";
   const projects = action.projects || [];
-  return `<article class="ac-row${action.withdrawn ? " withdrawn" : ""}" data-ac-row="${i}">
+  return `<article class="ac-row${action.withdrawn ? " withdrawn" : ""}">
     <div class="ac-row-main"><span class="ac-row-cat" title="${esc(action.category || "Unclassified")}">${acCategoryIcon(action.category)}</span>
       <p class="ac-row-text">${esc(action.text)}</p>
       ${task ? `<button class="ltask" type="button" data-ac-task title="Open related task" aria-label="Open related task">${T_VIEW_ICON.tasks}</button>` : ""}
@@ -120,10 +120,9 @@ function acActionReader(host, action, options = {}) {
   const row = document.createElement('article');
   row.className = 'ac-row ac-action-reader';
   const value = {...action, action_id: action.action_id || action.id};
-  row.innerHTML = acRowHtml(value, 0);
+  row.innerHTML = acRowHtml(value);
   const text = row.querySelector('.ac-row-text');
   if (text) text.classList.add('rw-action-text');
-  row.querySelector('[data-ac-edit]')?.remove();
   host.replaceChildren(row);
   let discussion = null;
   const details = row.querySelector('[data-ac-discussion]');

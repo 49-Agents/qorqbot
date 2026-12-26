@@ -60,10 +60,11 @@ function xcEntry(entry) {
     partial: entry?.partial === true, position: entry?.position ?? null};
 }
 // A send keeps the key it went out with while the owner sends the same text again, so a lost answer cannot become a second
-// message; a different text is a different message and takes a new one.
-function xcAttempt(held, text, nextKey) {
-  if (held && held.text === text) return held;
-  return {text, key: nextKey(), saved: []};
+// message; a different text, or other files under it, is a different message and takes a new one.
+function xcAttempt(held, text, nextKey, files = []) {
+  const chosen = files.map(file => file.key).join(' ');
+  if (held && held.text === text && held.files === chosen) return held;
+  return {text, files: chosen, key: nextKey(), saved: []};
 }
 // The newest reply that finished a turn: the one a read mark may cover. Mid-work lines (`partial: true`) and unknown
 // ones (`partial: null`) are not replies yet.
@@ -93,6 +94,9 @@ function xcSaveDraft(sessionId, text) {
   // Kept in the browser too, so a reload keeps it; a page without storage keeps it in memory only.
   try { if (value.trim()) localStorage.setItem(xcDraftKey(id), value); else localStorage.removeItem(xcDraftKey(id)); } catch (_) { /* memory only */ }
 }
+// Messages this page sent that the conversation does not show yet, kept when their chat closes: the box was already
+// emptied for them, so the next opening of that session shows them again, still waiting or with their Resend.
+const xcUnsent = new Map();          // session id -> pending items
 // ---- a message shown the moment it is sent, until the conversation itself shows it
 // How many owner entries already carry this exact text: the sent message is in the conversation once there is one more.
 function xcOwnerCount(entries, text) {
@@ -178,8 +182,9 @@ function xcChatMount(id, session, host, area) {
   host.replaceChildren(node);
 
   const chat = {session: {...session, id}, entries: [], byKey: new Map(), older: null, olderLoaded: false,
-    working: false, banner: '', seen: xcSeenReply(id), loading: false, again: false, olderBusy: false, sending: false,
-    stopping: false, attempt: null, files: [], reconnecting: false, dead: false, pending: [], activity: ''};
+    working: false, banner: '', loadFailure: '', seen: xcSeenReply(id), loading: false, again: false, olderBusy: false, sending: false,
+    stopping: false, attempt: null, files: [], reconnecting: false, dead: false, pending: xcUnsent.get(id) || [], activity: '', restarts: 0};
+  xcUnsent.delete(id);
   let stream = null, seenTimer = null, retryTimer = null, retryDelay = 1000, titles = new Map(), waitTimer = null;
   let activityLine = null, activityText = null;   // the status line above the box, made once the composer exists
   let elsewhereLine = null, elsewhereText = null; // the line for a conversation another client holds
@@ -251,14 +256,22 @@ function xcChatMount(id, session, host, area) {
   }
   function applyState(data) {
     if (data?.session) chat.session = data.session;
+    // More arrived than one page holds (the computer slept): entries between the held ones and this page are missing, so
+    // the chat starts again from this page and reads the rest as older pages.
+    const page = data?.entries || [];
+    if (data?.older != null && page.length && chat.entries.length && !page.some(entry => chat.byKey.has(entry.key))) {
+      chat.entries = []; chat.byKey.clear(); chat.olderLoaded = false; chat.restarts += 1;
+    }
     chat.working = data?.working === true;
     chat.activity = typeof data?.activity === 'string' ? data.activity : '';
-    absorb(data?.entries || []);
+    absorb(page);
     chat.pending = xcPrunePending(chat.pending, chat.entries, chat.working);
     // Once older pages are held, the oldest of them decides where the next one starts, not the newest page.
     if (!chat.olderLoaded) chat.older = data?.older ?? null;
     paintHead();
   }
+  // A failed read's banner goes with the next read that works; any other message stays.
+  function loadWorked() { if (chat.banner && chat.banner === chat.loadFailure) showBanner(''); }
   async function load(scroll = 'auto') {
     if (chat.dead) return;
     if (chat.loading) { chat.again = true; return; }
@@ -267,9 +280,10 @@ function xcChatMount(id, session, host, area) {
       const data = coreData(await api(`${routes.chat}?limit=${XC_PAGE}`));
       if (!live()) return;
       applyState(data);
+      loadWorked();
       paint(scroll);
     } catch (error) {
-      if (live()) showBanner(uiFailure(error, {load: true}));
+      if (live()) showBanner(chat.loadFailure = uiFailure(error, {load: true}));
     } finally {
       chat.loading = false;
       if (chat.again && live()) { chat.again = false; void load(); }
@@ -278,15 +292,17 @@ function xcChatMount(id, session, host, area) {
   async function loadOlder() {
     if (chat.dead || chat.olderBusy || chat.older == null) return;
     chat.olderBusy = true;
+    const restarts = chat.restarts;
     paint();
     try {
       const data = coreData(await api(`${routes.history}?before=${encodeURIComponent(chat.older)}&limit=${XC_OLDER}`));
-      if (!live()) return;
+      if (!live() || restarts !== chat.restarts) return;
       absorbOlder(data.entries || []);
       chat.older = data.older ?? null;
+      loadWorked();
       paint('prepend');
     } catch (error) {
-      if (live()) showBanner(uiFailure(error, {load: true}));
+      if (live()) showBanner(chat.loadFailure = uiFailure(error, {load: true}));
     } finally {
       chat.olderBusy = false;
       if (live()) paint();
@@ -354,7 +370,7 @@ function xcChatMount(id, session, host, area) {
     if (chat.dead || (!typed.trim() && !files.length)) return;
     if (!again) {
       if (chat.sending || waiting().length) { enqueue(typed, files); return; }
-      chat.attempt = xcAttempt(chat.attempt, typed, newRequestId);
+      chat.attempt = xcAttempt(chat.attempt, typed, newRequestId, files);
     } else if (!quiet && (chat.sending || waiting().some(held => held !== again))) {
       again.state = 'waiting';                          // asked for again, but it waits its turn with the others
       again.stateLabel = waitingLabel();
@@ -390,12 +406,11 @@ function xcChatMount(id, session, host, area) {
       // Counted before the send: the conversation holds the message once it has one more owner entry with this text.
       Object.assign(item, {match: message, base: xcOwnerCount(chat.entries, message)});
       const data = coreData(await post(routes.messages, xcMessageBody(message, attempt.key)));
-      if (!live()) return;
       // Confirmed: what comes next is a new message, with a key of its own.
       if (chat.attempt === attempt) chat.attempt = null;
       sent = true;
       Object.assign(item, {state: 'sent', stateLabel: '', sentAt: Date.now()});
-      applyState(data);
+      if (live()) applyState(data);
     } catch (error) {
       // Another client is answering the conversation: the message keeps its place and its words, and goes again by
       // itself, with the same key. Any other failure leaves the send where it was: Resend sends it again with that key.
@@ -414,6 +429,8 @@ function xcChatMount(id, session, host, area) {
         waitTimer = null;
         sendNextWaiting();                            // the next waiting message may go at once
       } else if (waiting().length) armWaiting();
+      // The session was opened again while this send ran: the chat shown now holds the message and shows how it ended.
+      if (chat.dead && xcShown?.id === id) xcShown.refresh();
     }
   }
   // A message held for another client's turn keeps its place in the queue and goes again while this chat is open.
@@ -528,7 +545,7 @@ function xcChatMount(id, session, host, area) {
       write: async (path, body) => coreData(await post(path, body)), onError: showBanner})
     : null;
   if (picker) form.insertBefore(picker.el, form.querySelector('.gchat-wave, .gchat-attach, .gchat-mic, .gchat-send'));
-  // The status line sits right above the box, drawn with the agent chat's own activity line (css/managed-chat.css).
+  // The status line sits right above the box, drawn with the agent chat's own activity line (css/managed-chat.css, its dots css/global-chat.css).
   if (form) {
     activityLine = document.createElement('div');
     activityText = document.createElement('span');
@@ -553,6 +570,7 @@ function xcChatMount(id, session, host, area) {
   function dispose() {
     if (chat.dead) return;
     chat.dead = true;
+    if (chat.pending.length) xcUnsent.set(id, chat.pending);
     closeStream();
     clearTimeout(seenTimer); clearTimeout(retryTimer); clearTimeout(waitTimer);
     document.removeEventListener('visibilitychange', onVisibility);
@@ -568,7 +586,8 @@ function xcChatMount(id, session, host, area) {
   paint('bottom');
   void load('bottom');
   connect();
-  return {id, node, area, dispose};
+  armWaiting();
+  return {id, node, area, dispose, refresh: () => { paint(); armWaiting(); void load(); }};
 }
 
 window.expertAgentsOpenChat = expertAgentsOpenChat;

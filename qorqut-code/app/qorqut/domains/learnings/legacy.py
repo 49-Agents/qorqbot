@@ -153,7 +153,7 @@ def _forbidden(message):
     raise DomainError("forbidden", RETIRED_MESSAGE + " " + message)
 
 
-def require_context(item, what="learning candidate"):
+def require_context(item):
     """Refuse one stored or proposed procedural candidate; context items pass through unchanged."""
     if not is_procedural(item):
         return item
@@ -178,10 +178,6 @@ def guard_batch(items, evidence, lookup):
             procedural.append("relation:" + str(line.get("into")))
     if procedural:
         raise DomainError("forbidden", RETIRED_MESSAGE + " Refused: " + ", ".join(procedural[:20]))
-
-
-def guard_candidate(row, what="learning candidate"):
-    require_context((row or {}).get("candidate_json"), what)
 
 
 def effective(candidate, decision):
@@ -592,12 +588,12 @@ class _Effects:
             if before is not None:
                 if before.get("bucket") != CONTEXT_BUCKET:
                     _forbidden("A retained learning change may not modify a historical procedural or unclassified record.")
-                _validate_links(self, project, identity, before)
+                _validate_links(self, project, before)
             if after is None or after_raw is None:
                 _forbidden("A prepared learning effect has no resolvable candidate.")
             if after.get("bucket") != CONTEXT_BUCKET:
                 _forbidden("A retained learning change may only write a factual Context candidate.")
-            _validate_links(self, project, identity, after)
+            _validate_links(self, project, after)
             changes = (self.after_decision(project, identity) or {}).get("changes_json") or {}
             changes = _json_object(changes, "A prepared decision change set")
             unsupported = sorted(set(changes) - OWNER_EDIT_FIELDS)
@@ -642,7 +638,7 @@ class _Effects:
                     _forbidden("A retained learning change may not record procedural history.")
             elif self.plan.operation_name not in BUCKETLESS_HISTORY_OPERATIONS:
                 _forbidden("A prepared history snapshot omits the factual bucket of a full learning item.")
-            _validate_links(self, self.project, identity, snapshot)
+            _validate_links(self, self.project, snapshot)
 
     def _job(self, values, kinds):
         required = {"id", "project_id", "target_namespace", "kind", "principal_id", "initiated_by_principal_id",
@@ -941,7 +937,7 @@ class _Effects:
             _forbidden("A prepared Context document has no file effect.")
 
 
-def _validate_links(view, project, identity, state, seen=None, depth=0):
+def _validate_links(view, project, state, seen=None, depth=0):
     """Validate every supported reconciliation/supersession structure of one candidate or history copy."""
     seen = set() if seen is None else seen
     if depth > MAX_GRAPH_DEPTH:
@@ -973,9 +969,9 @@ def _validate_links(view, project, identity, state, seen=None, depth=0):
                 # The same-run earlier item exists only as this complete copy; stored or prepared state, when present,
                 # stays authoritative and is validated below instead.
                 view.embedded_snapshot(project, state, embedded)
-                _validate_links(view, project, target, embedded, seen, depth + 1)
+                _validate_links(view, project, embedded, seen, depth + 1)
                 continue
-            _validate_links(view, project, target, embedded, seen, depth + 1)
+            _validate_links(view, project, embedded, seen, depth + 1)
         _require_factual(view, project, target, seen, depth + 1)
 
 
@@ -994,7 +990,7 @@ def _require_factual(view, project, identity, seen, depth):
         _forbidden("A prepared learning relation names an engine-linked record.")
     if after.get("bucket") != CONTEXT_BUCKET:
         _forbidden("A prepared learning relation names a historical procedural record.")
-    _validate_links(view, project, identity, after, seen, depth + 1)
+    _validate_links(view, project, after, seen, depth + 1)
 
 
 def validate_saved_plan(ctx, plan, uow, *, source_bytes=None):

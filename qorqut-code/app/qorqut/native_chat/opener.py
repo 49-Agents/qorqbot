@@ -709,24 +709,4 @@ class SessionOpener:
         self.failures.opened(agent_id)
 
 
-def request_wake(runtime, agent_id: str, source: str) -> bool:
-    """For a source that only has a runtime in hand (overseer, reminders): start waking this agent in the background when it is
-    asleep and on. Never raises, never blocks. True when a wake was requested."""
-    try:
-        native = getattr(runtime, "native_chat", None)
-        opener = getattr(native, "opener", None)
-        if opener is None or not opener.wakeable(agent_id):
-            return False
-        with runtime.database.read() as uow:
-            from . import store
-            profile = store.active_profile(uow.connection, agent_id, runtime.paths)
-        if profile is None:
-            return False
-        opener.wake_quietly(profile, source)
-        return True
-    except Exception:  # noqa: BLE001
-        LOG.debug("Wake request of %s for %s failed", agent_id, source, exc_info=True)
-        return False
-
-
-__all__ = ["FAILURES", "NOT_WAKEABLE", "OFF_STATES", "OpenFailures", "REPEATING", "START_TEXT", "SessionOpener", "WAKE_TEXT", "request_wake"]
+__all__ = ["FAILURES", "NOT_WAKEABLE", "OFF_STATES", "OpenFailures", "REPEATING", "START_TEXT", "SessionOpener", "WAKE_TEXT"]

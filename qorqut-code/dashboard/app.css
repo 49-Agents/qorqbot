@@ -203,16 +203,12 @@ h2:first-child { margin-top: 0; }
 .item .st { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 12px; color: var(--fg-3); }
 .item .st .live { color: var(--accent); }
 
-.soonpane { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px; }
-.soonpane .t { font-size: 15px; color: var(--fg-2); letter-spacing: .02em; }
-
 /* ============================================================ tables / code / details */
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 13.5px; }
 th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-weight: 600; color: var(--fg-3); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
 td { color: var(--fg); }
 tr:hover td { background: var(--hover); }
-td.num, th.num { text-align: right; padding-right: 12px; font-variant-numeric: tabular-nums; }
 
 pre {
   font: 12.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-word; margin: 0;
@@ -382,7 +378,6 @@ details[open] summary { color: var(--fg); }
 }
 @keyframes tipin { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
 .tip .k { color: var(--fg-3); font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
-.tip .num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
 
 /* ============================================================ misc */
 
@@ -391,28 +386,12 @@ details[open] summary { color: var(--fg); }
 .identity-avatar svg { width:14px; height:14px; flex:none; }
 .identity-founder { color:var(--fg); }
 /* Owner inspection reuses the agent pane; private drafts never enter storage. */
-.wm-editor,.agfocus { padding:16px; font:13px/1.5 var(--sans); }
-.wm-editor h3,.agfocus .global-eyebrow { margin:0 0 12px; font:600 11px/1 var(--sans); letter-spacing:.12em; text-transform:uppercase; color:var(--fg-2); opacity:.6; }
-.wm-editor p { margin:8px 0; font-size:11px; line-height:1.5; color:var(--fg-2); overflow-wrap:anywhere; }
-.wm-editor label { display:grid; gap:8px; margin:12px 0; color:var(--fg-2); font-size:11px; }
-.wm-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:12px 0; }
-.wm-toolbar label { margin:0; flex:1 1 160px; }
-.wm-toolbar .wm-revision { margin:0 0 0 auto; text-align:right; }
-.wm-editor textarea,.wm-editor select { width:100%; box-sizing:border-box; font:13px/1.5 var(--sans); color:var(--fg); background:var(--surface); border:1px solid var(--line-2); padding:8px 12px; border-radius:var(--r-sm); }
-.wm-editor textarea { resize:vertical; min-height:180px; }
-.wm-actions,.wm-versions { display:flex; gap:8px; flex-wrap:wrap; }
-.wm-actions { justify-content:flex-end; }
-.wm-actions .wm-save { order:1; }
-.wm-editor button,.agfocus button:where(:not(.agfocus-conversation button)) { min-height:32px; height:auto; padding:6px 12px; font:500 12px/1.5 var(--sans); border-radius:var(--r-sm); }
-.wm-editor button:not(.primary),.agfocus button:not(.btn):where(:not(.agfocus-conversation button)) { background:var(--surface); color:var(--fg-2); border:1px solid var(--line-2); }
-.wm-editor button:hover,.agfocus button:where(:not(.agfocus-conversation button)):hover { transform:none; }
-.wm-editor button:not(.primary):hover,.agfocus button:not(.btn):where(:not(.agfocus-conversation button)):hover { background:var(--hover); color:var(--fg); }
-.wm-history { margin-top:16px; padding-top:12px; border-top:1px solid var(--line); }
-.wm-history summary { cursor:pointer; font-size:12px; color:var(--fg-2); }
-.wm-versions { flex-direction:column; margin:10px 0; }
-.wm-editor pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.6 var(--sans); max-height:420px; overflow:auto; }
-.wm-editor [role="alert"] { color:var(--danger); }
-.wm-editor p:empty,.wm-editor pre:empty { display:none; }
+.agfocus { padding:16px; font:13px/1.5 var(--sans); }
+.agfocus .global-eyebrow { margin:0 0 12px; font:600 11px/1 var(--sans); letter-spacing:.12em; text-transform:uppercase; color:var(--fg-2); opacity:.6; }
+.agfocus button:where(:not(.agfocus-conversation button)) { min-height:32px; height:auto; padding:6px 12px; font:500 12px/1.5 var(--sans); border-radius:var(--r-sm); }
+.agfocus button:not(.btn):where(:not(.agfocus-conversation button)) { background:var(--surface); color:var(--fg-2); border:1px solid var(--line-2); }
+.agfocus button:where(:not(.agfocus-conversation button)):hover { transform:none; }
+.agfocus button:not(.btn):where(:not(.agfocus-conversation button)):hover { background:var(--hover); color:var(--fg); }
 
 /* Ordubashy Focus: referenced work and explicit owner browser handoff. */
 .agfocus { overflow-wrap:anywhere; }
@@ -430,14 +409,6 @@ details[open] summary { color: var(--fg); }
 .agfocus-desktop-help { flex:none; font-size:12px; padding:0 4px 8px; overflow-wrap:anywhere; }
 .agfocus-desktop-help p { margin:4px 0; color:var(--fg-2); }
 @media (max-width:600px) { .agfocus { padding:12px; } }
-.wm-changes { margin-top:16px; color:var(--fg-2); font-size:12px; }
-.wm-changes summary { cursor:pointer; }
-.wm-diff { display:grid; gap:8px; margin:12px 0; }
-.wm-diff section { padding:12px; border:1px solid var(--line-2); border-radius:var(--r); }
-.wm-diff h4 { margin:0 0 8px; font-size:11px; font-weight:500; }
-.wm-diff pre { margin:0; }
-.wm-diff del { color:var(--danger); text-decoration:none; }
-.wm-diff ins { color:var(--ok); text-decoration:none; }
 
  .project-label { display:inline-block; max-width:100%; padding:4px 8px; border:1px solid var(--line-2); border-radius:7px; background:var(--surface); color:var(--fg-2); font:500 11px/1.4 var(--sans); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; box-sizing:border-box; }
 .task-project-column { display:flex; align-items:center; flex:0 0 156px; width:156px; min-width:0; }

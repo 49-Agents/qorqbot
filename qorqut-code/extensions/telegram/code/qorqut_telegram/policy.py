@@ -2,7 +2,6 @@
 from qorqut_operations.contracts import PolicyDecision
 TELEGRAM_AGENT_OPERATIONS = frozenset({"telegram_send", "telegram_send_file", "telegram_history", "telegram_delivery_get"})
 TELEGRAM_ROLES = frozenset({"ordubashy"})
-SETUP_OPERATION = "telegram_setup"
 
 
 def setup_rule(name, defaults, overrides, registry, *, role_id, scope, resolve):

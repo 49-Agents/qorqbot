@@ -177,6 +177,17 @@ class TaskTests(Fixture):
         # The owner decides for themself.
         self.ok(self.invoke(self.owner, 'tasks_create', {'title': 'Late step', 'parent_id': parent['id']}))
 
+    def test_a_passed_snooze_is_no_time_to_come_back_to(self):
+        task = self.task(self.worker, 'Wait for the supplier')
+        self.ok(self.update(self.worker, task, {'status': 'waiting', 'snoozed_until': LATER}))
+        self.ok(self.update(self.worker, task, {'status': 'working'}))
+        # The snooze has expired, and with it its one wake; the Task keeps the stamp.
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE tasks SET snoozed_until=? WHERE id=?', (STAMP, task['id']))
+        self.refused(self.update(self.worker, task, {'status': 'waiting'}), 'snoozed_until or due')
+        self.assertEqual(self.stored(task)['status'], 'working')
+        self.ok(self.update(self.worker, task, {'status': 'waiting', 'snoozed_until': LATER}))
+
     def test_the_coordinator_hears_when_a_worker_stops_and_a_new_worker_is_told(self):
         with self.db.read() as uow:
             heard = lambda actor, before, after, new=(): held_work(uow, {'id': 'task', 'fields_json': '{}'},

@@ -426,16 +426,10 @@ class Inbound:
             if chat.name in AGENT_CHATS:
                 signoffs = self._signoff_reply(uow, chat, item)
                 if signoffs is not None:
-                    handler = getattr(self.bridge, "signoff_bridge", None)
-                    if handler is None:
-                        return "ignored", "no_message_route", None
-                    return handler.route_reply(uow, signoffs, item, now)
+                    return self.bridge.signoff_bridge.route_reply(uow, signoffs, item, now)
                 return self._owner_message(uow, chat, item, now)
             if chat.name == "signoffs":
-                handler = getattr(self.bridge, "signoff_bridge", None)
-                if handler is None:
-                    return "ignored", "no_message_route", None
-                return handler.route_reply(uow, chat, item, now)
+                return self.bridge.signoff_bridge.route_reply(uow, chat, item, now)
             return "ignored", "no_inbound_route", None
         if item["kind"] == "callback_query":
             return self._callback(uow, item, now)
@@ -461,11 +455,10 @@ class Inbound:
             return "ignored", "before_activation", None
         if item["sent_at"] < state["binding_effective_at"]:
             return "ignored", "before_binding_effective", None
-        handler = getattr(self.bridge, "signoff_bridge", None)
         # Only a chat that holds the Signoffs destination can carry a decision reaction (a forum group does, as one topic of it).
-        if handler is None or not any(binding.name == "signoffs" for binding in bindings):
+        if not any(binding.name == "signoffs" for binding in bindings):
             return "ignored", "no_reaction_route", None
-        return handler.route_reaction(uow, item, now)
+        return self.bridge.signoff_bridge.route_reaction(uow, item, now)
 
     def _callback(self, uow, item, now):
         """One button press: only the owner, only in a chat that carries the Signoffs destination, and every press answered.
@@ -481,15 +474,14 @@ class Inbound:
             return "ignored", "binding_changed", {"toast": OUT_OF_DATE}
         bindings = config.chats_in(item.get("chat_id"))
         chat = bindings[0] if bindings else None
-        handler = getattr(self.bridge, "signoff_bridge", None)
         if chat is None:
             return "ignored", "unknown_chat", {"toast": NOT_CURRENT}
         if item.get("chat_type") != chat.chat_type:
             return "ignored", "chat_type_mismatch", {"toast": NOT_CURRENT}
         # Only a chat that holds the Signoffs destination can carry a card (a forum group does, as one topic of it).
-        if handler is None or not any(binding.name == "signoffs" for binding in bindings):
+        if not any(binding.name == "signoffs" for binding in bindings):
             return "ignored", "no_callback_route", {"toast": NOT_CURRENT}
-        return handler.route_callback(uow, item, now)
+        return self.bridge.signoff_bridge.route_callback(uow, item, now)
 
     # ----- owner text to an agent chat -------------------------------------------------------------------
 

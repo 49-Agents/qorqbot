@@ -16,7 +16,8 @@ const between = (from, to) => {
   assert.ok(start >= 0 && end > start, `global-chat.js no longer contains ${from}`);
   return source.slice(start, end);
 };
-const submitSource = between('  const COMPACTION_PIN_RACE =', '  function takeInput(item)') + between('  async function submit(text) {', '  // A definitely undelivered input is resent');
+const submitSource = between('  const COMPACTION_PIN_RACE = ', '  function takeInput(item) {')
+  + between('  async function submit(text) {', '  // A definitely undelivered input is resent');
 const sessionActionsSource = between('  function clearSessionCommandDraft(scope, text) {', '  if (options.openTerminal)');
 const refusalSource = between('const GLOBAL_CHAT_REFUSALS = new Set', 'const GLOBAL_CHAT_INPUT_LABEL');
 const { GLOBAL_CHAT_REFUSALS, GLOBAL_CHAT_REFUSAL_TEXT } = new Function(`${refusalSource}; return {GLOBAL_CHAT_REFUSALS, GLOBAL_CHAT_REFUSAL_TEXT};`)();

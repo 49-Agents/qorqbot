@@ -1262,7 +1262,3 @@ class RecordStore:
         if not evidence.get("evidence"):
             raise ReleaseError("authorization evidence must describe the owner instruction")
         return self.append("authorization", record_patch={"approvals": {scope: redact(evidence)}}, scope=scope)
-
-
-def walk_json_files(root: Path) -> Iterator[Path]:
-    yield from sorted(path for path in root.rglob("*") if path.is_file())

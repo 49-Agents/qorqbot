@@ -107,7 +107,7 @@ async function renderSettings(c) {
     testing.unsubscribe = testingModeSubscribe(() => {
       if (p.pane.isConnected && p.testing === testing && !testing.saving) paintTestingMode(p);
     });
-    void loadTestingMode(p, true);
+    void loadTestingMode(p);
   }
   // Sections: one at a time, remembered; search shows every matching setting across sections.
   let current = 'connections';
@@ -224,7 +224,7 @@ function testingModeNote(p, message, {error = false, retry = false} = {}) {
   if (retry) {
     const button = document.createElement("button");
     button.type = "button"; button.className = "btn quiet set-testing-retry"; button.textContent = "Retry";
-    button.onclick = () => loadTestingMode(p, true);
+    button.onclick = () => loadTestingMode(p);
     testing.note.append(" ", button);
   }
 }
@@ -235,14 +235,14 @@ function paintTestingMode(p) {
   testing.state.textContent = testingModeEnabled() ? "On" : "Off";
   testing.toggle.disabled = testing.saving || !testing.loaded;
 }
-async function loadTestingMode(p, retry = false) {
+async function loadTestingMode(p) {
   const testing = p.testing;
   if (!testing || testing.saving) return;
   testing.loaded = false;
   testing.toggle.disabled = true;
   testing.state.textContent = "Loading…";
   testingModeNote(p, "Loading Testing mode…");
-  await testingModeLoad(retry);
+  await testingModeLoad(true);
   if (!p.pane.isConnected || p.testing !== testing) return;
   if (testingModeFailed()) {
     testing.toggle.checked = false;

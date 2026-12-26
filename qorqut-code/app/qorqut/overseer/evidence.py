@@ -5,7 +5,7 @@ its current authenticated invocation; each source read checks it again.
 """
 from __future__ import annotations
 
-from typing import Mapping, Protocol
+from typing import Mapping
 
 from qorqut_operations.contracts import DomainError
 from qorqut_docs_versioning import HistoryStore, NotFound
@@ -122,12 +122,6 @@ def _episode_link_ref(key):
     return {"provider": "operations", "kind": kind, "record_id": identity,
             "namespace": namespace, "episode_id": _episode(namespace, kind, identity),
             "locator": {locator_key: identity}}
-
-
-class EvidenceAccess(Protocol):
-    def resolve_selection(self, selection: Mapping) -> Mapping: ...
-    def authorize_source(self, source_ref: Mapping) -> None: ...
-    def authorize_retention(self, run_ref: Mapping, *, action: str) -> None: ...
 
 
 def _access(access):
@@ -265,10 +259,6 @@ class OperationsReaders:
         self.app.authorize(ctx, descriptor, (), uow, namespace=namespace)
         result = descriptor.validate_output(self.app.result(ctx, descriptor.read(ctx, arguments, options, uow)))
         return plain(result.data)
-
-
-class AnalysisCoverage(Protocol):
-    def completed_sources(self, source_refs: list[Mapping]) -> list[Mapping]: ...
 
 
 def _identity(ref):
@@ -1939,7 +1929,6 @@ class HostScanner:
         position_key = self._continuation_key(namespace, "document_history", identity)
         if self._settled(selection_key, position_key):
             return [], []
-        import json
         row = uow.connection.execute("SELECT kind,owning_agent_id,source_refs_json FROM documents WHERE id=? AND project_id IS ?", (identity, namespace["project_id"])).fetchone()
         if row is None:
             raise DomainError("evidence_unavailable", "Registered document is unavailable")

@@ -255,6 +255,23 @@ class StartTests(DriverCase):
             self.driver.register(Source('other'))
 
 
+    def test_a_run_is_not_started_in_a_conversation_the_owner_opened_meanwhile(self):
+        self.source.add('r1', 'agent-a')
+        replace = self.hosts.replace
+
+        def owner_first(*args):
+            self.hosts.conversations['agent-a'] = 'the-owners'       # resumed after the pass saw nobody running
+            self.hosts.replace = replace
+            return replace(*args)
+        self.hosts.replace = owner_first
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual((self.hosts.opened, self.state('r1')), ([], ('waiting', 1, None)))
+        self.passes()
+        self.assertEqual([(opened['closing'], opened['text']) for opened in self.hosts.opened], [('the-owners', self.source.kickoff({'id': 'r1'}))])
+        self.assertEqual(self.state('r1'), ('running', 2, 'conversation-1'))
+
+
 class FailureTests(DriverCase):
     def test_a_start_that_fails_is_tried_again_and_given_up_after_three_for_that_agent_only(self):
         self.source.add('r1', 'agent-a')

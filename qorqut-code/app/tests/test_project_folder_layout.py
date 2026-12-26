@@ -166,7 +166,7 @@ class PreparationLeavesCodeAlone(PreparationFixture):
               mock.patch("qorqut_operations.application.Application.ensure_writes_open", lambda uow: None),
               mock.patch.object(preparation, "seed_instance_guidance", lambda resolver, data: {}),
               mock.patch.object(preparation, "runtime_compatibility", lambda runtime, version: {"supported": True}),
-              mock.patch.object(preparation, "checkpoint_protocols", lambda versions, reports: {}),
+              mock.patch.object(preparation, "checkpoint_protocols", lambda reports: {}),
               mock.patch.object(preparation, "service_url", lambda endpoint: endpoint)):
             preparation._prepare_agent_locked(self.resolver, principal, endpoint="http://127.0.0.1:1096",
                                               versions={"claude-code": "2.1.0"}, interpreter=sys.executable)

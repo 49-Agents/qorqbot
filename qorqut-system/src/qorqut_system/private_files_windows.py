@@ -144,14 +144,6 @@ class _SecurityAttributes(ctypes.Structure):
                 ("bInheritHandle", wintypes.BOOL)]
 
 
-class _ACE_HEADER(ctypes.Structure):
-    _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
-
-
-class _ACCESS_ALLOWED_ACE(ctypes.Structure):
-    _fields_ = [("Header", _ACE_HEADER), ("Mask", wintypes.DWORD), ("SidStart", wintypes.DWORD)]
-
-
 class _ACL_SIZE(ctypes.Structure):
     _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD), ("AclBytesFree", wintypes.DWORD)]
 
@@ -1213,7 +1205,12 @@ def set_private(target, *, mode=FILE_MODE):
 def reopen_folder(path):
     """Let a closed folder be moved, emptied or removed again. Only its read-only attribute closes a folder here; its access
     rules stay as they are."""
-    os.chmod(_native(path), stat.S_IWRITE)
+    os.chmod(_native(Path(path)), stat.S_IWRITE)
+
+
+def clear_read_only(path):
+    """Take the read-only attribute off ``path``, which keeps this system from removing it; its access list stays."""
+    os.chmod(_native(Path(path)), stat.S_IWRITE)
 
 
 def _apply_dacl(path, owner, *, inherit):

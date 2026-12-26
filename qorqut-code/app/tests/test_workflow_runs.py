@@ -631,6 +631,21 @@ class FinishTests(RunCase):
         # Its engine run needs nothing more.
         self.assertIsNotNone(self.record(run)['engine_settled_at'])
 
+    def test_a_finish_that_ended_before_it_was_stored_can_be_said_again_in_other_words(self):
+        run = self.started(OUTPUT_REF)
+        self.complete(run, 'count')
+        # Stand-in: the engine has recorded the output, and the write that ends the run is refused.
+        with patch.object(self.operations, 'take', side_effect=DomainError('maintenance', 'Writes are closed', retryable=True)):
+            self.refused('workflow_run_finish', {'run_id': run, 'summary': 'Counted three.', 'output': {'count': 3}},
+                         ctx=self.worker_ctx, code='maintenance')
+        self.assertEqual(self.record(run)['state'], 'running')
+        self.refused('workflow_run_finish', {'run_id': run, 'summary': 'Counted four.', 'output': {'count': 4}},
+                     ctx=self.worker_ctx, says='Finish it with that output: {"count": 3}')
+        done = self.ok('workflow_run_finish', {'run_id': run, 'summary': 'I counted three.', 'output': {'count': 3}},
+                       ctx=self.worker_ctx)['run']
+        self.assertEqual((done['state'], done['result']['output']), ('done', {'count': 3}))
+        self.assertEqual(len(self.events('workflow_run_finished')), 1)
+
     def test_the_coordinator_is_told_once_with_the_workflow_the_agent_and_the_summary_cut_to_the_limit(self):
         run = self.started()
         self.complete(run, 'first', 'second')

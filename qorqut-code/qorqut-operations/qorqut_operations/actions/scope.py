@@ -43,11 +43,6 @@ def action_namespace(ctx, args) -> str:
     return "global"
 
 
-def change_namespace(ctx, args) -> str:
-    """Changing an Action happens in its owning namespace: the selected project, or Global when none is selected."""
-    return "project:" + ctx.project_id if ctx.project_id else "global"
-
-
 def links(uow, action_id) -> list[str]:
     return [row[0] for row in uow.connection.execute(
         "SELECT project_id FROM action_projects WHERE action_id=? ORDER BY project_id", (action_id,))]
@@ -89,7 +84,7 @@ def scope_clause(scope):
     return f"(a.category='global-operational' OR (a.category='project-operational' AND {linked}))", allowed
 
 
-def classify(ctx, uow, category, project_ids, *, owner_category_optional=True):
+def classify(ctx, uow, category, project_ids):
     """Resolve ``(category, projects)`` for the caller; any inaccessible project rejects the whole call."""
     requested = list(dict.fromkeys(project_ids or []))
     home = ctx.project_id if action_namespace(ctx, {}) != "global" else None
@@ -105,7 +100,7 @@ def classify(ctx, uow, category, project_ids, *, owner_category_optional=True):
                               field_errors={"category": "required"})
         if category not in GLOBAL_AGENT_CATEGORIES:
             raise DomainError("forbidden", "Global agents may record only global-operational or project-operational actions")
-    elif ctx.principal_kind != "human" or not owner_category_optional:
+    elif ctx.principal_kind != "human":
         raise DomainError("forbidden", "Actions are recorded by the owner or registered agents")
     if category == "project-operational":
         if not requested:
@@ -144,5 +139,5 @@ def may_change(ctx, uow, row) -> bool:
             and is_coordinator(uow.connection, ctx.principal_id))
 
 
-__all__ = ["CATEGORIES", "action_namespace", "change_namespace", "classification_from_task", "classify", "evidence_visible", "is_owner", "links",
+__all__ = ["CATEGORIES", "action_namespace", "classification_from_task", "classify", "evidence_visible", "is_owner", "links",
            "may_change", "reader_scope", "scope_clause", "visible"]

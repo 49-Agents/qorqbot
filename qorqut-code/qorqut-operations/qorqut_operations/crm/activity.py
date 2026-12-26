@@ -23,7 +23,7 @@ import base64
 import json
 
 from qorqut_operations.application.plans import PlanBuilder, apply_records, require_revision, timestamp
-from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id, plain
+from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id
 from qorqut_operations.tasks.relocation import journey_spans
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.team_channel import reject_owner_team_write

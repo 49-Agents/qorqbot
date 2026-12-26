@@ -51,6 +51,11 @@ test('the routes, the send body and the retried key are the ones HTTP.md names',
   const other = loaded.xcAttempt(first, 'Plan the quarter.', nextKey);
   assert.notEqual(other, first);
   assert.equal(other.key, 'key-2');
+  // The same words over another file are another message: with the old key the second file would never be sent.
+  const picture = loaded.xcAttempt(null, 'See this', nextKey, [{key: 'file-1'}]);
+  assert.equal(loaded.xcAttempt(picture, 'See this', nextKey, [{key: 'file-1'}]), picture);
+  assert.notEqual(loaded.xcAttempt(picture, 'See this', nextKey, [{key: 'file-2'}]).key, picture.key);
+  assert.notEqual(loaded.xcAttempt(picture, 'See this', nextKey).key, picture.key);
 });
 
 test('a transcript entry maps onto the shared view’s fields, and only those', () => {
@@ -716,6 +721,123 @@ test('messages waiting for another app go one at a time, in the order they were 
       conversations.s1.filter(entry => entry.speaker === 'user').map(entry => entry.text)), ['First', 'Second']);
     assert.deepEqual(await page.evaluate(() =>
       [...document.querySelectorAll('.xchat .gchat-user .gchat-text')].map(node => node.textContent)), ['First', 'Second']);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('a message not sent yet is still there after its chat was closed and opened again', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    const open = id => page.evaluate(session => expertAgentsOpenChat({id: session, class: 'business-planner', name: 'Plan', state: 'open'}), id);
+    const box = page.locator('.xchat .gchat-composer textarea');
+    const sends = () => page.evaluate(() => window.requests
+      .filter(([method, url]) => method === 'POST' && url.endsWith('/s1/chat/messages')).map(([, , body]) => body));
+    await open('s1');
+    await box.waitFor();
+    // Refused: the box was emptied for it, so the message lives only in its "Not sent" line.
+    await page.evaluate(() => { window.failSends = 1; });
+    await box.fill('Not delivered');
+    await box.press('Enter');
+    await page.locator('.xchat .gchat-pending', {hasText: 'Not sent'}).waitFor();
+    await open('s2');
+    await page.waitForFunction(() => document.querySelector('.xchat')?.dataset.expertChat === 's2');
+    assert.equal(await page.locator('.xchat .gchat-pending').count(), 0);
+    await open('s1');
+    await page.locator('.xchat .gchat-pending', {hasText: 'Not delivered'}).waitFor();
+    await page.locator('.xchat .gchat-pending [data-pending-action="resend"]').click();
+    await page.waitForFunction(() => conversations.s1.some(entry => entry.text === 'Not delivered')
+      && !document.querySelector('.xchat .gchat-pending'));
+    const tried = await sends();
+    assert.equal(tried.length, 2);
+    assert.equal(tried[0].idempotency_key, tried[1].idempotency_key);
+
+    // Waiting for another app's turn when the chat closes: it goes on waiting once the chat is open again.
+    await page.evaluate(() => { window.busySends = 1; });
+    await box.fill('After that turn');
+    await box.press('Enter');
+    await page.locator('.xchat .gchat-pending', {hasText: 'After that turn'}).waitFor();
+    await page.waitForFunction(() => window.busySends === 0);
+    await page.evaluate(() => expertAgentsCloseChat());
+    await open('s1');
+    await page.waitForFunction(() => conversations.s1.filter(entry => entry.text === 'After that turn').length === 1,
+      null, {timeout: 8000});
+    await page.waitForFunction(() => !document.querySelector('.xchat .gchat-pending'));
+
+    // Still on its way when the chat closes and opens again: the open chat learns that it failed.
+    await page.evaluate(() => {
+      const original = window.post;
+      window.post = async (url, body) => { if (url.endsWith('/chat/messages')) await new Promise(done => { window.release = done; }); return original(url, body); };
+      window.failSends = 1;
+    });
+    await box.fill('Slow one');
+    await box.press('Enter');
+    await page.waitForFunction(() => typeof window.release === 'function');
+    await page.evaluate(() => expertAgentsCloseChat());
+    await open('s1');
+    await page.locator('.xchat .gchat-pending', {hasText: 'Sending…'}).waitFor();
+    await page.evaluate(() => window.release());
+    await page.locator('.xchat .gchat-pending', {hasText: 'Not sent'}).waitFor();
+    assert.match(await page.locator('.xchat .gchat-pending').textContent(), /Slow one/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('entries that arrived while the page was away are still reachable when they fill more than one page', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => {
+      // The routes' own paging: the state route answers the newest 30 entries, the history route the ones before a position.
+      const original = window.api, state = window.chatState;
+      const cut = (all, limit) => { const entries = all.slice(-limit); return {entries, older: all.length > limit ? entries[0].position : null}; };
+      window.chatState = id => ({...state(id), ...cut(state(id).entries, 30)});
+      window.api = async (url, options) => {
+        const older = /^\/root\/expert-agents\/sessions\/s1\/chat\/history\?before=(\d+)&limit=(\d+)$/.exec(url);
+        if (!older) return original(url, options);
+        return {status: 'ok', data: cut(conversations.s1.filter(entry => entry.position < Number(older[1])), Number(older[2]))};
+      };
+      window.grow = count => { for (let i = 0; i < count; i++) { const n = conversations.s1.length; conversations.s1.push({key: `x${n}`,
+        kind: 'message', speaker: 'agent', text: `Entry ${n}`, timestamp: '2026-12-08T09:00:00Z', position: n, identity: {}, partial: false}); } };
+      grow(4);
+    });
+    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan', state: 'open'}));
+    const texts = () => page.evaluate(() =>
+      (document.querySelector('.xchat .gchat-log').textContent.match(/Entry \d+|What should we plan\?/g) || []));
+    await page.locator('.xchat .gchat-agent', {hasText: 'Entry 4'}).waitFor();
+    await page.evaluate(() => { grow(45); expertStream().dispatchEvent(new Event('changed')); });
+    await page.locator('.xchat .gchat-agent', {hasText: 'Entry 49'}).waitFor();
+    // Scrolling up reads what is above, until the start of the conversation.
+    for (let tries = 0; tries < 12 && (await texts()).length < 50; tries++) {
+      await page.evaluate(() => { const box = document.querySelector('.xchat .gchat-scroll'); box.scrollTop = box.scrollHeight; });
+      await page.waitForTimeout(60);
+      await page.evaluate(() => { document.querySelector('.xchat .gchat-scroll').scrollTop = 0; });
+      await page.waitForTimeout(120);
+    }
+    assert.deepEqual(await texts(), ['What should we plan?', ...Array.from({length: 49}, (_, i) => `Entry ${i + 1}`)]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('the load failure banner goes once the chat has loaded', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan', state: 'open'}));
+    await page.locator('.xchat .gchat-agent', {hasText: 'What should we plan?'}).waitFor();
+    await page.evaluate(() => {
+      const original = window.api;
+      window.failReads = 1;
+      window.api = async (url, options) => {
+        if (window.failReads && url.endsWith('/s1/chat?limit=30')) { window.failReads -= 1; throw new Error('Could not read this chat.'); }
+        return original(url, options);
+      };
+      expertStream().dispatchEvent(new Event('changed'));
+    });
+    const banner = page.locator('.xchat', {hasText: 'Could not read this chat.'});
+    await banner.waitFor();
+    await page.evaluate(() => expertStream().dispatchEvent(new Event('changed')));
+    await banner.waitFor({state: 'detached', timeout: 3000});
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

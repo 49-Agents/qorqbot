@@ -387,7 +387,7 @@ class ReleaseWorker:
             ):
                 raise ReconciliationRequired(f"{step_id}: reconcile the uncertain external effect with resume before retrying")
             component = components[0]
-            adapter = adapter_for(component)
+            adapter_for(component)  # refuses an adapter that is not registered before anything is recorded
             merge_intent = None
             cleanup_intent = None
             if action == "merge":
@@ -594,9 +594,3 @@ class ReleaseWorker:
             scope="cleanup",
             confirm=confirm,
         )
-
-
-def create_plan(manifest_path: Path, *, records_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    worker = ReleaseWorker.from_manifest_path(manifest_path, records_root=records_root)
-    record = worker.initialize()
-    return worker.plan, record

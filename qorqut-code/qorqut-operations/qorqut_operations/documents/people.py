@@ -24,7 +24,7 @@ def details(row, uow, *, project_id=None):
     }
 
 
-def validate_changes(ctx, changes):
+def validate_changes(changes):
     contact = changes.get("contact", {})
     email = contact.get("email", "")
     if email and (email.count("@") != 1 or any(c.isspace() for c in email) or not all(email.split("@"))):

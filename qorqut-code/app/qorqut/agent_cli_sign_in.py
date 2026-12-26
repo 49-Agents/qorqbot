@@ -56,7 +56,6 @@ from qorqut_system import processes as _processes
 PROVIDERS = ("claude", "codex")
 SIGN_IN_TIMEOUT = 600            # seconds a pending sign-in may wait for the owner
 CLI_TIMEOUT = 15
-KEYCHAIN_TIMEOUT = 3
 KEYCHAIN_ITEM_NOT_FOUND = 44     # `security` exit status when the Keychain has no such item
 CLI_STATUS_TTL = 60              # seconds a `claude auth status` answer is reused
 CLI_STATUS_FAILURE_TTL = 300     # ... and a failed or timed-out run (the one that can sign the owner out), which is not retried sooner

@@ -160,9 +160,7 @@ class ContextSourceOperations:
             owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
             if not owner or owner["owner_principal_id"] != ctx.principal_id:
                 raise DomainError("forbidden", "Only the installation owner may issue human context instructions")
-        namespace = "project:" + ctx.project_id if ctx.project_id else "global"
-        scope = {"kind": "project", "project_id": ctx.project_id} if ctx.project_id else {"kind": "global"}
-        builder = PlanBuilder(ctx, "context_instruct", args, "Context Instruct", clock=self.clock, namespace=namespace, affected_scope=scope)
+        builder = PlanBuilder(ctx, "context_instruct", args, "Context Instruct", clock=self.clock)
         self.require_filing().admit_instruction(builder, uow, args, self.attribution(ctx, uow))
         builder.effects.append("Files an attributed, focused context correction; it does not launch tasks or approve external actions.")
         return builder.build()

@@ -1,8 +1,2 @@
 .agpad .agent-refresh { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:1px solid var(--line-2); border-radius:8px; background:transparent; color:var(--fg-2); box-shadow:none; }
 .agpad .agent-refresh:hover { background:var(--wash); color:var(--fg); transform:none; }
-.agent-presence { width:6px; height:6px; flex:none; margin-left:auto; border-radius:50%; background:var(--fg-3); }
-.agent-presence[data-state=idle] { background:#d8aa48; }
-.agent-presence[data-state=running] { background:#69b78b; animation:agent-presence-glow 1.8s ease-in-out infinite; }
-@keyframes agent-presence-glow { 0%,100% {opacity:.55;box-shadow:0 0 1px #69b78b33;} 50% {opacity:1;box-shadow:0 0 7px #69b78b99;} }
-@media(prefers-reduced-motion:reduce) { .agent-presence[data-state=running] {animation:none;box-shadow:0 0 5px #69b78b66;} }
-.agsplit .listcol .agent-presence { opacity:.55; animation:none; box-shadow:none; }

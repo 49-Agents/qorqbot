@@ -28,7 +28,7 @@ from qorqut.transport.mcp import MCPTransport
 from qorqut_operations.application import Application
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor, OperationRegistry
-from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal, new_id
+from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id
 from qorqut_operations.policy.resolver import PolicyResolver
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.signoffs.service import SignoffService

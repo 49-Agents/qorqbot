@@ -235,7 +235,7 @@ class WaitingForTheSendTests(CleanupCase):
         self.enqueue(message)
         self.cleanup.one()
         with self.bridge.read() as uow:
-            counts = store.status_counts(uow, self.bridge.now())
+            counts = store.status_counts(uow)
         self.assertEqual(counts["cleanup_failures"], [])
         self.assertEqual(counts["cleanup"].get("failed"), 1)
 

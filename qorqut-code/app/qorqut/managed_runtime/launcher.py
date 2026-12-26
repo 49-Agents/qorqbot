@@ -409,11 +409,6 @@ def inspect_host(state_dir, *, timeout: float = 3.0, clock=time.monotonic) -> In
         agent_client=hello.get("client") if isinstance(hello.get("client"), str) else None))
 
 
-def verify_host(state_dir, **options) -> VerifiedHost | None:
-    inspection = inspect_host(state_dir, **options)
-    return inspection.host if inspection.status == "running" else None
-
-
 def running_hosts(root, *, clean: bool = False) -> dict:
     """``{agent_id: VerifiedHost}`` for every verified host under ``root`` (``<runtime>/managed-agents``). With ``clean`` a
     directory whose lock is free has its stale socket, token and launch file removed. Hosts that are starting or unverified are

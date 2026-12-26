@@ -37,7 +37,6 @@ import base64
 import json
 import logging
 import os
-from pathlib import Path
 import secrets
 import shutil
 import subprocess
@@ -46,16 +45,15 @@ from urllib.parse import unquote, urlsplit
 
 from qorqut.composition.locations import agent_workspace_of
 from qorqut_operations.contracts import DomainError
-from qorqut_system import locks
 
-from . import tab_reference
+from . import control, tab_reference
+from .control import CdpError, Connection, session_command
 
 logger = logging.getLogger(__name__)
 
 COMMAND = "download"
 DEADLINE = 120           # Seconds for the whole command. An agent's tool call is given up on after 240.
 START_WAIT = 15          # Seconds a click gets to start a download before the reply says the file may be open in a tab.
-CALL_LIMIT = 10          # Seconds Chrome gets to answer one DevTools call.
 CLICK_LIMIT = 45         # Seconds the click gets, as any browser command has (bootstrap.browser.run).
 FOLDER = "work/downloads"
 STAGING = ".qorqut-download-"
@@ -114,39 +112,17 @@ PIECE = """(async () => {
 })()"""
 
 
-class CdpError(Exception):
-    """Chrome refused a DevTools call, or the page stopped answering."""
-
-
-class Connection:
-    """One DevTools connection, to a tab or to the browser itself: calls answered in order, the events Chrome sends kept for
-    the caller. Form 2 waits for the browser's download events, which come between calls or with no call at all."""
+class EventConnection(Connection):
+    """A DevTools connection that keeps the events Chrome sends for the caller. Form 2 waits for the browser's download
+    events, which come between calls or with no call at all."""
 
     def __init__(self, socket, *, clock=time.monotonic):
-        self._socket, self._calls, self._clock = socket, 0, clock
+        super().__init__(socket, clock=clock)
         self._events = deque()
 
-    def call(self, method, params=None):
-        """Make one DevTools call and return its result."""
-        self._calls += 1
-        number, message = self._calls, {"id": self._calls, "method": method, "params": params or {}}
-        deadline = self._clock() + CALL_LIMIT
-        try:
-            self._socket.send(json.dumps(message))
-            while True:
-                left = deadline - self._clock()
-                if left <= 0:
-                    raise TimeoutError()
-                reply = json.loads(self._socket.recv(timeout=left))
-                if reply.get("id") == number:
-                    break
-                if reply.get("method"):
-                    self._events.append(reply)
-        except Exception as error:
-            raise CdpError(f"{method}: {type(error).__name__}") from None
-        if "error" in reply:
-            raise CdpError(f"{method}: {(reply['error'] or {}).get('message')}")
-        return reply.get("result") or {}
+    def _received(self, message):
+        if message.get("method"):
+            self._events.append(message)
 
     def event(self, until):
         """The next event Chrome sends before ``until``, else None: what is already held, then what arrives meanwhile."""
@@ -173,11 +149,6 @@ class Connection:
             pass
 
 
-def _connect(address):
-    from websockets.sync.client import connect
-    return connect(address, proxy=None, max_size=None, open_timeout=5, close_timeout=2)
-
-
 def _page_address(port, tab):
     return f"ws://127.0.0.1:{port}/devtools/page/{tab}"
 
@@ -186,7 +157,6 @@ def _browser_address(port):
     """Where the browser itself answers over DevTools: download behaviour and download events belong to the browser, not to
     one tab. Raises ``BrowserError`` when it does not answer."""
     from qorqut.bootstrap.browser import BrowserError
-    from . import control
     try:
         version = control.devtools_json(port, "/json/version")
     except (OSError, ValueError):
@@ -424,7 +394,7 @@ def _clicked(connection, folder, click, until, *, clock=time.monotonic):
         _remove(staging)
 
 
-def on_tab(endpoint, session, pinned, *, ref, folder, click=None, connect=_connect, clock=time.monotonic):
+def on_tab(endpoint, session, pinned, *, ref, folder, click=None, connect=control.connect, clock=time.monotonic):
     """Save the file the tab of an ``agent-browser`` session gives into ``folder``: the document it shows, or with ``ref``
     the one clicking that element downloads. Returns the reply as a mapping."""
     from qorqut.bootstrap.browser import BrowserError
@@ -442,7 +412,7 @@ def on_tab(endpoint, session, pinned, *, ref, folder, click=None, connect=_conne
         if tab is None:
             return _failed(NO_TAB, "Open the page first, then run download again.")
         try:
-            connection = Connection(connect(_page_address(port, tab)), clock=clock)
+            connection = EventConnection(connect(_page_address(port, tab)), clock=clock)
         except Exception:
             return _failed(TAB_LOST, PAGE_ADVICE)
         try:
@@ -453,9 +423,7 @@ def on_tab(endpoint, session, pinned, *, ref, folder, click=None, connect=_conne
         finally:
             connection.close()
     try:
-        connection = Connection(connect(_browser_address(port)), clock=clock)
-    except BrowserError:
-        return _failed(BROWSER_UNAVAILABLE, BROWSER_ADVICE)
+        connection = EventConnection(connect(_browser_address(port)), clock=clock)
     except Exception:
         return _failed(BROWSER_UNAVAILABLE, BROWSER_ADVICE)
     try:
@@ -511,33 +479,18 @@ def runner(runtime, agent_id):
     """What runs the command in place of ``bootstrap.browser.run``: the same arguments in, the same
     ``(exit code, stdout, stderr)`` out, so everything around a browser command (locks, leases, replies) stays as it is."""
     def run(workspace, command, *, target, instance="", capture=True, pinned=False):
-        from qorqut.bootstrap import browser
         from qorqut.bootstrap.client import path_has_symlink
         endpoint, executable = target
-        session = browser.session_name(workspace, endpoint, instance)
-        directory = workspace / "work/browser" / session
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path_has_symlink(directory):
-            raise browser.BrowserError("Browser work directory crosses a symbolic link.")
         ref = _arguments(command[1:])
         folder = agent_workspace_of(runtime.paths, agent_id) / FOLDER
-        with (directory / "command.lock").open("a") as lock:
-            try:
-                # The session's own command lock: as captcha and tab-reference, no command of the same agent runs into the
-                # middle of this.
-                locks.acquire(lock, wait=False)
-            except BlockingIOError:
-                raise browser.BrowserError("Another browser command is running in this workspace; wait for it to finish.") from None
-            try:
-                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if path_has_symlink(folder):
-                    reply = _failed("Your downloads folder crosses a symbolic link, so nothing was saved.",
-                                    "Ask the owner to repair your workspace.")
-                else:
-                    reply = on_tab(endpoint, session, bool(pinned), ref=ref, folder=folder,
-                                   click=None if ref is None else _clicker(directory, endpoint, executable, session,
-                                                                           bool(pinned), ref))
-            finally:
-                locks.release(lock)
+        with session_command(workspace, endpoint, instance) as (session, directory):
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if path_has_symlink(folder):
+                reply = _failed("Your downloads folder crosses a symbolic link, so nothing was saved.",
+                                "Ask the owner to repair your workspace.")
+            else:
+                reply = on_tab(endpoint, session, bool(pinned), ref=ref, folder=folder,
+                               click=None if ref is None else _clicker(directory, endpoint, executable, session,
+                                                                       bool(pinned), ref))
         return (0 if "saved" in reply else 1), json.dumps(reply) + "\n", ""
     return run

@@ -36,12 +36,16 @@ def parse_utc(value: str | datetime | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def stamp_utc(dt: datetime | None, *, microseconds: bool = False) -> str | None:
+def stamp_utc(dt: datetime | None) -> str | None:
     """Format an aware datetime as a canonical UTC Z string."""
     if dt is None:
         return None
-    spec = "microseconds" if microseconds else "seconds"
-    return dt.astimezone(UTC).isoformat(timespec=spec).replace("+00:00", "Z")
+    return dt.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def restamp(value: str | datetime | None) -> str | None:
+    """A stored timestamp in the form ``stamp_utc`` gives, or None when it is missing or not one."""
+    return stamp_utc(parse_utc(value))
 
 
 def json_loads_safe(value: Any, default: Any) -> Any:
@@ -53,6 +57,12 @@ def json_loads_safe(value: Any, default: Any) -> Any:
         return json.loads(value)
     except (ValueError, TypeError):
         return default
+
+
+def json_dict(value: Any) -> dict[str, Any]:
+    """The stored JSON object, or an empty one for anything else."""
+    found = json_loads_safe(value, {})
+    return found if isinstance(found, dict) else {}
 
 
 def table_exists(connection, name: str) -> bool:
@@ -117,6 +127,10 @@ def project_ref(projects: dict[str, dict[str, Any]], project_id: str | None) -> 
     return {"id": project_id, "slug": project_id, "name": project_id, "archived": False}
 
 
+def scope_of(row) -> str:
+    return row["scope"] or ("project" if row["project_id"] else "global")
+
+
 def operational_timezone_name(explicit: str | None = None) -> str:
     if explicit:
         try:
@@ -139,11 +153,9 @@ def next_cron_times(
     tz_name: str,
     after: datetime,
     *,
-    count: int = NEXT_TIMES_LIMIT,
-    skip_fold: bool = True,
     first_stored: datetime | None = None,
 ) -> list[str]:
-    """Compute up to ``count`` future cron firing instants using background/schedule.py."""
+    """Compute up to ``NEXT_TIMES_LIMIT`` future cron firing instants using background/schedule.py."""
     try:
         tz = zone(tz_name)
         parse_cron(cron_expr)
@@ -154,42 +166,15 @@ def next_cron_times(
     if first_stored is not None:
         slots.append(stamp_utc(first_stored))
         cursor = max(after, first_stored)
-    while len(slots) < count:
+    while len(slots) < NEXT_TIMES_LIMIT:
         try:
             slot = next_slot(cron_expr, cursor, tz)
-            while skip_fold and slot.astimezone(tz).fold:
+            while slot.astimezone(tz).fold:
                 slot = next_slot(cron_expr, slot, tz)
         except RoutineError:
             break
         slots.append(stamp_utc(slot))
         cursor = slot
-    return slots
-
-
-def next_interval_times(
-    every_seconds: int,
-    anchor: datetime | None,
-    after: datetime,
-    *,
-    first_stored: datetime | None = None,
-    remaining: int | None = None,
-    count: int = NEXT_TIMES_LIMIT,
-) -> list[str]:
-    if every_seconds <= 0:
-        return []
-    limit = count if remaining is None else min(count, max(0, remaining))
-    if limit == 0:
-        return []
-    slots: list[str] = []
-    current = first_stored
-    if current is None:
-        if anchor is None:
-            return []
-        elapsed = max(0.0, (after - anchor).total_seconds())
-        current = anchor + timedelta(seconds=(int(elapsed // every_seconds) + 1) * every_seconds)
-    while len(slots) < limit:
-        slots.append(stamp_utc(current))
-        current = current + timedelta(seconds=every_seconds)
     return slots
 
 
@@ -239,6 +224,37 @@ def describe_interval(every_seconds: int) -> str:
     return f"Every {every_seconds} seconds"
 
 
+def last_firing(at: str | None, outcome: str | None, summary: str | None, cost_usd: float | None = None) -> dict[str, Any]:
+    return {"at": at, "outcome": outcome, "summary": summary, "cost_usd": cost_usd}
+
+
+def unclaimed_firings(connection, schedules: str) -> list:
+    """Firings the engine did not claim (``skipped_*``, ``claim_failed``) of the ``schedules`` a condition selects, newest first."""
+    if not (table_exists(connection, "schedule_firings") and table_exists(connection, "schedules")):
+        return []
+    return connection.execute(
+        "SELECT f.id, f.schedule_id, f.slot, f.fired_at, f.claim_outcome, f.detail, "
+        "s.name AS schedule_name, s.scope, s.project_id "
+        f"FROM schedule_firings f JOIN schedules s ON s.id = f.schedule_id AND {schedules} "
+        "WHERE f.claim_outcome != 'claimed' ORDER BY f.fired_at DESC, f.id DESC"
+    ).fetchall()
+
+
+def add_unclaimed(latest: dict[str, dict[str, Any]], firings) -> dict[str, dict[str, Any]]:
+    """``latest`` with each schedule's newest unclaimed firing where that is newer than what is there."""
+    seen: set[str] = set()
+    for row in firings:
+        sid = row["schedule_id"]
+        if sid in seen:
+            continue
+        seen.add(sid)
+        at = restamp(row["fired_at"])
+        current = latest.get(sid)
+        if current is None or (at and (current["at"] or "") < at):
+            latest[sid] = last_firing(at, row["claim_outcome"], row["detail"])
+    return latest
+
+
 def make_item(
     *,
     id: str,
@@ -251,7 +267,7 @@ def make_item(
     when_words: str,
     when_raw: dict[str, Any],
     timezone: str | None,
-    next_at: str | None,
+    next_at: str | None = None,
     next_times: list[str],
     status: str,
     status_reason: str | None = None,
@@ -262,7 +278,6 @@ def make_item(
     last_firing: dict[str, Any] | None = None,
     system_kind: str | None = None,
     collapse_group: str | None = None,
-    archived_project: bool = False,
     time_critical: bool = False,
     ended_at: str | None = None,
 ) -> dict[str, Any]:
@@ -279,16 +294,16 @@ def make_item(
         "when_words": when_words,
         "when_raw": when_raw,
         "timezone": timezone,
-        "next_at": next_at,
+        "next_at": next_times[0] if next_times else next_at,
         "next_times": next_times,
         "status": status,
         "status_reason": status_reason,
         "created_by": created_by or "unknown",
         "created_by_id": created_by_id,
-        "approved_by": approved_by,
+        "approved_by": approval["by"] if approval else approved_by,
         "approval": approval,
         "last_firing": last_firing,
-        "archived_project": archived_project,
+        "archived_project": bool(project and project.get("archived")),
         "time_critical": time_critical,
         "ended_at": ended_at,
     }

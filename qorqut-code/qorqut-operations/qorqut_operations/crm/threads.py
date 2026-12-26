@@ -17,7 +17,8 @@ from qorqut_operations.application.plans import PlanBuilder, apply_records, ref,
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.conversations import participants
 from qorqut_operations.discussion.events import emit_event
-from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, drop_legacy_subscription, follow_state
+from qorqut_operations.discussion.follows import (ThreadItem, auto_follow, can_follow, drop_legacy_subscription, follow_state,
+                                                   plan_follow)
 from qorqut_operations.discussion.follows import followers as follower_ids
 from qorqut_operations.discussion.threads import attach_event, message_view, plan_comment, read_messages, system_entry
 from qorqut_operations.tables.operations import table_context, table_namespace
@@ -147,13 +148,7 @@ class Threads:
             raise DomainError("forbidden", "Only an active participant of this namespace can follow its items")
         builder = self.builder(ctx, "tables_follow", args, "Follow table" if args["following"] else "Unfollow table")
         builder.expect(ref("data_tables", table["id"], ctx.project_id), table)
-        key = {"item_type": "table", "item_id": table["id"], "principal_id": ctx.principal_id}
-        existing = uow.repository("thread_follows", project_id=ctx.project_id).get(key)
-        values = {"following": int(args["following"]), "explicit": 1, "reason": "explicit", "updated_at": builder.at}
-        if existing:
-            builder.record("thread_follows", key, existing, values, label="follow")
-        else:
-            builder.record("thread_follows", key, None, {**key, **values, "created_at": builder.at}, label="follow")
+        plan_follow(builder, uow, item, args["following"])
         builder.effects.append("Changes only your own optional subscription to this table's discussion.")
         return builder.build()
 

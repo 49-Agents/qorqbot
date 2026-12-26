@@ -189,6 +189,15 @@ class RetentionEventAccess:
                     or run_ref.get('run_id') != (binding['run_id'] if binding is not None else None)):
                 raise DomainError('forbidden', 'The retained run does not match the canonical event')
 
+    def _evidence_access(self, ctx):
+        """The evidence gate under this event's authority, resolved again at every read."""
+        from .access import EvidenceAccess
+        gate = self
+        class EventEvidenceAccess(EvidenceAccess):
+            def _current(self, uow):
+                return gate._resolve(uow)[3]
+        return EventEvidenceAccess(self.runtime, ctx)
+
     def authorize_source(self, ref):
         if not isinstance(ref, dict) or not isinstance(ref.get('locator'), dict):
             raise DomainError('forbidden', 'Invalid linked retention source')
@@ -216,12 +225,7 @@ class RetentionEventAccess:
                         or kind == 'task' and ref.get('record_id') != target['id']
                         or kind == 'task_message' and ref.get('record_id') != loc.get('message_id')):
                     raise DomainError('forbidden', 'The source is not linked to this Task event')
-                from .access import EvidenceAccess
-                gate = self
-                class TaskEvidenceAccess(EvidenceAccess):
-                    def _current(self, uow):
-                        return gate._resolve(uow)[3]
-                TaskEvidenceAccess(self.runtime, ctx).authorize_source(ref)
+                self._evidence_access(ctx).authorize_source(ref)
                 if kind == 'task_message':
                     from qorqut_operations.discussion.threads import message_view
                     row = uow.connection.execute('''SELECT * FROM thread_messages WHERE project_id IS ?
@@ -243,12 +247,7 @@ class RetentionEventAccess:
                     # only the exact source linked to the retained input is read.
                     authorize_source(self.runtime, replace(ctx, source='mcp'), ref)
                     return
-                from .access import EvidenceAccess
-                gate = self
-                class EventEvidenceAccess(EvidenceAccess):
-                    def _current(self, uow):
-                        return gate._resolve(uow)[3]
-                EventEvidenceAccess(self.runtime, ctx).authorize_source(ref)
+                self._evidence_access(ctx).authorize_source(ref)
                 return
             if event['kind'] not in ('signoff', 'workflow_signoff'):
                 raise DomainError('forbidden', 'This event does not admit an external source')

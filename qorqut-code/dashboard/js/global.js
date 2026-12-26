@@ -14,19 +14,13 @@ const GLOBAL_PAGES = {
 // Reuse the actual project navigation and drawer glyphs, including placeholder pages.
 const GLOBAL_ICONS = {
   fleet: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${AICONS['share-2']}</svg>`,
-  learning: SVG_BRAIN,
   notes: T_VIEW_ICON.notes,
   globe: LN_SCOPE_BY_KEY.global.ico,
-  agents: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>',
   costs: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${AICONS.calculator}</svg>`,
-  calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 11h18"/></svg>',
   tables: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${AICONS.database}</svg>`,
-  signoffs: T_VIEW_ICON.signoffs,
   analytics: NAV_PROGRESS_ICON,
-  routines: T_VIEW_ICON.routines,
   settings: NAV_SETTINGS_ICON,
 };
-function globalIcon(name) { return GLOBAL_ICONS[name]; }
 // Top-level pages other than Agents carry one local way back; there is no global navigation menu.
 function syncWorkspaceNav() {
   $('#workspace-back').hidden = embeddedAgentPane || state.scope === 'global' && state.globalTab === 'agents';

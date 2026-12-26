@@ -31,13 +31,13 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import NAMESPACE_URL, uuid5
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, ref, schema, timestamp, utc_clock
 from qorqut_operations.contracts import (DomainError, ExpectedTarget, FieldChange, PreparedChange, PreviewResource,
-                                        ResourceRef, StructuredPreview, new_id, plain)
+                                        StructuredPreview, new_id, plain)
 
 from qorqut.agents.models import AgentProfile
 from qorqut.agents.operations import published_role_pin
@@ -47,7 +47,6 @@ from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.managed_runtime import account_errors, session_models
 
 from . import choice, folder, grants, store, turns, types, view as shown
-from . import types as session_types
 from .schema import SESSIONS
 
 LOG = logging.getLogger(__name__)
@@ -670,7 +669,7 @@ class Sessions:
             store.change(uow.connection, row['id'], state='waiting')
         return self.deliver(uow, row, kind, text, output)
 
-    def deliver(self, uow, row, kind, text, output=None, *, sender=None) -> str:
+    def deliver(self, uow, row, kind, text, output=None) -> str:
         """Record an update and deliver it to the manager as a direct message, as ``agents_message_send`` writes one."""
         update_id, at = new_id(), self.now()
         body = f'Session "{row["title"]}" ({row["id"]}): {kind}\n\n{text}'[:MESSAGE_LIMIT + 400]

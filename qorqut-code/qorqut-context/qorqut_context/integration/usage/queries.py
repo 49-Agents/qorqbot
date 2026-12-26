@@ -155,11 +155,11 @@ def _filters(input_id, start_date, end_date):
     return clauses, parameters
 
 
-def _scan(row, prefix: str = "") -> ScanRecord:
-    code = row[prefix + "error_code"]
-    return ScanRecord(row[prefix + "input_id"], row[prefix + "context_event_id"], row[prefix + "project_id"],
-                      row[prefix + "status"], None if code is None else {"code": code, "message": row[prefix + "error_message"]},
-                      row[prefix + "checked_at"])
+def _scan(row) -> ScanRecord:
+    code = row["error_code"]
+    return ScanRecord(row["input_id"], row["context_event_id"], row["project_id"],
+                      row["status"], None if code is None else {"code": code, "message": row["error_message"]},
+                      row["checked_at"])
 
 
 def _call(row) -> UsageCall:

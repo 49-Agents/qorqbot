@@ -25,7 +25,7 @@ import hashlib
 import json
 from typing import Any, Protocol
 
-from qorqut_operations.contracts import DomainError, canonical_bytes
+from qorqut_operations.contracts import DomainError, canonical_bytes, namespace_of as namespace
 from qorqut_operations.storage.relocation import MAXIMUM_TASKS
 from qorqut_operations.tasks.links import KEY as LINKS
 from qorqut_operations.tasks.models import DEFAULT_CONFIG, stored_fields, validate_task
@@ -43,10 +43,6 @@ FORMAT = 1
 # Core tables whose rows follow a moved Task. A host table that references a Task is classified by its own adapter; the
 # schema inventory test requires every foreign key to ``tasks`` to be named by one of the two.
 FOREIGN_KEY_CHILDREN = frozenset({"task_snooze_wakes", "crm_entries", "crm_activity_events"})
-
-
-def namespace(project_id) -> str:
-    return "global" if project_id is None else "project:" + project_id
 
 
 def scope_of(text):

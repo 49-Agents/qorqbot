@@ -47,10 +47,11 @@ function chat(network) {
     let session = null, conversation = null, inputs = [], held = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
     let stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;
     const live = () => alive, bindComposer = () => {}, saveDraft = () => {}, connect = () => {}, retry = () => {}, paintSession = () => {};
-    const showBanner = text => calls.banners.push(text);
+    let bannerText = '';
+    const showBanner = text => { bannerText = text; calls.banners.push(text); };
     const paint = (patch = {}, scroll) => { if (patch.entries) calls.paints.push({rows: patch.entries, scroll, busy: olderBusy}); };
     ${mountSource}
-    return {load, loadOlder, trimLoaded, queueTrim, invalidatePage, renderedBoundary, acceptedBubbles, openingBubble, newestPosition, olderAbove, earlier, entries,
+    return {showBanner, load, loadOlder, trimLoaded, queueTrim, invalidatePage, renderedBoundary, acceptedBubbles, openingBubble, newestPosition, olderAbove, earlier, entries,
       rows: () => orderedEntries(loadedParts()), keys: () => orderedEntries(loadedParts()).map(row => row.key), heldRows: () => held, olderCursor: () => older, lastRead: () => lastRead,
       restore() { generation++; loading = false; again = false; }, leave() { alive = false; }};`);
   const accepted = new Map(), opening = new Map();
@@ -314,6 +315,19 @@ test('an answer for another conversation, or one that arrives after the page cha
     release(); await flush();
     assert.equal(c.earlier.length, 0, change);
   }
+});
+
+test('the load failure banner goes once the retry succeeds, and another banner stays', async () => {
+  let offline = false;
+  const c = chat(() => { if (offline) throw new Error('offline'); return {conversation: A, entries: [entry('a1', 10)], older: null, session: null, inputs: [], cursor: 1}; });
+  await c.load(); await flush();
+  offline = true; await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), "Couldn't load. Retry");
+  offline = false; await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), '');
+  c.showBanner("Couldn't confirm. Try again");
+  await c.load(); await flush();
+  assert.equal(c.calls.banners.at(-1), "Couldn't confirm. Try again");
 });
 
 test('a failed read of the earlier conversation shows the usual banner and leaves the button for another try', async () => {

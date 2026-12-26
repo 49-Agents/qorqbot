@@ -324,6 +324,13 @@ def reopen_folder(path):
     os.chmod(path, DIRECTORY_MODE)
 
 
+def clear_read_only(path):
+    """Give the owner back the right to write ``path``, for a removal that was refused and is tried again.
+
+    The owner's write bit is the only one left. A link is followed, as ``os.chmod`` follows it."""
+    os.chmod(path, stat.S_IWRITE)
+
+
 @contextmanager
 def private_umask(mode=0o077):
     """Make everything created inside the block private, whatever the caller's own mask is.

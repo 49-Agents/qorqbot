@@ -33,7 +33,6 @@ from .schemas import (
 from .steps import TOOL, ancestors, step_issues, workflow_ref_uses
 from .util import is_id, load_cache_enabled, load_yaml, sha256_hex, split_frontmatter
 
-PACKAGES_DIR = "packages"
 MANIFEST_NAME = "agentic.yaml"
 
 
@@ -529,7 +528,7 @@ def _build_entry(catalog: Catalog, package: Package, raw: dict[str, Any]) -> Ent
                 continue
             resources.append(_resource(package, rel, source.files[rel]))
     elif kind == "tool":
-        definition = _build_tool_definition(catalog, package, ref, raw, text or "", root_path, problem)
+        definition = _build_tool_definition(catalog, package, text or "", root_path, problem)
         if definition is None:
             return None
         resources = definition.pop("_resources")
@@ -575,7 +574,7 @@ def _resource(package: Package, rel: str, info: FileEntry) -> ResourceInfo:
     return ResourceInfo(path=rel[len(package.dir) + 1 :], root_path=rel, sha256=info.sha256, size=info.size)
 
 
-def _build_tool_definition(catalog: Catalog, package: Package, ref: str, raw: dict[str, Any], text: str,
+def _build_tool_definition(catalog: Catalog, package: Package, text: str,
                            root_path: str, problem) -> dict[str, Any] | None:
     source = catalog.source
     try:
@@ -753,7 +752,7 @@ def _prune_unresolvable(catalog: Catalog, valid: dict[str, Entry], declared: dic
                         reason = "that entry is invalid"
                 else:
                     wanted = valid[target]
-                    reason = _kind_problem(entry, ref, wanted)
+                    reason = _kind_problem(entry, wanted)
                 if reason:
                     catalog.issues.append(Issue("broken_reference", f"{ref} requires {target}: {reason}",
                                                 package_id=entry.package_id, entry_ref=ref, path=entry.root_path))
@@ -762,7 +761,7 @@ def _prune_unresolvable(catalog: Catalog, valid: dict[str, Entry], declared: dic
                     break
 
 
-def _kind_problem(entry: Entry, ref: str, target: Entry) -> str | None:
+def _kind_problem(entry: Entry, target: Entry) -> str | None:
     if entry.kind != "workflow":
         return None
     for named, expected, what in workflow_ref_uses(entry.definition or {"steps": []}):

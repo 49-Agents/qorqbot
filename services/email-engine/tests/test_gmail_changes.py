@@ -5,7 +5,6 @@ Offline: ``test_gmail_fake.FakeGoogle`` answers over an ``httpx.MockTransport``.
 
 import base64
 import hashlib
-import re
 import unittest
 
 from engine_email.account import AccountAction

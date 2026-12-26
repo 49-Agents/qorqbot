@@ -8,16 +8,13 @@ from qorqut_operations.signoffs.inputs import validate_response
 from qorqut.management.identity import installation_owner
 from qorqut.native_chat import store
 from .authority import current_overseer
-
-
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+from .retention import _digest, canonical
 
 
 def response_revision(row):
     data = {'signoff_id': row['id'], 'proposal_revision': row['proposal_revision'],
             'payload_hash': row['payload_hash'], 'status_revision': row['status_revision']}
-    return hashlib.sha256(canonical(data).encode('utf-8')).hexdigest()
+    return _digest(data)
 
 
 def request_view(runtime, context, signoff_id):
@@ -105,7 +102,6 @@ def create_request(runtime, context, request_key, kind, arguments, question, ope
     from qorqut_agentic.overseer.views import Views
     from qorqut_agentic.util import check_operation_id
     from .archive import PrivateArchive
-    from .retention import _digest
 
     if (not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200
             or kind not in ('extraction', 'review', 'application') or not isinstance(arguments, dict)

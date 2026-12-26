@@ -580,8 +580,8 @@ function calendarPaintGrid(page, dates, allEvents, eventButton, hourHeight = 64)
 }
 
 // A red line across today's column at the current time in the app zone, while that time is on the grid.
-function calendarPlaceNow(page, startHour, endHour, now = new Date()) {
-  const parts = sjParts(now), hourHeight = parseFloat(page.style.getPropertyValue('--calendar-hour')) || 64;
+function calendarPlaceNow(page, startHour, endHour) {
+  const parts = sjParts(new Date()), hourHeight = parseFloat(page.style.getPropertyValue('--calendar-hour')) || 64;
   page.querySelectorAll('.calendar-now').forEach(line => { if (line.parentElement?.dataset.calendarDay !== parts?.date) line.remove(); });
   const column = parts && page.querySelector(`.calendar-day[data-calendar-day="${parts.date}"]`);
   const minutes = parts ? parts.hour*60 + Number(parts.time.slice(3)) : -1;

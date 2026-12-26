@@ -21,6 +21,8 @@ import json
 from pathlib import Path
 import sys
 
+from . import control
+
 WORLD = "qorqutCookieBanner"
 RETRY_AFTER = 5          # Seconds before reconnecting to a Chrome whose connection dropped or that is not answering yet.
 POLL = 1                 # Seconds between looks at the stop request while Chrome is silent.
@@ -32,10 +34,7 @@ def script() -> str:
 
 
 def _connect(port):
-    from websockets.sync.client import connect
-    from . import control
-    return connect(control.devtools_json(port, "/json/version")["webSocketDebuggerUrl"], proxy=None, max_size=None, open_timeout=5,
-                   close_timeout=2)
+    return control.connect(control.devtools_json(port, "/json/version")["webSocketDebuggerUrl"])
 
 
 class Installer:

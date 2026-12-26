@@ -38,9 +38,10 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from qorqut_operations.contracts import DomainError, utc_now
-from qorqut_system import locks, private_files
+from qorqut_system import private_files
 
-from . import captcha_solver, tab_reference
+from . import captcha_solver, idle_tabs, tab_reference
+from .control import CdpError, Connection, connect_tab, session_command
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,6 @@ DEADLINE = 150           # Seconds for the whole command. An agent's tool call i
 CLICK_WAIT = 8           # Seconds a clicked checkbox gets to turn green before the solver is asked.
 PAGE_WAIT = 25           # Seconds Cloudflare's own page gets to let the browser through.
 POLL = 0.5               # Seconds between looks at the page while waiting.
-CALL_LIMIT = 10          # Seconds Chrome gets to answer one DevTools call.
 SCAN_LIMIT = 40          # Documents of one tab that are read for step 1; a page with more frames than this is all adverts.
 MIN_SIDE = 40            # Pixels. A widget drawn smaller than this on a side has no checkbox to click.
 CHECKBOX_INSET = 30      # Pixels from a widget's left edge to the middle of its checkbox, when the widget hides where it is.
@@ -66,10 +66,6 @@ Widget = namedtuple("Widget", "kind sitekey invisible enterprise")
 Found = namedtuple("Found", "kind frame sitekey invisible enterprise clickable")
 
 _TURNSTILE_KEY = re.compile(r"/([0-3]x[0-9A-Za-z_-]{8,})(?:/|$)")
-
-
-class CdpError(Exception):
-    """Chrome refused a DevTools call, or the tab stopped answering."""
 
 
 def widget(url):
@@ -106,39 +102,20 @@ def _have(reply, *path):
     return reply
 
 
-class Tab:
+class Tab(Connection):
     """One DevTools connection to a tab. A frame of another site is a session of its own on the same connection."""
 
     def __init__(self, socket, source, *, clock=time.monotonic):
-        self._socket, self._calls, self._clock = socket, 0, clock
+        super().__init__(socket, clock=clock)
         self._run = "function(name, ...rest) { return (" + source + ")[name].apply(this, rest); }"
         self._roots, self._followed = {}, set()     # session -> the frame whose document it holds; sessions already followed
 
-    def call(self, method, params=None, session=None):
-        self._calls += 1
-        number, message = self._calls, {"id": self._calls, "method": method, "params": params or {}}
-        if session is not None:
-            message["sessionId"] = session
-        deadline = self._clock() + CALL_LIMIT
-        try:
-            self._socket.send(json.dumps(message))
-            while True:
-                left = deadline - self._clock()
-                if left <= 0:
-                    raise TimeoutError()
-                reply = json.loads(self._socket.recv(timeout=left))
-                params = reply.get("params") or {}
-                if reply.get("method") == "Target.attachedToTarget":
-                    self._roots[params.get("sessionId")] = (params.get("targetInfo") or {}).get("targetId")
-                elif reply.get("method") == "Target.detachedFromTarget":
-                    self._roots.pop(params.get("sessionId"), None)
-                elif reply.get("id") == number:
-                    break
-        except Exception as error:
-            raise CdpError(f"{method}: {type(error).__name__}") from None
-        if "error" in reply:
-            raise CdpError(f"{method}: {(reply['error'] or {}).get('message')}")
-        return reply.get("result") or {}
+    def _received(self, message):
+        params = message.get("params") or {}
+        if message.get("method") == "Target.attachedToTarget":
+            self._roots[params.get("sessionId")] = (params.get("targetInfo") or {}).get("targetId")
+        elif message.get("method") == "Target.detachedFromTarget":
+            self._roots.pop(params.get("sessionId"), None)
 
     def frames(self):
         """Every frame of the tab as ``{id: Frame}``, read afresh."""
@@ -379,7 +356,7 @@ def attempt(tab, *, key, provider=None, clock=time.monotonic, sleep=time.sleep, 
     def solve(found, url, sitekey, **details):
         left = deadline - clock()
         if left <= 0:
-            raise DomainError("captcha_solver_timeout", captcha_solver.REASONS["captcha_solver_timeout"])
+            raise captcha_solver._failure("captcha_solver_timeout")
         return solver(captcha_solver.task(found.kind, url, sitekey, invisible=found.invisible, enterprise=found.enterprise, **details),
                       key=key, provider=provider, wait=min(captcha_solver.SOLVE_LIMIT, left), clock=clock, sleep=sleep)
 
@@ -387,7 +364,7 @@ def attempt(tab, *, key, provider=None, clock=time.monotonic, sleep=time.sleep, 
     try:
         if found.kind == "recaptcha_v3":
             if not key:
-                raise DomainError("captcha_solver_no_key", captcha_solver.REASONS["captcha_solver_no_key"])
+                raise captcha_solver._failure("captcha_solver_no_key")
             return {**_v3(tab, found, solve), **site}
         state = _state(tab, found, frames, aim=found.clickable)
         if state.get("answered"):
@@ -426,31 +403,17 @@ def script():
     return Path(__file__).with_name("captcha.js").read_text(encoding="utf-8")
 
 
-def _connect(port, tab):
-    from websockets.sync.client import connect
-    return connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}", proxy=None, max_size=None, open_timeout=5, close_timeout=2)
-
-
-def _port(endpoint):
-    try:
-        parts = urlsplit(endpoint)
-        return parts.port if parts.scheme == "http" and parts.hostname == "127.0.0.1" else None
-    except ValueError:
-        return None
-
-
-def on_tab(endpoint, session, pinned, *, key, provider=None, connect=_connect, **options):
+def on_tab(endpoint, session, pinned, *, key, provider=None, connect=connect_tab, **options):
     """Handle the captcha on the tab an ``agent-browser`` session is bound to, and name that tab (``tab``) in the outcome.
     Which tab that is, is read where the idle-tab sweeper reads it: asking the session would open a stray tab when it has none."""
     from qorqut.bootstrap.browser import BrowserError
-    from . import control, idle_tabs
-    port = _port(endpoint)
+    port = idle_tabs._port(endpoint)
     if port is None:
         return _failed("captcha_browser_unsupported", "The captcha tool works only in a browser on this computer.")
     idle_tabs.before_command(endpoint, session, pinned)        # the tab counts as used, and is loaded again if it was unloaded
     bound = idle_tabs.note_use(session)
     try:
-        open_tabs = [page.get("id") for page in control.devtools_json(port, "/json/list") if isinstance(page, dict) and page.get("type") == "page"]
+        open_tabs = [page.get("id") for page in idle_tabs.pages(port)]
     except (OSError, ValueError):
         raise BrowserError("The browser did not answer. Nothing was done.") from None
     if bound not in open_tabs:
@@ -522,7 +485,7 @@ def owner_reply(outcome, instance, reply, endpoint=None):
         named = tab_reference.reference(tab_reference.browser_agent(instance), outcome["tab"])
     if named is None:
         return reply
-    port = _port(endpoint) if endpoint else None
+    port = idle_tabs._port(endpoint) if endpoint else None
     label = tab_reference.describe(port, outcome["tab"]) if port else {}
     return {**reply, "next": f"{reply['next']} {tab_reference.SHOW_FIELD}", "reference": named, **label}
 
@@ -531,27 +494,12 @@ def runner(runtime, agent_id):
     """What runs the command in place of ``bootstrap.browser.run``: the same arguments in, the same
     ``(exit code, stdout, stderr)`` out, so everything around a browser command (locks, leases, replies) stays as it is."""
     def run(workspace, _command, *, target, instance="", capture=True, pinned=False):
-        from qorqut.bootstrap import browser
-        from qorqut.bootstrap.client import path_has_symlink
         endpoint, _executable = target
-        session = browser.session_name(workspace, endpoint, instance)
-        directory = workspace / "work/browser" / session
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if path_has_symlink(directory):
-            raise browser.BrowserError("Browser work directory crosses a symbolic link.")
-        with (directory / "command.lock").open("a") as lock:
-            try:
-                # The session's own command lock: no click or navigation of the same agent runs into the middle of this.
-                locks.acquire(lock, wait=False)
-            except BlockingIOError:
-                raise browser.BrowserError("Another browser command is running in this workspace; wait for it to finish.") from None
-            try:
-                started = time.monotonic()
-                key, provider = settings(runtime)
-                outcome = on_tab(endpoint, session, bool(pinned), key=key, provider=provider)
-                seconds = round(time.monotonic() - started, 1)
-            finally:
-                locks.release(lock)
+        with session_command(workspace, endpoint, instance) as (session, _directory):
+            started = time.monotonic()
+            key, provider = settings(runtime)
+            outcome = on_tab(endpoint, session, bool(pinned), key=key, provider=provider)
+            seconds = round(time.monotonic() - started, 1)
         entry = {"at": utc_now(), "agent": agent_id, "seconds": seconds,
                  **{name: outcome.get(name) for name in ("captcha", "host", "type", "method", "code", "cost") if outcome.get(name) is not None}}
         record(runtime.paths.runtime, entry)

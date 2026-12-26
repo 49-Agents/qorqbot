@@ -17,8 +17,7 @@ conversation). The archived transcript is read through ``transcripts.event_parts
 from the archived ``tool-results/`` folder). An event of the records producer (``db:`` source) shows its text in
 ``events_text``. ``None`` when the body cannot be read now.
 
-``read_body(instance_root, source)`` is the older, source-only form: it reads nothing (``None``). A caller that has no event
-can inject its own body reader as ``Ctx.body``; ``Ctx.event_body``, when set, is used first.
+A caller that has no event can inject its own body reader as ``Ctx.body``; ``Ctx.event_body``, when set, is used first.
 
 Paging
 ------
@@ -40,7 +39,6 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 import json
-from pathlib import Path
 import re
 import sqlite3
 from typing import Callable
@@ -75,10 +73,6 @@ COLUMNS = ('e.id, e.ts, e.ts_end, e.agent_id, e.actor, e.target, e.kind, e.summa
 
 # ----- the store -------------------------------------------------------------------------------------------------------
 
-def trace_path(instance_root) -> Path:
-    return store.trace_path(instance_root)
-
-
 def open_trace(instance_root) -> sqlite3.Connection:
     """A read-only connection to the Trace file (see the module docstring)."""
     try:
@@ -91,11 +85,6 @@ def open_trace(instance_root) -> sqlite3.Connection:
         raise DomainError('trace_unavailable', f'The Trace cannot be read now ({error})', retryable=True) from None
     connection.execute('PRAGMA query_only=1')
     return connection
-
-
-def read_body(instance_root, source) -> str | None:
-    """The source-only body reader: it reads nothing. Bodies are read by event (``read_event_body``)."""
-    return None
 
 
 TOOL_LIKE = ('tool_call', 'email_read', 'browser_action', 'agent_message_sent', 'signoff_raised')
@@ -278,8 +267,8 @@ def fit(text: str, room: int, shape: Callable[[str], str] = lambda part: part) -
     return low
 
 
-def indent(text: str, by=INDENT) -> str:
-    return '\n'.join(by + line if line else line for line in text.split('\n'))
+def indent(text: str) -> str:
+    return '\n'.join(INDENT + line if line else line for line in text.split('\n'))
 
 
 # ----- cursors ---------------------------------------------------------------------------------------------------------
@@ -321,19 +310,19 @@ class Query:
     agent_id: str | None = None
     kinds: tuple | None = None
 
-    def clause(self, alias='e'):
+    def clause(self):
         where, params = [], []
         if self.lo is not None:
-            where.append(f'{alias}.ts >= ?')
+            where.append('e.ts >= ?')
             params.append(self.lo)
         if self.hi is not None:
-            where.append(f'{alias}.ts < ?')
+            where.append('e.ts < ?')
             params.append(self.hi)
         if self.agent_id is not None:
-            where.append(f'EXISTS (SELECT 1 FROM event_agents a WHERE a.event_id = {alias}.id AND a.agent_id = ?)')
+            where.append('EXISTS (SELECT 1 FROM event_agents a WHERE a.event_id = e.id AND a.agent_id = ?)')
             params.append(self.agent_id)
         if self.kinds:
-            where.append(f'{alias}.kind IN ({",".join("?" * len(self.kinds))})')
+            where.append(f'e.kind IN ({",".join("?" * len(self.kinds))})')
             params.extend(self.kinds)
         return (' AND '.join(where) or '1'), params
 
@@ -382,11 +371,6 @@ def actor(event, ctx) -> str:
     """The name of who an event is from."""
     sender = ctx.sender(event)
     return ctx.name(sender) if sender else who(event.actor, ctx)
-
-
-def failed(event) -> bool:
-    status = event.refs.get('status')
-    return bool(event.refs.get('is_error')) or (isinstance(status, str) and status.lower() in ('error', 'failed'))
 
 
 def parse_body(body):
@@ -989,9 +973,8 @@ def search_page(connection, query, text, ctx, *, cursor=None, budget=PAGE_CHARAC
 
 # ----- trace_overview --------------------------------------------------------------------------------------------------
 
-def failed_sql(alias='e'):
-    return (f"({alias}.kind = 'tool_call' AND (json_extract({alias}.refs_json,'$.is_error') IN (1,'true') OR "
-            f"json_extract({alias}.refs_json,'$.status') IN ('error','failed')))")
+FAILED = ("(e.kind = 'tool_call' AND (json_extract(e.refs_json,'$.is_error') IN (1,'true') OR "
+          "json_extract(e.refs_json,'$.status') IN ('error','failed')))")
 
 
 def overview(connection, query, ctx, *, label='all agents', budget=PAGE_CHARACTERS - PAGE_RESERVE) -> dict:
@@ -1014,13 +997,12 @@ def overview(connection, query, ctx, *, label='all agents', budget=PAGE_CHARACTE
         per_hour[local.replace(minute=0, second=0, microsecond=0)] += number
         per_day[local.date()] += number
         hour_of_day[local.hour] += number
-    broken = failed_sql()
     tool_totals = {tool: (calls, errors) for tool, calls, errors in connection.execute(
-        f"SELECT json_extract(e.refs_json,'$.tool'), COUNT(*), SUM({broken}) FROM events e WHERE e.kind = 'tool_call' AND {where} "
-        f'GROUP BY 1 HAVING SUM({broken}) > 0', params).fetchall()}
+        f"SELECT json_extract(e.refs_json,'$.tool'), COUNT(*), SUM({FAILED}) FROM events e WHERE e.kind = 'tool_call' AND {where} "
+        f'GROUP BY 1 HAVING SUM({FAILED}) > 0', params).fetchall()}
     failures = connection.execute(
         "SELECT json_extract(e.refs_json,'$.tool'), COALESCE(json_extract(e.refs_json,'$.error_code'), json_extract(e.refs_json,'$.status'), ''), "
-        f'COUNT(*) FROM events e WHERE {broken} AND {where} GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2', params).fetchall()
+        f'COUNT(*) FROM events e WHERE {FAILED} AND {where} GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2', params).fetchall()
     starts = defaultdict(lambda: defaultdict(int))
     for agent, kind, number in connection.execute(
             f"SELECT COALESCE(e.agent_id, ''), e.kind, COUNT(*) FROM events e WHERE e.kind IN ('session_start', 'process_start', "

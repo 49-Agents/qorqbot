@@ -13,8 +13,8 @@ const srcScopeKey = scope => scope.kind === 'root' ? 'root' : `project:${scope.i
 const srcOpPath = (scope, op) => scope.kind === 'root' ? `/root/operations/${op}` : `/project/${encodeURIComponent(scope.id)}/operations/${op}`;
 // Only the three raw-document reads select the bounded library, by naming their one owning namespace; no other operation takes `scope`.
 const SRC_RAW_READS = new Set(['context_get', 'context_list', 'context_search']);
-const srcRead = (scope, op, args, signal = pageReads.signal) =>
-  pageReadPost(srcOpPath(scope, op), SRC_RAW_READS.has(op) ? {scope: scope.kind === 'root' ? 'shared' : 'project', ...args} : args, signal).then(coreData);
+const srcRead = (scope, op, args) =>
+  pageReadPost(srcOpPath(scope, op), SRC_RAW_READS.has(op) ? {scope: scope.kind === 'root' ? 'shared' : 'project', ...args} : args).then(coreData);
 const SRC_COPY = {loadFailed: "Couldn't load. Retry", saveFailed: "Couldn't save. Try again", changed: 'Changed since you opened it. Refresh', unconfirmed: "Couldn't confirm. Try again"};
 
 // ------------------------------------------------------------- filing presentation
@@ -38,9 +38,9 @@ function srcFilingLabel(filing) {
 // States that can still change without anyone acting: worth a bounded view-only refresh.
 const srcActive = filing => ['queued', 'processing', 'discard_requested'].includes(filing?.state) ||
   (filing?.state === 'published' && (filing.completion_state === 'pending' || filing.completion_state == null));
-function srcFilingChip(filing, extra = '') {
+function srcFilingChip(filing) {
   const l = srcFilingLabel(filing);
-  return `<span class="cnt src-state is-${esc(l.tone)}" data-src-state="${esc(l.key)}">${esc(l.label)}${extra}</span>`;
+  return `<span class="cnt src-state is-${esc(l.tone)}" data-src-state="${esc(l.key)}">${esc(l.label)}</span>`;
 }
 // One compact line for notes, journals and lists. `changed` says the live text differs from what was submitted.
 function srcFilingLine(filing, {changed = false} = {}) {
@@ -59,7 +59,7 @@ const srcInvoke = async (scope, op, args, options) => {
   return coreData(result);
 };
 // inspect() -> {args, options} | {suppress: message}. It runs once per decision; an uncertain outcome repeats the stored request.
-async function srcAct({scope, op, target, inspect, report, refresh, live, success, validate}) {
+async function srcAct({scope, op, target, inspect, report, refresh, live, success}) {
   const id = `${srcScopeKey(scope)}|${op}|${target}`;
   if (srcBusy.has(id)) return;
   srcBusy.add(id);
@@ -74,9 +74,8 @@ async function srcAct({scope, op, target, inspect, report, refresh, live, succes
       srcAttempts.set(id, attempt);
     }
     if (live()) report('Sending…', 'info');
-    let result;
     try {
-      result = await srcInvoke(scope, op, attempt.args, {...attempt.options, idempotency_key: attempt.key});
+      await srcInvoke(scope, op, attempt.args, {...attempt.options, idempotency_key: attempt.key});
     } catch (error) {
       if (srcUncertain(error)) { if (live()) report(SRC_COPY.unconfirmed, 'warn'); return; }
       srcAttempts.delete(id);
@@ -84,12 +83,8 @@ async function srcAct({scope, op, target, inspect, report, refresh, live, succes
       if (srcConflict(error)) await refresh();
       return;
     }
-    if (validate && !validate(result)) {   // sent, but the answer is not a recognizable result: unconfirmed, the same request may be repeated
-      if (live()) report(SRC_COPY.unconfirmed, 'warn');
-      return;
-    }
     srcAttempts.delete(id);
-    if (live()) { report(typeof success === 'function' ? success(result) : success, 'ok'); await refresh(); }
+    if (live()) { report(success, 'ok'); await refresh(); }
   } finally { srcBusy.delete(id); if (live()) await refresh(true); }
 }
 // The decision is bound to the revision the owner was shown (`shown`). A preflight that sees another revision sends nothing:
@@ -126,10 +121,10 @@ function srcMountSource(host, scope, docId, opts = {}) {
     const names = Array.isArray(doc.participants) ? doc.participants.map(p => p?.name).filter(Boolean).join(', ') : '';
     host.querySelector('[data-src-meta]').innerHTML = [chip('with', names), chip('on', doc.occurred_on), ...(Array.isArray(doc.tags) ? doc.tags.map(t => chip('', t)) : [])].join('');
   };
-  const paintFiling = (busy = false) => {
+  const paintFiling = () => {
     const doc = state.doc; if (!doc) return;
     const filing = doc.filing;
-    busy = busy || [...srcBusy].some(id => id.endsWith(`|${docId}`));
+    const busy = [...srcBusy].some(id => id.endsWith(`|${docId}`));
     const processedNow = filing && filing.status === 'processed' && filing.operation !== 'remove' && filing.completion_state === 'applied';
     const retryable = filing?.retryable === true;
     const addLabel = !filing || filing.state === 'unfiled' ? 'Add to Context' : 'Retry';
@@ -341,4 +336,4 @@ function srcQueueBits(queue) {
 const srcQueueHtml = queue => srcQueueBits(queue).map(b => `<span class="${esc(b.tone === 'bad' ? 'bad' : b.tone === 'run' ? 'run' : '')}" data-src-queue>${esc(b.text)}</span>`).join('');
 // Bounded view-only read of the Context process view (project: /project/<slug>/context, Global: /root/context).
 const srcProcessesPath = scope => `${scope.kind === 'root' ? '/root' : `/project/${encodeURIComponent(scope.id)}`}/context?view=processes`;
-const srcReadProcesses = (scope, signal = pageReads.signal) => pageRead(srcProcessesPath(scope), {signal});
+const srcReadProcesses = scope => pageRead(srcProcessesPath(scope));

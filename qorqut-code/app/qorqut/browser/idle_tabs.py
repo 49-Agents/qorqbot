@@ -40,6 +40,8 @@ from urllib.parse import quote, urlsplit
 
 from qorqut_system import private_files
 
+from . import control
+
 IDLE_LIMIT = 30 * 60     # Seconds without use after which a tab is unloaded. Long enough to wait for an owner's answer.
 SWEEP_EVERY = 60         # Seconds between looks at the browser's tabs.
 WAKE_WAIT = 15           # Seconds a command waits at most for its tab's page to load again; then it runs anyway.
@@ -156,13 +158,7 @@ def recent_watches(now, marks):
 
 
 def pages(port):
-    from . import control
     return [item for item in control.devtools_json(port, "/json/list") if isinstance(item, dict) and item.get("type") == "page"]
-
-
-def _connect(port, tab):
-    from websockets.sync.client import connect
-    return connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}", proxy=None, max_size=None, open_timeout=5, close_timeout=2)
 
 
 def _call(socket, number, method, params=None):
@@ -175,7 +171,7 @@ def _call(socket, number, method, params=None):
             return reply.get("result") or {}
 
 
-def park(port, page, *, connect=_connect):
+def park(port, page, *, connect=control.connect_tab):
     """Unload one tab: the same tab now shows the small page, and its own page is one step back in its history. False
     when the page stays as it is.
 
@@ -203,7 +199,7 @@ def park(port, page, *, connect=_connect):
         socket.close()
 
 
-def wake(port, tab, wait=WAKE_WAIT, *, connect=_connect, clock=time.monotonic, sleep=time.sleep):
+def wake(port, tab, wait=WAKE_WAIT, *, connect=control.connect_tab, clock=time.monotonic, sleep=time.sleep):
     """Load an unloaded tab's page again and wait at most ``wait`` seconds until it has loaded. A command should find
     its page; the owner's live view would rather show it loading and waits 0 seconds."""
     socket = connect(port, tab)

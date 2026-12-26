@@ -49,17 +49,6 @@ def issue(database, session_id, class_id):
     return token
 
 
-def revoke(database, session_id):
-    """Revoke every unrevoked bearer of one session; nothing else changes."""
-    from qorqut_operations.application.engine import Application
-
-    if not isinstance(session_id, str) or not session_id:
-        raise DomainError("validation_error", "A session id is required")
-    with database.transaction() as uow:
-        Application.ensure_writes_open(uow)
-        _revoke_rows(uow, _installation_owner(uow), session_id)
-
-
 def _require_identifiers(session_id, class_id):
     for value in (session_id, class_id):
         if not isinstance(value, str) or not value or len(value) > 200:

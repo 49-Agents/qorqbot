@@ -91,16 +91,13 @@ class DocumentStore:
             raise DomainError("busy", "Document has an unfinished application", retryable=True)
         return row
 
-    def collection(self, ctx, uow, *, kinds=None, agent_id=UNSET, include_archived=False):
+    def collection(self, ctx, uow, *, kinds=None):
         result = rows(uow, "documents", ctx.project_id)
         if not is_owner(ctx, uow):
             result = [row for row in result if row["kind"] not in JOURNAL_KINDS]
-        result = [row for row in result if row['kind'] != 'working_memory']
-        if not include_archived: result = [row for row in result if not row.get("archived")]
+        result = [row for row in result if row['kind'] != 'working_memory' and not row.get("archived")]
         if kinds is not None:
             result = [row for row in result if row["kind"] in kinds]
-        if agent_id is not UNSET:
-            result = [row for row in result if row["owning_agent_id"] == agent_id]
         return [{**row, "metadata_json": projection(row, uow)} if row["kind"] in {"context_topic", "context_note", "context_person", "content"} else row for row in result]
 
     def read_bytes(self, row, uow):
@@ -163,7 +160,7 @@ class DocumentStore:
             result["signoff_id"] = sources[0] if len(sources) == 1 else None
         return result
 
-    def _file(self, builder, uow, identity, path, project_id, before, after, *, namespace=None, label=None, binary=False):
+    def _file(self, builder, uow, identity, path, project_id, before, after, *, namespace=None, binary=False):
         resource = self.file_ref(identity, path, project_id, namespace=namespace)
         actual = file_hash(self._file_target(resource, uow).resolve())
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
@@ -172,11 +169,11 @@ class DocumentStore:
         builder.targets[resource] = ExpectedTarget(resource, content_hash=digest, exists=before is not None)
         builder.changes.append(PreparedChange("file", resource, "delete" if after is None else "write",
                                              file_values(after, before_hash=digest)))
-        preview = PreviewResource("documents", identity, label or path)
+        preview = PreviewResource("documents", identity, path)
         builder.resources.append(preview)
         if binary:
             builder.effects.append(f"{'Deletes' if after is None else 'Writes'} asset {path}: {len(after or b'')} bytes.")
-            return resource
+            return
         try:
             old, new = (before or b"").decode(), (after or b"").decode()
         except UnicodeDecodeError:
@@ -184,7 +181,6 @@ class DocumentStore:
         else:
             diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), fromfile=path, tofile=path))
             builder.previews.append(TextPreview(preview, old, new, diff))
-        return resource
 
     def write(self, builder, uow, *, kind, body=None, metadata=None, data=None, before=None, identity=None,
               path=None, expected_revision=None, expected_content_hash=None, agent_id=None,

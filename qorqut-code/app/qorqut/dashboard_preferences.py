@@ -1,4 +1,5 @@
 """Owner UI preferences, outside versioned releases and operational records."""
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -12,6 +13,19 @@ def _owner_file(runtime_directory, owner_id, suffix):
     return Path(runtime_directory) / 'dashboard-preferences' / (hashlib.sha256(owner_id.encode()).hexdigest() + suffix)
 
 
+@contextmanager
+def _locked(path):
+    """Hold the cross-process lock of one preferences file; its folder is made first."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a') as lock, locks.held(lock):
+        yield
+
+
+def _save(path, value, prefix):
+    private_files.replace_entry(path.parent, path.name, json.dumps(value).encode(), mode=0o600, prefix=prefix, chmod=False)
+    private_files.fsync_directory(path.parent)
+
+
 def testing_mode(runtime_directory, owner_id, change=None):
     """Read or set the owner's explicit Testing mode preference.
 
@@ -21,29 +35,25 @@ def testing_mode(runtime_directory, owner_id, change=None):
     """
     path = _owner_file(runtime_directory, owner_id, '.testing-mode.json')
 
-    def read():
-        if not path.exists():
-            return False
-        try:
-            saved = json.loads(path.read_text())
-        except (OSError, ValueError, UnicodeError):
-            raise DomainError('operation_failed', 'The saved Testing mode preference could not be read') from None
-        if not isinstance(saved, dict) or set(saved) != {'enabled'} or type(saved['enabled']) is not bool:
-            raise DomainError('operation_failed', 'The saved Testing mode preference is not valid')
-        return saved['enabled']
+    def valid(value):
+        return isinstance(value, dict) and set(value) == {'enabled'} and type(value['enabled']) is bool
 
     if change is not None:
-        if not isinstance(change, dict) or set(change) != {'enabled'} or type(change['enabled']) is not bool:
+        if not valid(change):
             raise DomainError('validation_error', 'Supply exactly an enabled boolean')
-        enabled = change['enabled']
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_suffix('.lock').open('a') as lock:
-            with locks.held(lock):
-                private_files.replace_entry(path.parent, path.name, json.dumps({'enabled': enabled}).encode(),
-                                            mode=0o600, prefix='.testing-mode-', chmod=False)
-                private_files.fsync_directory(path.parent)
-        return {'enabled': enabled}
-    return {'enabled': read()}
+        saved = {'enabled': change['enabled']}
+        with _locked(path):
+            _save(path, saved, '.testing-mode-')
+        return saved
+    if not path.exists():
+        return {'enabled': False}
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError, UnicodeError):
+        raise DomainError('operation_failed', 'The saved Testing mode preference could not be read') from None
+    if not valid(saved):
+        raise DomainError('operation_failed', 'The saved Testing mode preference is not valid')
+    return saved
 
 
 def pins(runtime_directory, owner_id, change=None):
@@ -53,34 +63,29 @@ def pins(runtime_directory, owner_id, change=None):
     writes set a desired value rather than toggling it. An empty saved list is
     authoritative, so stale browser caches never resurrect removed pins.
     """
-    directory = Path(runtime_directory) / 'dashboard-preferences'
-    directory.mkdir(parents=True, exist_ok=True)
     # Owner identity comes from the authenticated installation, never the URL.
-    path = directory / (hashlib.sha256(owner_id.encode()).hexdigest() + '.json')
-    with path.with_suffix('.lock').open('a') as lock:
-        with locks.held(lock):
-            saved = json.loads(path.read_text()) if path.exists() else None
-            ids = list(saved['pinned_agents']) if saved is not None else []
-            if change is not None:
-                if set(change) == {'initialize'}:
-                    incoming = change['initialize']
-                    if not isinstance(incoming, list) or len(incoming) > 200 or any(not isinstance(x, str) or not 1 <= len(x) <= 200 for x in incoming):
-                        raise DomainError('validation_error', 'Invalid saved agent pins')
-                    if saved is None: ids = list(dict.fromkeys(incoming))
-                elif set(change) == {'agent_id', 'pinned'}:
-                    identity = change['agent_id']
-                    if not isinstance(identity, str) or not 1 <= len(identity) <= 200 or type(change['pinned']) is not bool:
-                        raise DomainError('validation_error', 'Supply an agent ID and pinned boolean')
-                    ids = [x for x in ids if x != identity]
-                    if change['pinned']: ids.append(identity)
-                    if len(ids) > 200: raise DomainError('validation_error', 'Too many agent pins')
-                else:
-                    raise DomainError('validation_error', 'Invalid pin preference update')
-                private_files.replace_entry(directory, path.name, json.dumps({'pinned_agents': ids}).encode(),
-                                            mode=0o600, prefix='.pins-', chmod=False)
-                private_files.fsync_directory(directory)
-                saved = {'pinned_agents': ids}
-            return {'initialized': saved is not None, 'pinned_agents': ids}
+    path = _owner_file(runtime_directory, owner_id, '.json')
+    with _locked(path):
+        saved = json.loads(path.read_text()) if path.exists() else None
+        ids = list(saved['pinned_agents']) if saved is not None else []
+        if change is not None:
+            if set(change) == {'initialize'}:
+                incoming = change['initialize']
+                if not isinstance(incoming, list) or len(incoming) > 200 or any(not isinstance(x, str) or not 1 <= len(x) <= 200 for x in incoming):
+                    raise DomainError('validation_error', 'Invalid saved agent pins')
+                if saved is None: ids = list(dict.fromkeys(incoming))
+            elif set(change) == {'agent_id', 'pinned'}:
+                identity = change['agent_id']
+                if not isinstance(identity, str) or not 1 <= len(identity) <= 200 or type(change['pinned']) is not bool:
+                    raise DomainError('validation_error', 'Supply an agent ID and pinned boolean')
+                ids = [x for x in ids if x != identity]
+                if change['pinned']: ids.append(identity)
+                if len(ids) > 200: raise DomainError('validation_error', 'Too many agent pins')
+            else:
+                raise DomainError('validation_error', 'Invalid pin preference update')
+            saved = {'pinned_agents': ids}
+            _save(path, saved, '.pins-')
+        return {'initialized': saved is not None, 'pinned_agents': ids}
 
 
 # What the owner's dashboards show, as set from outside a browser: theme, text size and the four desktop alerts.
@@ -128,17 +133,11 @@ def display(runtime_directory, owner_id, change=None):
         return answer(read())
     if not isinstance(change, dict) or not change or any(not valid(name, value) for name, value in change.items()):
         raise DomainError('validation_error', 'Supply display fields with allowed values: ' + ', '.join(sorted(DISPLAY_FIELDS)))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix('.lock').open('a') as lock:
-        with locks.held(lock):
-            fields = read()
-            revision = answer(fields)['revision']
-            for name in sorted(change):
-                revision += 1
-                fields[name] = {'value': change[name], 'revision': revision}
-            private_files.replace_entry(path.parent, path.name, json.dumps({'fields': fields}).encode(), mode=0o600,
-                                        prefix='.display-', chmod=False)
-            private_files.fsync_directory(path.parent)
+    with _locked(path):
+        fields = read()
+        for revision, name in enumerate(sorted(change), answer(fields)['revision'] + 1):
+            fields[name] = {'value': change[name], 'revision': revision}
+        _save(path, {'fields': fields}, '.display-')
     return answer(fields)
 
 
@@ -162,11 +161,9 @@ def operational_timezone(runtime_directory, change=None):
     if not isinstance(change, dict) or set(change) != {'timezone'}:
         raise DomainError('validation_error', 'Supply exactly a timezone name')
     name = local_time.valid_zone(change['timezone'])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix('.lock').open('a') as lock:
-        with locks.held(lock):
-            atomic_write(path, json.dumps({'timezone': name}).encode(), mode=0o600)
-            local_time.set_owner_timezone(name)
+    with _locked(path):
+        atomic_write(path, json.dumps({'timezone': name}).encode(), mode=0o600)
+        local_time.set_owner_timezone(name)
     return view()
 
 

@@ -108,8 +108,8 @@ class AttentionRuntime:
     def _now(self):
         return _stamp(datetime.now(timezone.utc))
 
-    def _text(self, uow, agent_id, kind, *, with_board_key=False):
-        """The one board reminder text shared by the hook and chat routes; reads only."""
+    def _text(self, uow, agent_id, kind):
+        """The one board reminder text shared by the hook and chat routes, with its board key; reads only."""
         from qorqut.agents import attention_prompt
         view = self.runtime.application.policy.agent_resolver.require_agentic_view()
         with view.read_snapshot():
@@ -117,7 +117,7 @@ class AttentionRuntime:
         state = self.attention.state(uow, agent_id)
         snapshot = self._snapshot(uow, agent_id, state)
         text = attention_prompt.render(kind, snapshot, instructions=instructions)
-        return (text, _board_key(snapshot.get('board_counted'))) if with_board_key else text
+        return text, _board_key(snapshot.get('board_counted'))
 
     def _snapshot(self, uow, agent_id, state):
         """Bounded Todo board projection through authorized lifecycle-only reads."""
@@ -483,19 +483,15 @@ class AttentionRuntime:
             # writer. The existing checkpoint revalidates this exact claim
             # immediately before the native input is submitted.
             with labelled(self.runtime.database, 'agents.attention_delivery.send_due'), self.runtime.database.read() as uow:
-                if kind in ('board_normal', 'board_reassess'):
-                    text, key = self._text(uow, agent, kind, with_board_key=True)
-                else:
-                    text, key = self._text(uow, agent, kind), None
-            if kind in ('board_normal', 'board_reassess'):
-                with self.runtime.database.transaction(operation='attention.record_board_key') as uow:
-                    if key is None:
-                        row = uow.connection.execute('SELECT * FROM attention_reminders WHERE id=?', (occurrence_id,)).fetchone()
-                        self._settle_chat(uow, row, None, self._now(), clear_board_key=False)
-                        self.reconcile_board(uow, agent, self._now())
-                        return
-                    if not self._record_board_key(uow, agent, occurrence_id, token, key):
-                        return
+                text, key = self._text(uow, agent, kind)
+            with self.runtime.database.transaction(operation='attention.record_board_key') as uow:
+                if key is None:
+                    row = uow.connection.execute('SELECT * FROM attention_reminders WHERE id=?', (occurrence_id,)).fetchone()
+                    self._settle_chat(uow, row, None, self._now(), clear_board_key=False)
+                    self.reconcile_board(uow, agent, self._now())
+                    return
+                if not self._record_board_key(uow, agent, occurrence_id, token, key):
+                    return
             observed = chat.probe.observe(profile)
             reconciled = chat.registry.reconcile(profile, observed)
             if not reconciled.live or not reconciled.session or reconciled.session['id'] != session['id']:
@@ -516,7 +512,7 @@ class AttentionRuntime:
                             or not self.attention.reminder_eligible(uow, agent, consumer_id=consumer,
                                 binding_generation=binding_generation, focus_generation=generation, kind=kind)):
                         raise StaleSession()
-            result = chat.arbiter.admit_nudge(agent, 'attention:' + occurrence_id, text,
+            chat.arbiter.admit_nudge(agent, 'attention:' + occurrence_id, text,
                 expected_binding=session['id'], metadata={'attention_reminder': occurrence_id}, on_checkpoint=checkpoint)
             with self.runtime.database.transaction(operation='attention.settle_chat') as uow:
                 self.runtime.application.ensure_writes_open(uow)

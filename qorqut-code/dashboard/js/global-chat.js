@@ -1039,6 +1039,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   // ---- loading: a state fetch is idempotent, so every "changed" event just reads it again (coalesced)
   // Chat always follows the backend's current conversation.
   const stateUrl = () => `${base}?limit=${GLOBAL_CHAT_PAGE}`;
+  const LOAD_FAILED = "Couldn't load. Retry";
   async function load(reset = false) {
     if (loading) { again = true; return; }
     loading = true;
@@ -1071,7 +1072,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       cursor = fresh && reset ? data.cursor || 0 : Math.max(cursor, data.cursor || 0);
       page.forEach(entry => entries.set(entry.id, entry));
       bindComposer();
-      if (fresh) showBanner('');
+      if (fresh || bannerText === LOAD_FAILED) showBanner('');
       paintEntries(fresh ? 'bottom' : 'auto');
       trimLoaded();
       void contextStatus?.refresh();
@@ -1082,7 +1083,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       if (bring && older == null && !earlier.length && linked) void loadOlder(GLOBAL_CHAT_PAGE);
       fillShown();
     } catch (problem) {
-      if (live() && mine === generation) { paintSession(); showBanner("Couldn't load. Retry"); retry(() => load()); }
+      if (live() && mine === generation) { paintSession(); showBanner(LOAD_FAILED); retry(() => load()); }
     } finally {
       if (mine === generation) { loading = false; if (again && live()) { again = false; void load(); } }
     }
@@ -1120,9 +1121,10 @@ function mountGlobalChat(pane, agent, options = {}) {
         (data.entries || []).forEach(entry => { if (!held.has(entry.id)) held.set(entry.id, entry); });
         if (part) part.older = data.older ?? null; else older = data.older ?? null;
       }
+      if (bannerText === LOAD_FAILED) showBanner('');
       unseen = (data.entries || []).length > 0 && !data.entries.some(shownInChat);
       paintEntries('prepend');
-    } catch (problem) { if (live()) showBanner("Couldn't load. Retry"); }
+    } catch (problem) { if (live()) showBanner(LOAD_FAILED); }
     finally { olderBusy = false; if (live()) paint(); }
     if (unseen && live() && olderAbove()) await loadOlder(limit);
   }

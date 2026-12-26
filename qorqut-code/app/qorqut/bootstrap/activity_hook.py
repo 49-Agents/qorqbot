@@ -4,7 +4,8 @@ The installed helper runs this module without importing project preparation.
 Linux uses the standard library; macOS uses the installed process helper and psutil. The report about files that a
 command wrote is started through the installed system layer on every system.
 Windows reads a file's privacy, its boot identity and its locks through the installed system layer, because a plain
-stat there says nothing about who may read the file and it keeps no /proc.
+stat there says nothing about who may read the file and it keeps no /proc. Every system starts the detached notes
+reporter through that layer, which is loaded only when there is a report.
 The shared service samples these small files once per minute.
 """
 import argparse
@@ -13,12 +14,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
 import time
 import uuid
-from urllib.error import HTTPError
+
+# Every tool call starts this program again, so what only some of them use is imported where it is used.
 
 try:
     import fcntl
@@ -195,6 +195,7 @@ def write_state(path, value, *, durable=False):
         except LayerError as problem:
             raise OSError(str(problem)) from None
         return
+    import tempfile
     fd,temporary=tempfile.mkstemp(prefix='.activity-',dir=path.parent)
     try:
         with os.fdopen(fd,'w') as stream:
@@ -350,6 +351,7 @@ def checkpoint_activity(hook, previous, *, runtime='codex', reads=frozenset()):
 
 def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeout=10):
     """Bounded stdlib-only native connection; credential/error bodies stay private."""
+    from urllib.error import HTTPError
     from urllib.request import Request, HTTPRedirectHandler, build_opener
     from urllib.parse import urlsplit
     class NoRedirects(HTTPRedirectHandler):
@@ -945,12 +947,14 @@ def notes_flare(registration_path, runtime, reports):
     """Start detached reporters; the native hook never waits on service requests or inherits their output pipes."""
     for report in reports:
         try:
-            from qorqut_system import processes  # loaded for a report only, so other actions do not wait for it
-            processes.start_in_background(
-                [sys.executable, '-I', str(Path(__file__).resolve()), '--registration', str(registration_path),
-                 '--runtime', runtime, '--notes-flare', json.dumps(report, ensure_ascii=False)],
-                outlive_caller=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                close_fds=True)
+            import subprocess
+
+            from qorqut_system import processes
+            processes.start_in_background([sys.executable, '-I', str(Path(__file__).resolve()), '--registration',
+                                           str(registration_path), '--runtime', runtime, '--notes-flare',
+                                           json.dumps(report, ensure_ascii=False)],
+                                          outlive_caller=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, close_fds=True)
         except Exception:
             pass
 
@@ -1347,15 +1351,16 @@ def main():
             # is not spent on a conversation that is over: it stays for the next one.
             sys.stdout.write(json.dumps({'continue':False,'stopReason':'Handoff filed'},separators=(',',':'))+'\n')
             return
-        try:
-            from qorqut.bootstrap.activity_context import emit
-        except ImportError:
-            pass  # Historical standalone installs still record activity.
-        else:
-            if emit(hook, args.registration, args.runtime, output, sys.stdout,
-                    deliver=lambda value, stream: emit_attention(hook, args.registration, args.runtime, value, stream,
-                                                                 deadline=deadline)):
-                return
+        if os.environ.get('QORQUT_INSTALLATION_CONFIG'):  # Without it ``emit`` has nothing to deliver.
+            try:
+                from qorqut.bootstrap.activity_context import emit
+            except ImportError:
+                pass  # Historical standalone installs still record activity.
+            else:
+                if emit(hook, args.registration, args.runtime, output, sys.stdout,
+                        deliver=lambda value, stream: emit_attention(hook, args.registration, args.runtime, value, stream,
+                                                                     deadline=deadline)):
+                    return
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         pass  # Hook bookkeeping is best-effort for the user's work.
     emit_attention(hook, args.registration, args.runtime, output, sys.stdout, deadline=deadline)

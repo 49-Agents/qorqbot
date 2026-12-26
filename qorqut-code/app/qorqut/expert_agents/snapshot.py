@@ -34,13 +34,12 @@ GLOBAL = "Global"
 OLDEST = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def render(call, projects, now) -> list[tuple[str, str]]:
+def render(call, projects) -> list[tuple[str, str]]:
     """The snapshot's ``(title, body)`` sections, in startup order: waiting, then the decisions that hold now.
 
     ``call(name, arguments) -> dict`` returns the operation's ``data`` payload as an MCP read returns it; ``projects`` holds
     the active projects as ``{"id", "name"}`` (parents before children), each with its optional ``public_id``, the short id
-    a tool result names it by; ``now`` is the aware UTC time of the open, and the decisions section shows the standing state
-    the reads answer at it. A section whose reads fail is absent from the result, never raised.
+    a tool result names it by. A section whose reads fail is absent from the result, never raised.
     """
     rows = [(str(project["id"]), str(project.get("name") or project["id"])) for project in projects or ()]
     # A Signoff row names its project by the public id an MCP read shows, so the names answer to either id.

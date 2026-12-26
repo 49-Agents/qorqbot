@@ -33,16 +33,11 @@ def bounded(refs):
     return {key: str(value)[:200] for key, value in sorted(refs.items())[:20]}
 
 
-def closed_states(connection, project_id):
-    return set(CLOSED_STATES)
-
-
 def task_event(connection, before, after, *, actor_id, data):
-    """task.completed / task.reopened when a committed change crosses the project's configured closed states."""
+    """task.completed / task.reopened when a committed change crosses the closed states."""
     if not after.get("project_id"):
         return None
-    closed = closed_states(connection, after["project_id"])
-    was, now = before is not None and before["status"] in closed, after["status"] in closed
+    was, now = before is not None and before["status"] in CLOSED_STATES, after["status"] in CLOSED_STATES
     if was == now:
         return None
     verb = "completed" if now else "reopened"

@@ -15,7 +15,7 @@ import json
 import re
 
 from qorqut_operations.contracts import (ChangePreview, ChangeSet, DomainError, ExpectedTarget, FieldChange,
-    PreparedChange, PreviewResource, ResourceRef, StructuredPreview, canonical_bytes, canonical_hash, plain)
+    PreparedChange, PreviewResource, ResourceRef, StructuredPreview, canonical_bytes, canonical_hash, plain, selected_namespace)
 from qorqut_operations.storage.database import active_tables
 from qorqut_operations.storage.repositories import decode_row
 
@@ -28,7 +28,6 @@ PUBLIC_ID = {"type": "string", "pattern": r"^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$"}
 UUID = {"type": "string", "anyOf": [{"format": "uuid"}, PUBLIC_ID]}
 DATE = {"type": "string", "format": "date"}
 REVISION = {"type": "integer", "minimum": 1}
-STRING_MAP = {"type": "object", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 4000}}
 PAGE = {"limit": {"type": "integer", "minimum": 1, "maximum": 200}, "cursor": {"type": "string", "maxLength": 2000}}
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 UNSET = object()
@@ -163,7 +162,7 @@ class PlanBuilder:
         # Without an explicit catalog a builder uses the running unit's, so it must be made inside prepare.
         self.tables = active_tables(tables)
         # A Global context (no selected project) defaults to the Global namespace.
-        self.namespace = namespace or ("project:" + ctx.project_id if ctx.project_id else "global")
+        self.namespace = namespace or selected_namespace(ctx, arguments)
         self.affected_scope = affected_scope or ({"kind": "project", "project_id": ctx.project_id}
                                                  if ctx.project_id else {"kind": "global"})
         self.at = timestamp(clock)

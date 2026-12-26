@@ -63,12 +63,6 @@ DOCUMENT_FIELDS = {
 # Stored on call and meeting uploads made before the transcript tag; copied as stored so those sources keep their digest.
 LEGACY_FIELDS = ("occurred_on", "participants")
 TRANSCRIPT_TAG = "transcript"
-DOCUMENT_METADATA = ("document_kind", "tags", "references", *LEGACY_FIELDS, *DOCUMENT_FIELDS.values())
-INSTRUCTION_METADATA = ("title", "document_kind", "source", "instructed_by", "scope", "rationale", "people")
-# Document bookkeeping that never reaches the envelope; listed for the record and checked by tests.
-EXCLUDED_BOOKKEEPING = ("status", "error", "attempts", "last_attempt", "processed", "filed_by", "result", "context_base",
-                        "context_filing", "source_revision", "journal_source_revision", "journal_uploaded_at", "uploaded",
-                        "upload_id", "updated", "content_owner", "summary_owner")
 ERROR_LIMIT = 300
 
 
@@ -109,12 +103,6 @@ def event_metadata(metadata: dict, identity: str) -> dict:
             "origin": str(metadata.get("source") or "upload"), "origin_ref": "document:" + identity}
 
 
-def error_summary(error) -> dict | None:
-    if not isinstance(error, dict):
-        return None
-    return {"code": str(error.get("code") or "error"), "message": str(error.get("message") or "")[:ERROR_LIMIT]}
-
-
 class ContextFiling:
     def __init__(self, store, programs, ports: FilingPorts):
         if not isinstance(ports, FilingPorts):
@@ -123,14 +111,14 @@ class ContextFiling:
 
     # -- frozen sources --------------------------------------------------------------------------------------------------
 
-    def document_source(self, uow, *, kind, body, metadata, source_refs, project_id, ctx=None) -> str:
+    def document_source(self, *, kind, body, metadata, source_refs) -> str:
         return envelope.source_document(body, document_metadata(kind, metadata, source_refs))
 
     def current_digest(self, uow, row) -> str:
         """The digest of the document as it is now, from its stored body and allowlisted metadata (no status or receipt)."""
         body = split_document(self.store.read_bytes(row, uow))[1]
-        return envelope.fingerprint(self.document_source(uow, kind=row["kind"], body=body, metadata=row["metadata_json"],
-                                                         source_refs=row["source_refs_json"], project_id=row["project_id"]))
+        return envelope.fingerprint(self.document_source(kind=row["kind"], body=body, metadata=row["metadata_json"],
+                                                         source_refs=row["source_refs_json"]))
 
     def digest_of(self, uow, bound) -> str | None:
         """The current digest of a filing's source: the document as it is now, or the instruction's own frozen version."""
@@ -152,7 +140,7 @@ class ContextFiling:
     def admit_document(self, builder, uow, *, identity, kind, body, metadata, source_refs=(), retracts=None):
         """The next source version of one document, its registered job and its queue input, in the caller's plan."""
         document = None if retracts is not None else self.document_source(
-            uow, kind=kind, body=body, metadata=metadata, source_refs=source_refs, project_id=builder.ctx.project_id, ctx=builder.ctx)
+            kind=kind, body=body, metadata=metadata, source_refs=source_refs)
         return self._admit(builder, uow, kind="document", source_id=identity, program=FILE_PROGRAM, document=document,
                            event=event_metadata(metadata, identity), retracts=retracts)
 
@@ -253,11 +241,11 @@ class ContextFiling:
         """Whether ``retry`` can meaningfully progress this source now: a display hint, never authority or a permission check."""
         if row["kind"] not in DOCUMENT_KINDS or row.get("archived"):
             return False
-        return self.retry_branch(uow, row, shown, job)[0] in ("admit", "control", "requeue")
+        return self.retry_branch(uow, shown, job)[0] in ("admit", "control", "requeue")
 
     # -- retry -----------------------------------------------------------------------------------------------------------
 
-    def retry_branch(self, uow, row, shown: dict, job) -> tuple[str, object]:
+    def retry_branch(self, uow, shown: dict, job) -> tuple[str, object]:
         """Which existing retry branch applies to a document's current source, and what it needs.
 
         ``admit`` (the source has no accepted filing), ``control`` (a blocked input to retry through the queue's own control, with
@@ -293,7 +281,7 @@ class ContextFiling:
         digest = self.current_digest(uow, row)
         shown = completion.applicable(uow, "document", row["id"], digest)
         job = self._job(uow, shown)
-        branch, _ = self.retry_branch(uow, row, shown, job)
+        branch, _ = self.retry_branch(uow, shown, job)
         if branch == "admit":
             self.admit_current(builder, uow, row)
             builder.effects.append("The current document differs from every accepted version, so it is queued as a new source version.")

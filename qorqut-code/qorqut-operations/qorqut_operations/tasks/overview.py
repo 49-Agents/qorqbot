@@ -9,12 +9,13 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from qorqut_operations.application.plans import PAGE, page, schema, timestamp
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.global_agents import effective_project_ids, is_global_agent
+from qorqut_operations.local_time import utc_text
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.roles import ORDUBASHY_ROLE
 from qorqut_operations.tags.catalog import labels_by_item
@@ -28,10 +29,6 @@ STALE_AFTER = {"working": timedelta(days=1), "blocked": timedelta(days=3), "wait
 HOLDER_STATES = ("open", "working", "blocked", "waiting")
 
 
-def stamp(value):
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def moment(value):
     """A caller's ISO-8601 instant in the stored UTC form, so it compares with ``updated_at`` as text."""
     try:
@@ -40,7 +37,7 @@ def moment(value):
         raise DomainError("validation_error", "updated_since must be an ISO-8601 timestamp") from None
     if parsed.tzinfo is None:
         raise DomainError("validation_error", "updated_since must carry a UTC offset")
-    return stamp(parsed)
+    return utc_text(parsed)
 
 
 class TaskOverview:
@@ -150,7 +147,7 @@ class TaskOverview:
                 raise DomainError("validation_error", f"{name} applies to view=assigned")
         since = moment(args["updated_since"]) if "updated_since" in args else None
         current = self.tasks.clock()
-        limits = {status: stamp(current - age) for status, age in STALE_AFTER.items()}
+        limits = {status: utc_text(current - age) for status, age in STALE_AFTER.items()}
         pairs, people, names, tasks_seen = [], {}, {}, 0
 
         def holder(identity):

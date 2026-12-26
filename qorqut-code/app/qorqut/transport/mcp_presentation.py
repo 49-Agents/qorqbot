@@ -69,9 +69,6 @@ TOOL_NAMES_SCHEMA = {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItem
 SECTIONS_SCHEMA = {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": True,
     "items": {"type": "string", "minLength": 1, "maxLength": 120},
     "description": instruction_text('mcp-presentation-context-only-return-exactly-these-sections-of')}
-TASK_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "input_needed", "input_requests", "input_version", "input_request_missing", "due", "follow_up", "snoozed_until", "snoozed", "assignee_ids", "assignees", "blocked_by", "blockers",
-    "unresolved_blockers", "blocks", "parent", "kind", "closed", "paused", "archived", "tags", "created_by", "updated_at",
-    "worker_ids", "status_line", "next_step", "stalled")
 # A Task write's receipt: identity and state to carry into the next call, the values this
 # call set as they were stored, and what the write itself reported (a note, closed children).
 # Notes and children stay behind detail="full".

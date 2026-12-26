@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import base64
-from copy import deepcopy
 import hashlib
 import json
-import os
 from pathlib import Path
 import posixpath
 import re

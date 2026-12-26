@@ -7,7 +7,7 @@ from contextlib import contextmanager, nullcontext
 import logging
 from uuid import UUID
 
-from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, OperationResult, canonical_hash, plain
+from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, OperationResult, plain
 from qorqut_operations.records.receipt_ids import register_receipt_id
 from qorqut_system.locks import open_lock
 from .locks import LockPaths

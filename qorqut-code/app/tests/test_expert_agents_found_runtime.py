@@ -305,6 +305,62 @@ class FoundOpen(unittest.TestCase):
         self.assertEqual(dict(raised.exception.details), {"app": "claude-app"})
         self.assertEqual(self.launcher.specs, [], "no host is started while another client still holds it")
 
+    def test_a_takeover_in_a_class_folder_keeps_the_extension_skills_of_the_own_session(self):
+        own = {"id": SESSION, "uuid": str(uuid.uuid4()), "class": CLASS, "provider": "claude", "archived": False,
+               "conversation_id": None, "model": None, "effort": None}
+        self.row["id"] = OTHER_SESSION
+        rows = {SESSION: own, OTHER_SESSION: self.row}
+        self.store.get = lambda session_id: dict(rows[session_id])
+        self.store.work_folder = lambda session_id: self.work
+        self.runtime.skills = lambda class_def: {"crm": {"SKILL.md": b"---\nname: crm\ndescription: Use it\n---\n"}}
+        self.runtime.open(SESSION)
+        delivered = sorted(self.work.rglob("SKILL.md"))
+        self.assertTrue(delivered, "the own session's open delivers the skill")
+        self.runtime.open(OTHER_SESSION)
+        self.assertEqual(self.launcher.specs[-1]["resume_session_id"], CONVERSATION)
+        self.assertEqual(sorted(self.work.rglob("SKILL.md")), delivered)
+
+    # -- a host that was running before the service started
+
+    def restarted(self):
+        """The runtime of a service that started again: the hosts and the store are the same, its own memory is empty."""
+        return runtime_module.ExpertRuntime(
+            operations_root=self.operations, store=self.store, classes_root=self.root, endpoint=ENDPOINT,
+            issue_credential=lambda session_id, class_id: "token", defaults=lambda provider: ("opus", "medium"),
+            launcher=self.launcher, discovery=self.discovery)
+
+    def test_after_a_restart_an_idle_host_is_released_once_another_client_opens_its_conversation(self):
+        self.runtime.open(SESSION)
+        host = self.launcher.hosts[UUID].held
+        runtime = self.restarted()
+        runtime.tick()
+        self.assertFalse(host.closed, "no other client holds the conversation")
+        other = self.child()
+        self.live_record(other)
+        host.status_reply = {"inflight": ["message-1"], "pending": []}
+        runtime.tick()
+        self.assertFalse(host.closed, "a running turn is never cut")
+        with mock.patch.object(host, "status", side_effect=TimeoutError):
+            runtime.tick()
+        self.assertFalse(host.closed, "a host that does not answer may be in a turn")
+        host.status_reply = {}
+        runtime.tick()
+        self.assertTrue(host.closed)
+        self.assertEqual(self.launcher.hosts, {})
+        self.assertIsNone(other.poll(), "the other client keeps the conversation")
+
+    def test_after_a_restart_the_host_of_an_own_session_is_never_released(self):
+        own = {"id": SESSION, "uuid": UUID, "class": CLASS, "provider": "claude", "archived": False,
+               "conversation_id": CONVERSATION, "model": None, "effort": None}
+        self.store.row = own
+        self.store.work_folder = lambda session_id: self.work
+        self.runtime.open(SESSION)
+        self.live_record(self.child())
+        runtime = self.restarted()
+        runtime.status(SESSION)
+        runtime.tick()
+        self.assertFalse(self.launcher.hosts[UUID].held.closed)
+
     # -- a class-less conversation
 
     def test_nothing_is_written_into_the_main_folder_when_a_class_less_conversation_opens(self):

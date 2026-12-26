@@ -1797,10 +1797,6 @@ function sgCreateView(options) {
     if (!s) merge({ id, title: "Replacement proposal", state: "pending", status_revision: 0 });
     sg.detailRequest++; render(); loadDetail(id);
   }
-  function focusRow(event) {
-    const head = event.target.closest(".sg-rowhead");
-    if (head) select(head.closest(".sg-row").dataset.id);
-  }
   function finishReceipt(receipt, s) {
     sg.busy.delete(receipt.key);
     if (receipt.action === 'respond' && receipt.body.answers) {
@@ -2426,7 +2422,5 @@ function sgChatMount(ref, host, options = {}) {
 }
 window.sgRefresh = () => Promise.all([...sgViews].map(view => view.refresh()));
 window.sgLivePaint = (slug, live) => sgViews.forEach(view => view.livePaint(slug, live));
-
-window.sgOpenItem = id => (state.scope === 'global' ? sgGlobal : sgDrawer).open(id);
 
 window.sgAttentionViewsPaint = () => sgViews.forEach(view => view.render());

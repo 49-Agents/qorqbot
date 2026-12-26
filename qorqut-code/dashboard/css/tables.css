@@ -8,8 +8,6 @@
 .data-icon:disabled { opacity: .4; cursor: default; }
 .data-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); flex: 1; min-height: 0; }
 .data-list { border-right: 1px solid var(--line); overflow-y: auto; min-width: 0; }
-.data-filter { display: grid; gap: 7px; padding: 16px; font-size: 12px; }
-.data-filter .inp { width: 100%; min-width: 0; }
 .data-archived { display: flex; align-items: center; gap: 8px; padding: 0 16px 16px; font-size: 12px; }
 /* Global lists have no filters above the archive switch, so it carries its own top padding. */
 .data-global .data-archived { padding-top: 16px; }

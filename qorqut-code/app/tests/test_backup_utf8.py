@@ -195,6 +195,32 @@ class BackupUTF8(unittest.TestCase):
             with self.assertRaises(UnicodeDecodeError):
                 GitVersioner(root).version(directory, meta, bundle, {}, lambda: None, control)
 
+    def test_git_history_follows_a_file_that_became_a_folder_and_back(self):
+        provision_context_repository(self.paths)
+        root = self.paths.operations
+        subprocess.run(["git", "-C", str(root), "init", "-q", "-b", "main", "--template="], check=True)
+        subprocess.run(["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "Initial"], check=True)
+        control = SimpleNamespace(check=lambda: None, remaining_seconds=lambda: 60)
+        plan = self.paths.files / "plan"
+        for number, name in enumerate(("plan", "plan/part.txt", "plan"), 10):
+            with self.subTest(name=name, number=number):
+                if plan.is_dir():
+                    (plan / "part.txt").unlink()
+                    plan.rmdir()
+                elif plan.exists():
+                    plan.unlink()
+                (self.paths.files / name).parent.mkdir(exist_ok=True)
+                (self.paths.files / name).write_bytes(b"made-up plan")
+                generation = str(UUID(int=number))
+                meta = self.capture(self.store, generation, "Label")
+                directory = self.store.destination / generation
+                GitVersioner(root).version(directory, meta, build_exports(directory / "state.sqlite3", self.paths), {},
+                                           lambda: None, control)
+                tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", HISTORY_REF],
+                                                  text=True).splitlines()
+                self.assertEqual([path for path in tracked if path.startswith("files/plan")], ["files/" + name])
+
 
 if __name__ == "__main__":
     unittest.main()

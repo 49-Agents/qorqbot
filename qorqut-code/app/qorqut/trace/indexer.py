@@ -288,10 +288,9 @@ class TraceIndexer:
                     if count >= records_left or size >= bytes_left or (count % 20 == 0 and self._clock() >= deadline):
                         break
         done = consumed >= receipt.record_boundary
-        pending = parser.finish()
+        parser.finish()
         examined = receipt.length if done else state.seen
         saved = parser.state_after(consumed, examined)
-        saved.pending = pending
         with store.transaction(conn):
             written = store.upsert(conn, parser.rows, commit=False)
             store.set_position(conn, store.PRODUCER_TRANSCRIPT, source, saved.dumps(), commit=False)

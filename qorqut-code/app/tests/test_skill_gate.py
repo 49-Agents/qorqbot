@@ -138,8 +138,7 @@ class MapTests(unittest.TestCase):
         files = {f".claude/skills/{name}/SKILL.md":
                  f"---\nname: {name}\ndescription: Work.\nread_for: Work of {name}\n---\nBody of {name}\n".encode()
                  for name in (*loaded, "qorqut-role-browser-control")}
-        resolver = SimpleNamespace(management=SimpleNamespace(first_conversation=lambda principal: "FIRST"))
-        parts = preparation.start_parts(resolver, {"agent_id": str(uuid4()), "mandatory_context": {}}, catalog(), files,
+        parts = preparation.start_parts({"agent_id": str(uuid4()), "mandatory_context": {}}, catalog(), files,
                                         always_skills=True, inbox_available=False)
         # The start file loads the always-loaded skills; the start hook loads the first-conversation one, with its line.
         for name in policy.ALWAYS_SKILLS:

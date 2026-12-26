@@ -164,7 +164,7 @@ test('the Focus reminder is a Signoff card whose actions snooze or dismiss the d
   view.dispose();
   host=new Node('div');view=context.mount(host,reminder,{reviewLayout:true});await flush();
   buttons().find(b=>b.textContent==='Tomorrow 9 AM').onclick();await flush();await flush();
-  assert.match(writes.at(-1).path,/schedules_message_snooze$/);const tomorrow=new Date(writes.at(-1).args.until);assert.equal(tomorrow.getHours(),9);assert.ok(tomorrow>new Date());
+  assert.match(writes.at(-1).path,/schedules_message_snooze$/);const tomorrow=new Date(writes.at(-1).args.until);assert.equal(tomorrow.getUTCHours(),9);assert.ok(tomorrow>new Date());
   view.dispose();
   host=new Node('div');view=context.mount(host,reminder,{reviewLayout:true});await flush();
   buttons().find(b=>b.textContent==='Done').onclick();await flush();await flush();

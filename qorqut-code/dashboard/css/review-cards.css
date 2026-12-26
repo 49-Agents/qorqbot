@@ -9,7 +9,6 @@
 .mkcard:focus { outline: none; }
 .mkcard:focus-visible { border-color: rgba(255,255,255,.3); box-shadow: 0 0 0 4px rgba(255,255,255,.025); }
 .mkcard .mkhead { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--fg-2); }
-.mkcard .mkhead .tgt { color: var(--fg); font-weight: 500; }
 .mkcard .mkhead .who, .mkcard .mkhead .ago { font: 11px var(--mono); color: var(--fg-3); white-space: nowrap; }
 .mkcard .mkt { margin-top: 6px; font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: var(--fg); }
 .mkcard .mkchain { margin-top: 10px; border-top: 1px solid var(--line); }

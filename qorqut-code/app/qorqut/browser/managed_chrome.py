@@ -109,11 +109,10 @@ def platform_key(family=None, machine=None):
     return None
 
 
-def external_choice(environ=None):
+def external_choice():
     """An explicit Chrome path, or a runtime that bundles its own Chrome, is the installation's choice. Nothing is
     downloaded then and nothing here replaces it."""
-    environ = os.environ if environ is None else environ
-    return bool(environ.get("QORQUT_CHROME_EXECUTABLE") or environ.get("QORQUT_NATIVE_ROOT"))
+    return bool(os.environ.get("QORQUT_CHROME_EXECUTABLE") or os.environ.get("QORQUT_NATIVE_ROOT"))
 
 
 def google_chrome():
@@ -187,32 +186,15 @@ def _selected(root):
     return name if name and not name.startswith(".") and not any(sep in name for sep in separate) else None
 
 
-def current_program(runtime_directory, platform=None):
+def current_program(runtime_directory):
     """The managed Chrome new browsers use, by its stable path through ``current``, or None when there is none.
 
     It may be an older pin than ``VERSION`` while the new one is still downloading or does not start here."""
-    platform, root = platform or platform_key(), chrome_root(runtime_directory)
+    platform, root = platform_key(), chrome_root(runtime_directory)
     name = _selected(root)
     if platform is None or name is None or _marker(root / name, platform) is None:
         return None
     return root / CURRENT / program(platform)
-
-
-def preferred(runtime_directory):
-    """Qorqbot's own build by the path valid outside the private bind mounts, as text, when it is installed and has started
-    here, else None. No new browser is created on it any more (see ``google_chrome``).
-
-    A browser that already exists keeps the Chrome its ownership record names: a profile last opened by a newer Chrome can
-    lose its sign-ins when an older one opens it, and the installed Chrome updates itself past this pin. The supervisor
-    may run outside the application's private bind mounts, so the path is the one valid there too."""
-    if external_choice():
-        return None
-    selected = current_program(runtime_directory)
-    if selected is None:
-        return None
-    from .agent_browsers import outside_private_mounts
-    outside = outside_private_mounts(selected)
-    return str(outside) if os.access(outside, os.X_OK) else None
 
 
 def is_own(chrome, runtime_directory):
@@ -227,9 +209,9 @@ def is_own(chrome, runtime_directory):
     return any(path.is_relative_to(Path(os.path.normpath(str(folder)))) for folder in {root, outside_private_mounts(root)})
 
 
-def settled(runtime_directory, platform=None):
+def settled(runtime_directory):
     """The pinned build is installed, has started here once and is the one in use: nothing is left to do."""
-    platform, root = platform or platform_key(), chrome_root(runtime_directory)
+    platform, root = platform_key(), chrome_root(runtime_directory)
     return (platform is not None and _selected(root) == f"{VERSION}-{platform}"
             and _pinned(_marker(root / f"{VERSION}-{platform}", platform), platform))
 

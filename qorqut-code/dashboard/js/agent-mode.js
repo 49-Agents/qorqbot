@@ -38,7 +38,6 @@ const agentMode = (() => {
 
   const str = value => (typeof value === 'string' || typeof value === 'number') ? String(value).trim() : '';
   const count = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0) ? Math.floor(value) : 0;
-  const otherMode = mode => mode === TERMINAL ? MANAGED : TERMINAL;
   // "Ada", "Ada and Atlas", "Ada, Atlas and Bo".
   const listNames = names => names.length < 2 ? (names[0] || '') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
   const namesOf = list => (Array.isArray(list) ? list : []).map(entry => str(entry && typeof entry === 'object' ? entry.name || entry.agent_id : entry)).filter(Boolean);

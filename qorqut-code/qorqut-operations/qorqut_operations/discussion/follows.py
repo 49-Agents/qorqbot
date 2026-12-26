@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from uuid import NAMESPACE_URL, uuid5
 
-from qorqut_operations.contracts import DomainError, utc_now
+from qorqut_operations.contracts import DomainError, namespace_of, utc_now
 from qorqut_operations.discussion.events import eligible_agents
 from qorqut_operations.discussion.schema import ITEM_TYPES
 from qorqut_operations.project_lifecycle import owner_may_act
@@ -32,7 +32,7 @@ class ThreadItem:
 
     @property
     def namespace(self) -> str:
-        return "global" if self.project_id is None else "project:" + self.project_id
+        return namespace_of(self.project_id)
 
     @property
     def thread_id(self) -> str:
@@ -104,6 +104,15 @@ def set_follow(uow, item: ThreadItem, principal_id: str, following: bool) -> dic
     if not following:
         drop_legacy_subscription(uow, item, principal_id)
     return follow_state(uow, item, principal_id)
+
+
+def plan_follow(builder, uow, item: ThreadItem, following: bool) -> None:
+    """Plan the calling principal's own choice as one record of an operation's change set."""
+    key = {"item_type": item.item_type, "item_id": item.item_id, "principal_id": builder.ctx.principal_id}
+    existing = uow.repository("thread_follows", project_id=item.project_id).get(key)
+    values = {"following": int(following), "explicit": 1, "reason": "explicit", "updated_at": builder.at}
+    builder.record("thread_follows", key, existing,
+                   values if existing else {**key, **values, "created_at": builder.at}, label="follow")
 
 
 def follow_state(uow, item: ThreadItem, principal_id: str) -> dict:

@@ -89,15 +89,15 @@ def _exact_int(value, name, *, positive=True):
     return value
 
 
-def timestamp_utc(value, name="activation_at"):
+def timestamp_utc(value):
     if type(value) is not str:
-        raise _bad(f"{name} must be an RFC 3339 timestamp with a UTC offset")
+        raise _bad("activation_at must be an RFC 3339 timestamp with a UTC offset")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise _bad(f"{name} must be an RFC 3339 timestamp with a UTC offset") from exc
+        raise _bad("activation_at must be an RFC 3339 timestamp with a UTC offset") from exc
     if parsed.tzinfo is None:
-        raise _bad(f"{name} must carry a UTC offset")
+        raise _bad("activation_at must carry a UTC offset")
     return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
@@ -180,20 +180,12 @@ class TelegramConfig:
         older one keeps its forum group with three topics or its three separate chats. Only that exact shape counts: the
         owner's own chat, private, with no topic, carrying all three names.
         """
-        if len(self.chats) != len(CHAT_NAMES) or {chat.name for chat in self.chats} != set(CHAT_NAMES):
-            return None
-        if len({chat.chat_id for chat in self.chats}) != 1:
-            return None
-        chat = self.chats[0]
-        if chat.chat_type != "private" or chat.message_thread_id is not None:
-            return None
-        if self.owner_telegram_user_id is None or chat.chat_id != self.owner_telegram_user_id:
-            return None
-        return chat.chat_id
+        owner = self.owner_telegram_user_id
+        return owner if _owner_private_chat(self.chats, owner) else None
 
     def is_shared(self, chat):
         """Whether this binding sits in the one chat that carries all three names."""
-        return self.shared_chat is not None and self.shared_chat == chat.chat_id
+        return self.shared_chat == chat.chat_id
 
     def group_ids(self):
         """The distinct provider chats to verify, in configuration order."""

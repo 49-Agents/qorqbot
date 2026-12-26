@@ -40,7 +40,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable
 
 from qorqut.transcript_provenance import is_compaction
 
@@ -58,9 +58,6 @@ ORIGIN_NUDGE = "nudge"
 ORIGIN_SYSTEM = "system"
 ORIGIN_UNKNOWN = "unknown"
 NUDGE_TYPE = "inbox_nudge"
-# The application's own system input types (the other one is the bootstrap recovery wake).
-RECOVERY_TYPE = "bootstrap_recovery"
-SYSTEM_TYPES = (NUDGE_TYPE, RECOVERY_TYPE)
 # What proves that a leading marker was typed by the application: ``(marker id, declared type)`` to the stored input type, or
 # ``None``. The capture/index boundary supplies it from the exact registered conversation's input receipts; the parser alone only
 # says what the text looks like, and text that merely looks like a marker is whatever its author typed.
@@ -416,12 +413,12 @@ def _entry_text(text: str) -> str:
     return text if len(text) <= MAX_ENTRY_CHARS else text[:MAX_ENTRY_CHARS]
 
 
-def _user_entry(identity_kind, key, text, record, offset, length, *, partial=None):
+def _user_entry(identity_kind, key, text, record, offset, length):
     marker = leading_marker(text)
     if marker:
         return Entry(identity_kind, key, SPEAKER_NOTICE, _entry_text(text), offset, length, _timestamp(record),
                      marker=marker[0], marker_type=marker[1])
-    return Entry(identity_kind, key, SPEAKER_USER, _entry_text(text), offset, length, _timestamp(record), partial)
+    return Entry(identity_kind, key, SPEAKER_USER, _entry_text(text), offset, length, _timestamp(record))
 
 
 class Projector:
@@ -449,12 +446,6 @@ class Projector:
             # Preserve genuine work already in progress across compaction.
             return Result(hidden=True)
         return self._claude(value, record) if self.provider == "claude" else self._codex(value, record)
-
-    def feed_all(self, records: Iterable) -> Iterator[Result]:
-        for record in records:
-            result = self.feed(record)
-            if result.entry or result.completion or result.extra:
-                yield result
 
     # ----- Claude Code -----------------------------------------------------------------------------------------------
 

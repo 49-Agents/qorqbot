@@ -27,16 +27,15 @@ both. A run in the agent's current conversation is never the driver's: it has no
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
 import time
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.repositories import decode_row
 
-from qorqut.experience.runs import TAG, zone_name
+from qorqut.experience.runs import TAG, RowSource, RunQueue
 from qorqut.managed_runtime.clients import TAKE_UP_WORK
-from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, stamp
+from qorqut.native_chat.fresh_runs import FreshRuns, stamp
 from qorqut.native_chat.nudges import isolated
 from qorqut.schedules.schema import SCHEDULES
 from qorqut_operations.storage.database import labelled
@@ -48,7 +47,6 @@ from .steps import HOST
 
 LOG = logging.getLogger(__name__)
 
-DUE_SECONDS = 60.0                        # how often the reconcile pass looks at the waiting current runs
 STEP_SECONDS = 20.0                       # how often the outside pass looks at the engine runs
 ENGINE_BATCH = 5                          # engine runs one pass starts or settles
 REQUESTED_BY = {'owner': 'the owner', 'coordinator': 'Ordubashy', 'schedule': 'a schedule'}
@@ -77,18 +75,15 @@ def running_run(conn, agent_id) -> dict | None:
     return dict(found) if found else None
 
 
-class WorkflowRuns:
+class WorkflowRuns(RunQueue):
     def __init__(self, runtime, *, clock=None, monotonic=time.monotonic, driver=None, spawn=None, environ=None, zone=None,
                  engine=None):
-        self.runtime = runtime
+        super().__init__(runtime, clock=clock, monotonic=monotonic, environ=environ, zone=zone)
         # The steps of a run (``steps.py``), set by the operations that own them: a scheduled run's first step is begun when its
         # engine run is started. Without them nothing is begun.
         self.steps = None
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
-        self._monotonic = monotonic
-        self._environ, self._zone = environ, zone
         self.engine = engine or Engine(runtime)
-        self._due_at = self._step_at = float('-inf')
+        self._step_at = float('-inf')
         if driver is None:
             driver = getattr(getattr(getattr(runtime, 'experience', None), 'runs', None), 'driver', None)
         # The driver the experience runs use is stepped by them. One made here is this class's to step.
@@ -96,35 +91,16 @@ class WorkflowRuns:
         self.driver = driver or FreshRuns(runtime, clock=self._clock, monotonic=monotonic, spawn=spawn)
         self.driver.register(WorkflowSource(self))
 
-    @property
-    def database(self):
-        return self.runtime.database
-
-    @property
-    def zone(self):
-        # Not kept: the owner can change the timezone setting while the service runs.
-        return self._zone if self._zone is not None else zone_name(self._environ)
-
     def now(self) -> str:
         return stamp(self._clock())
 
     # ----- the reconcile pass: database work only ---------------------------------------------------------------------
 
-    def due(self, uow, *, force: bool = False) -> list[str]:
-        """Give waiting current-session workflow runs to their agents. The caller owns the write transaction, and nothing
-        here reaches outside the database. Returns the ids of the runs it started. Paced like the experience runs: the time
-        is kept once the look has finished or failed."""
-        tick = self._monotonic()
-        if not force and tick - self._due_at < DUE_SECONDS:
-            return []
-        try:
-            changed = []
-            isolated(uow, 'Workflow runs given', lambda: changed.extend(self._promote(uow, self._clock())),
-                     savepoint='workflow_promote')
-        except Exception:
-            self._due_at = tick
-            raise
-        self._due_at = tick
+    def _due(self, uow) -> list[str]:
+        """Give waiting current-session workflow runs to their agents. Nothing here reaches outside the database."""
+        changed = []
+        isolated(uow, 'Workflow runs given', lambda: changed.extend(self._promote(uow, self._clock())),
+                 savepoint='workflow_promote')
         return changed
 
     def pause(self, uow, schedule, reason: str) -> bool:
@@ -258,7 +234,7 @@ class WorkflowRuns:
                                    (self.now(), identity))
 
 
-class WorkflowSource(RunSource):
+class WorkflowSource(RowSource):
     """The runs of workflow runs that are worked in a fresh conversation, as the fresh-conversation driver sees them. A run in
     the agent's current conversation is not shown to it: it has no conversation of its own to start or to watch.
 
@@ -269,13 +245,7 @@ class WorkflowSource(RunSource):
     name = 'workflow'
     label = 'Workflow run'
     operation = 'workflow.run'
-
-    def __init__(self, runs: WorkflowRuns):
-        self.runs = runs
-
-    @staticmethod
-    def _row(found):
-        return dict(found) if found else None
+    table = RUNS
 
     def agents(self, conn) -> list[str]:
         return [row[0] for row in conn.execute(
@@ -304,19 +274,9 @@ class WorkflowSource(RunSource):
         uow.repository(RUNS).update(run['id'], values)
         return {**current, **values}
 
-    def mark_opened(self, uow, run, conversation_id, now):
-        return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
-
-    def mark_seen(self, uow, run, now):
-        return self._change(uow, run, {'seen_at': now})
-
-    def mark_waiting(self, uow, run, *, clear_seen=False):
-        return self._change(uow, run, {'state': 'queued', 'conversation_id': None, **({'seen_at': None} if clear_seen else {})})
-
     def mark_abandoned(self, uow, run, reason, code, now):
         # The engine run is cancelled by the outside pass, which finds this run abandoned with no engine settlement.
-        return self._change(uow, run, {'state': 'abandoned', 'finished_at': now,
-                                       'result_json': {'reason': reason, 'code': code or 'conversation_ended'}})
+        return super().mark_abandoned(uow, run, reason, code or 'conversation_ended', now)
 
     def kickoff(self, run):
         view = self.runs.engine.view(run['engine_run_id'])
@@ -340,15 +300,6 @@ class WorkflowSource(RunSource):
         if current is None or current['closed_at'] is not None:
             return False
         uow.repository(RUNS).update(run['id'], {'closed_at': now})
-        return True
-
-    @staticmethod
-    def _change(uow, run, values) -> bool:
-        """Change one run that is still running. False when it is not: the agent finished it meanwhile."""
-        current = uow.repository(RUNS).get(run['id'])
-        if current is None or current['state'] != 'running':
-            return False
-        uow.repository(RUNS).update(run['id'], values)
         return True
 
 

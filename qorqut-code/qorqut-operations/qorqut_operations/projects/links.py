@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from qorqut_operations.application.plans import timestamp, utc_clock
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import DomainError, namespace_of, new_id
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
@@ -65,11 +65,6 @@ def storage_contribution() -> StorageContribution:
     return StorageContribution("project-links", TABLES, immutable_fields=IMMUTABLE_FIELDS, schema=SCHEMA)
 
 
-def target_namespace(target_project_id) -> str:
-    """The one normalized namespace of a target's own scope: never empty, never the Project's scope."""
-    return "global" if target_project_id is None else "project:" + target_project_id
-
-
 @dataclass(frozen=True)
 class ProjectTarget:
     """One canonical target association: its neutral item type, its canonical id and its own scope."""
@@ -88,17 +83,10 @@ class ProjectTarget:
 
     @property
     def namespace(self) -> str:
-        return target_namespace(self.project_id)
+        return namespace_of(self.project_id)
 
     def as_dict(self) -> dict:
         return {"type": self.type, "id": self.id, "project_id": self.project_id}
-
-    @classmethod
-    def from_item(cls, item: Mapping, canonical_id: str | None = None) -> "ProjectTarget":
-        """One canonical target from a resolved neutral item; ``canonical_id`` replaces an alias (a bare Action ID)."""
-        if not isinstance(item, Mapping):
-            raise DomainError("validation_error", "A link target is a typed existing item")
-        return cls(type=item["type"], id=canonical_id or item["id"], project_id=item.get("project_id"))
 
 
 def view(row: Mapping) -> dict:
@@ -121,7 +109,7 @@ class ProjectItemLinks:
 
     def rows(self, ctx, project_id, uow) -> list[dict]:
         """Every explicit association of one Project, oldest first, read in that Project's own scope."""
-        return [_row(row) for row in uow.connection.execute(
+        return [dict(row) for row in uow.connection.execute(
             'SELECT * FROM project_item_links WHERE project_id=? ORDER BY created_at,id', (project_id,))]
 
     def index(self, ctx, project_id, uow) -> dict[tuple[str, str, str | None], dict]:
@@ -132,7 +120,7 @@ class ProjectItemLinks:
     def get(self, ctx, project_id, link_id, uow) -> dict | None:
         row = uow.connection.execute('SELECT * FROM project_item_links WHERE project_id=? AND id=?',
                                      (project_id, link_id)).fetchone()
-        return _row(row) if row is not None else None
+        return dict(row) if row is not None else None
 
     # -- writes ----------------------------------------------------------------------------------------------------
 
@@ -140,7 +128,7 @@ class ProjectItemLinks:
         row = uow.connection.execute(
             'SELECT * FROM project_item_links WHERE project_id=? AND target_type=? AND target_namespace=? AND target_id=?',
             (project_id, target.type, target.namespace, target.id)).fetchone()
-        return _row(row) if row is not None else None
+        return dict(row) if row is not None else None
 
     def link(self, ctx, project_id, target: ProjectTarget, uow) -> tuple[dict, bool]:
         """Create the one association, or return the existing one: ``(row, already_present)``.
@@ -151,7 +139,7 @@ class ProjectItemLinks:
         existing = self.find(ctx, project_id, target, uow)
         if existing is not None:
             return existing, True
-        now = _timestamp(self.clock)
+        now = timestamp(self.clock)
         uow.connection.execute(
             'INSERT OR IGNORE INTO project_item_links'
             '(id,project_id,target_type,target_id,target_project_id,target_namespace,revision,created_by,created_at,updated_at)'
@@ -181,13 +169,5 @@ class ProjectItemLinks:
         return True
 
 
-def _row(row) -> dict:
-    return dict(row) if row is not None else None
-
-
-def _timestamp(clock):
-    return timestamp(clock)
-
-
 __all__ = ["IMMUTABLE_FIELDS", "ProjectItemLinks", "ProjectTarget", "SCHEMA", "TABLE", "TABLES", "storage_contribution",
-           "target_namespace", "view"]
+           "view"]

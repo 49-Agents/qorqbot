@@ -6,14 +6,12 @@ for a material decision or provider call. Task, acceptance item and disposition
 commit together under the submission's current fenced claim.
 """
 from dataclasses import replace
-import json
 
 from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, plain
 from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.storage.specs import TableSpec
-from .dependencies import REOPENED
 from .lookup import LOCATED
 from .prefix import SIGNOFF_ID, complete_signoff_id
 from .task_links import linked_task

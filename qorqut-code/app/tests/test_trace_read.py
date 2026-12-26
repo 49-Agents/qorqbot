@@ -47,7 +47,7 @@ class Fixture:
 
     def __init__(self, directory):
         self.root = Path(directory)
-        path = read.trace_path(self.root)
+        path = store.trace_path(self.root)
         path.parent.mkdir(parents=True)
         self.connection = sqlite3.connect(path)
         self.connection.executescript('PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY;' + SCHEMA + f'PRAGMA user_version={store.SCHEMA_VERSION};')
@@ -189,7 +189,7 @@ class OpenTraceTests(unittest.TestCase):
             with self.assertRaises(DomainError) as missing:
                 read.open_trace(directory)
             self.assertEqual(missing.exception.code, 'trace_unavailable')
-            path = read.trace_path(directory)
+            path = store.trace_path(directory)
             path.parent.mkdir(parents=True)
             path.write_bytes(b'not a database at all' * 50)
             with self.assertRaises(DomainError) as broken:

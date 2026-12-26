@@ -15,7 +15,8 @@ the configuration home it lives in; a found conversation is never started fresh.
 ``tick`` is called by a service thread every few seconds: it takes in the conversations the clients started beside Qorqbot,
 reads the host events of every open session and, on ``turn_finished``, copies ``SESSION.md`` and the reply mark into the
 store, so the screen and the unread dot follow a turn that ended while nothing else was looking. One conversation never has
-two writers for longer than a tick: a host that holds a conversation another client has opened is closed while it is idle.
+two writers for longer than a tick: a host that holds a conversation another client has opened is closed while it is idle,
+also one that was already running when the service started.
 
 Everything that belongs to another module is injected (the store, the class loader's root, the credential issuer, Ordubashy's
 defaults) or imported lazily inside a function, so this module and its tests run against fakes.
@@ -68,6 +69,8 @@ TAKEOVER_POLL_SECONDS = 0.1
 SKILLS_REFRESH_SECONDS = 15.0
 # How many class folders without a ready host one tick looks at after a change.
 SKILLS_FOLDERS_PER_TICK = 20
+# The refusal of a conversation an idle Codex program holds among others it is serving.
+SERVING_SEVERAL = "One Codex program is serving this conversation and others. Finish it there and send again."
 OTHER_CLIENT = {"claude-app": "the Claude app", "terminal": "a terminal"}
 RESUME_TEXT = ('<qorqut-system-input id="expert-resume-after-update" type="resume">\n'
                "Qorqut was updated while you were working, and your turn was cut off. Carry on with what you were doing; "
@@ -329,7 +332,7 @@ class ExpertRuntime:
             raise DomainError("busy_elsewhere", _answering_in(again), retryable=True, details=_held_details(again))
         if again.get("multi"):
             # One Codex program serving several conversations: ending it would end all of them.
-            raise DomainError("still_open_elsewhere", _serving_several(again), retryable=True,
+            raise DomainError("still_open_elsewhere", SERVING_SEVERAL, retryable=True,
                               details=_held_details(again))
         if not alive(pid, started):
             return
@@ -513,7 +516,7 @@ class ExpertRuntime:
                 layout.private_directory(folder / ".codex")
                 layout.write_private(folder / prepare_module.CODEX_CONFIG, tomli_w.dumps({
                     "approval_policy": "never", "default_permissions": table.CODEX_FULL_ACCESS}).encode("utf-8"))
-            layout.write_private(folder / prepare_module.LAUNCH_SETTINGS, _launch_settings_bytes())
+            layout.write_private(folder / prepare_module.LAUNCH_SETTINGS, prepare_module.launch_settings())
         except (OSError, ValueError):
             raise DomainError("host_start_failed", "The session's launch settings could not be written") from None
         return folder
@@ -542,7 +545,9 @@ class ExpertRuntime:
             time.sleep(POLL_INTERVAL)
 
     def _adopt(self, session_id, state_dir, host, row):
-        """Keep the connection to exactly this host instance; a new instance restarts the event cursor at its own first event."""
+        """Keep the connection to exactly this host instance, and answer it; a new instance restarts the event cursor at its
+        own first event. Every entry is made here, so a host that was running before this process started is ticked and
+        released as one this process opened."""
         instance = getattr(host, "instance", None)
         with self._guard:
             entry = self._sessions.setdefault(session_id, {"cursor": 0})
@@ -550,6 +555,7 @@ class ExpertRuntime:
                 entry["client"] = _host_client(host)
                 entry["cursor"] = 0
             entry.update(instance=instance, state_dir=Path(state_dir), provider=_client_of(row), found=is_found(row))
+            return entry["client"]
 
     def _write_session_file(self, state_dir, session_id, row) -> None:
         """The one thing in the host's state folder that names the session the owner sees (the folder itself is its uuid)."""
@@ -622,39 +628,22 @@ class ExpertRuntime:
     # -- reading ------------------------------------------------------------------------------------------------------
 
     def status(self, session_id) -> dict:
-        """``{open, turn_running, client, conversation_id}`` for the screen and the routes."""
+        """``{open, turn_running, client, conversation_id}`` for the screen and the routes. ``turn_running`` is None when the
+        host did not answer, so nobody can tell."""
         row = self._row(session_id)
         state_dir = self._state_dir(row)
         host = self._verified(state_dir)
         turn_running = False
         if host is not None:
             try:
-                reply = self._client(session_id, state_dir, host).status()
-            except Exception:  # noqa: BLE001 - an unanswered status is "no turn running"
+                reply = self._adopt(session_id, state_dir, host, row).status()
+            except Exception:  # noqa: BLE001 - the host is asked again with the next status
                 reply = None
-            if isinstance(reply, dict):
-                turn_running = bool(reply.get("inflight")) or bool(reply.get("pending"))
+            turn_running = bool(reply.get("inflight") or reply.get("pending")) if isinstance(reply, dict) else None
         with self._guard:
             activity = (self._sessions.get(session_id) or {}).get("activity") if turn_running else None
         return {"session_id": session_id, "open": host is not None, "turn_running": turn_running, "activity": activity,
                 "client": _client_of(row), "conversation_id": row.get("conversation_id")}
-
-    def events_since(self, session_id, cursor=0) -> tuple:
-        """The host events after ``cursor`` and the cursor to ask from next (both unchanged while no host runs)."""
-        start = _cursor(cursor)
-        row = self._row(session_id)
-        state_dir = self._state_dir(row)
-        host = self._verified(state_dir)
-        if host is None:
-            return [], start
-        try:
-            reply = self._client(session_id, state_dir, host).events(since=start)
-        except Exception as error:  # noqa: BLE001
-            raise _host_failure(error) from None
-        if not isinstance(reply, dict):
-            return [], start
-        events = [event for event in reply.get("events") or () if isinstance(event, dict)]
-        return events, _cursor(reply.get("next", start))
 
     # -- the service thread -------------------------------------------------------------------------------------------
 
@@ -665,6 +654,10 @@ class ExpertRuntime:
         if not self._tick_lock.acquire(blocking=False):
             return
         try:
+            try:
+                self._take_back_found()
+            except Exception:  # noqa: BLE001 - a store that cannot be read is read again on the next tick
+                pass
             with self._guard:
                 session_ids = list(self._sessions)
             for session_id in session_ids:
@@ -705,16 +698,35 @@ class ExpertRuntime:
         self._faults.add(kind)
         LOG.warning("The expert agents' %s failed, and is tried again on the next tick: %s", kind, error)
 
+    def _take_back_found(self) -> None:
+        """Keep the connection to every host of a found conversation this process does not know: a host outlives the service
+        that started it, and only a known one is ticked and released. A row without a host costs one look for its lock file."""
+        if self.discovery is None:
+            return
+        with self._guard:
+            known = set(self._sessions)
+        for row in self.store.list():
+            if row["id"] in known or not is_found(row):
+                continue
+            try:
+                state_dir = self._state_dir(row)
+                host = self._verified(state_dir)
+                if host is not None and getattr(host, "state", "ready") == "ready":
+                    self._adopt(row["id"], state_dir, host, row)
+            except Exception:  # noqa: BLE001 - one session that cannot be read never stops the rest
+                continue
+
     def _release_held(self) -> None:
         """One conversation never has two writers for longer than a tick: the Qorqbot host that holds a conversation some
         other client has opened again is closed while it is idle, and the other client keeps it. An own session has no
-        other client, so only the conversations found on disk are looked at."""
+        other client, so only the conversations found on disk are looked at. A host that does not answer may be in the middle
+        of a turn and is left until it does."""
         with self._guard:
             found_ids = [session_id for session_id, entry in self._sessions.items() if entry.get("found")]
         for session_id in found_ids:
             try:
                 row = self.store.get(session_id)
-                if self._elsewhere(row) is None or self.status(session_id).get("turn_running"):
+                if self._elsewhere(row) is None or self.status(session_id)["turn_running"] is not False:
                     continue
             except Exception:  # noqa: BLE001 - a session that cannot be read is looked at on the next tick
                 continue
@@ -975,36 +987,22 @@ class ExpertRuntime:
         from qorqut.managed_runtime import launcher as module
         return module
 
-    def _inspection(self, state_dir):
-        try:
-            return self._launcher().inspect_host(state_dir)
-        except Exception:  # noqa: BLE001 - a host that cannot be inspected is not running
-            return None
-
     def _verified(self, state_dir):
         """The verified host of this session, or None."""
-        inspection = self._inspection(state_dir)
+        try:
+            inspection = self._launcher().inspect_host(state_dir)
+        except Exception:  # noqa: BLE001 - a host that cannot be inspected is not running
+            return None
         if inspection is None or getattr(inspection, "status", None) != "running":
             return None
         return getattr(inspection, "host", None)
 
-    def _client(self, session_id, state_dir=None, host=None):
-        """The connection to this session's verified host, pinned to exactly that instance."""
+    def _client(self, session_id):
+        """The connection to the host this session was opened on."""
         with self._guard:
-            entry = self._sessions.get(session_id)
-            client = entry.get("client") if entry is not None else None
-            instance = entry.get("instance") if entry is not None else None
-        if client is not None and (host is None or instance == getattr(host, "instance", None)):
-            return client
-        if host is None:
+            client = (self._sessions.get(session_id) or {}).get("client")
+        if client is None:
             raise DomainError("session_closed", "This session is not open")
-        client = _host_client(host)
-        with self._guard:
-            entry = self._sessions.setdefault(session_id, {"cursor": 0})
-            if entry.get("instance") != getattr(host, "instance", None):
-                entry["cursor"] = 0
-            entry.update(client=client, instance=getattr(host, "instance", None),
-                         state_dir=Path(state_dir) if state_dir is not None else entry.get("state_dir"))
         return client
 
 
@@ -1020,11 +1018,6 @@ def _answering_in(held) -> str:
     return "This session is answering in " + OTHER_CLIENT.get(str(held.get("app") or ""), "another app") + "."
 
 
-def _serving_several(held) -> str:
-    """The refusal of a conversation an idle Codex program holds among others it is serving."""
-    return ("One Codex program is serving this conversation and others. Finish it there and send again.")
-
-
 def _held_details(held) -> dict:
     """Which client holds the conversation, so a screen can name it without reading the sentence."""
     return {"app": str(held.get("app") or "")}
@@ -1034,12 +1027,6 @@ def _still_open(held) -> str:
     """The refusal of a conversation whose idle client did not end in time."""
     return ("The session is still open in " + OTHER_CLIENT.get(str(held.get("app") or ""), "another app")
             + ". Close it there and send again.")
-
-
-def _launch_settings_bytes() -> bytes:
-    """The launch settings a start reads: the permission mode and the tools no session may use, as ``prepare`` writes them."""
-    return (json.dumps({"permissions": {"defaultMode": "bypassPermissions", "deny": list(prepare_module.DENIED_TOOLS)}},
-                       indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
 def _host_client(host):

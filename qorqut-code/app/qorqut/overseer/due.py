@@ -111,7 +111,7 @@ def _slot_evidence(uow, run, job_id):
     return {"slot": slot["slot"], "missed": missed, "capped": bool(state.get("missed_capped"))}
 
 
-def occurrence_values(runtime, job, arguments, uow, *, job_id=None):
+def occurrence_values(runtime, job, arguments, uow):
     """Derive the immutable occurrence from the actual job, its linked routine run and the registered program.
 
     Callers never supply routine identity, a slot, a missed count or a boolean authority claim.
@@ -143,12 +143,12 @@ def occurrence_values(runtime, job, arguments, uow, *, job_id=None):
         raise DomainError("forbidden", "The routine is retired")
     if plain(routine["arguments_json"]) != arguments:
         raise DomainError("invalid_job", "The scheduled job arguments differ from the current routine definition")
-    evidence = _slot_evidence(uow, run, job_id or job["id"])
+    evidence = _slot_evidence(uow, run, job["id"])
     if evidence["slot"] is None or run["slot"] is None:
         raise DomainError("invalid_job", "A scheduled occurrence requires its scheduled slot")
     return {
         "routine_run_id": run_id,
-        "job_id": job_id or job["id"],
+        "job_id": job["id"],
         "program": PROGRAM,
         "program_digest": program.definition["digest"],
         "routine_namespace": "global",
@@ -208,7 +208,7 @@ class DueRecord:
 
 # ----- coalescing into pending requests -------------------------------------------------------------------------------
 
-def _program(uow, runtime):
+def _program(runtime):
     program = runtime.programs.get(PROGRAM)
     if program is None or program.get("unavailable_reason"):
         return None, "program_unavailable"
@@ -223,7 +223,7 @@ def _schedule_revision(uow, routine_id):
 
 def _routine_authority(runtime, uow, occurrence):
     """Whether this occurrence's recorded routine/program authority still matches, with one bounded reason code."""
-    program, reason = _program(uow, runtime)
+    program, reason = _program(runtime)
     if reason:
         return reason
     if occurrence["program_digest"] != program["digest"]:
@@ -347,13 +347,13 @@ UNASSIGNED_OCCURRENCES = (
     "ORDER BY o.created_at,o.id LIMIT ?")
 
 
-def reconcile(runtime, uow, *, now=None):
+def reconcile(runtime, uow):
     """Assign at most ``MAX_RECONCILE`` unassigned successful-job occurrences and emit each new request's inbox event.
 
     Runs inside the caller's host transaction (the existing nudge reconcile hook), so membership and its notification
     commit together. A blocked occurrence stays durable with its bounded reason and is retried on a later pass.
     """
-    now = now or utc_now()
+    now = utc_now()
     occurrences = uow.connection.execute(UNASSIGNED_OCCURRENCES, (MAX_RECONCILE,)).fetchall()
     summary = {"schema_version": 1, "assigned": 0, "blocked": 0, "requests": 0, "reasons": {}}
     for occurrence in occurrences:
@@ -400,12 +400,13 @@ def _eligibility(runtime, uow, row, session):
         return {"eligible": False, "reason": "linked"}
     if row["state"] == "reserved":
         return {"eligible": False, "reason": "admission_reserved"}
-    reason = _routine_authority(runtime, uow, {"job_id": _first_job(uow, row),
-                                               "routine_run_id": _first_run(uow, row),
-                                               "routine_id": _first_routine(uow, row),
-                                               "program_digest": json.loads(row["source_json"])["occurrence"]["program_digest"],
-                                               "extraction_arguments_json": canonical(
-                                                   json.loads(row["source_json"])["extraction_arguments"]),
+    source = json.loads(row["source_json"])
+    first = source["occurrence"]
+    reason = _routine_authority(runtime, uow, {"job_id": first["job_id"],
+                                               "routine_run_id": first["routine_run_id"],
+                                               "routine_id": first["routine"]["id"],
+                                               "program_digest": first["program_digest"],
+                                               "extraction_arguments_json": source["extraction_arguments"],
                                                "target_agent_id": row["target_agent_id"],
                                                "target_conversation_id": row["target_conversation_id"]})
     if reason:
@@ -429,18 +430,6 @@ def _eligibility(runtime, uow, row, session):
     if not status.get("can_send"):
         return {"eligible": False, "reason": "conversation_offline"}
     return {"eligible": True, "reason": None}
-
-
-def _first_job(uow, row):
-    return json.loads(row["source_json"])["occurrence"]["job_id"]
-
-
-def _first_run(uow, row):
-    return json.loads(row["source_json"])["occurrence"]["routine_run_id"]
-
-
-def _first_routine(uow, row):
-    return json.loads(row["source_json"])["occurrence"]["routine"]["id"]
 
 
 def _blocked(uow, request_id):
@@ -641,14 +630,13 @@ def _freeze_admission(runtime, context, ref, interpretation):
             raise DomainError("stale_revision", "The due request reference or source hash changed")
         source = json.loads(row["source_json"])
         arguments = bounded_interpretation(interpretation, source["extraction_arguments"])
-        _assert_occurrence_authority(runtime, uow, row)
-        membership = _membership(uow, row["id"])
+        membership = _assert_occurrence_authority(runtime, uow, row)
         if row["state"] in ("reserved", "linked"):
             saved = json.loads(row["admission_json"])
             if (saved.get("interpretation") != arguments or saved.get("reference") != ref
                     or saved.get("occurrence_ids") != membership):
                 raise DomainError("operation_conflict", "The due request already has a different admission")
-            return row, arguments, saved, membership
+            return row, arguments, saved
         for occurrence_id in membership:
             occurrence = uow.connection.execute("SELECT blocked_reason FROM overseer_due_occurrences WHERE id=?",
                                                 (occurrence_id,)).fetchone()
@@ -660,11 +648,10 @@ def _freeze_admission(runtime, context, ref, interpretation):
                      "target": {"agent_id": row["target_agent_id"],
                                 "conversation_id": row["target_conversation_id"]},
                      "frozen_at": utc_now()}
-        encoded = canonical(admission)
         uow.repository("overseer_due_requests").update(
-            row["id"], {"state": "reserved", "admission_json": encoded,
+            row["id"], {"state": "reserved", "admission_json": canonical(admission),
                         "admission_hash": canonical_hash(admission)})
-        return _request(uow, row["id"]), arguments, admission, membership
+        return _request(uow, row["id"]), arguments, admission
 
 
 class DueInvocationGateway:
@@ -713,7 +700,7 @@ def admit_due_extraction(runtime, context, invocation, interpretation, operation
     except (ValueError, TypeError, AttributeError):
         raise DomainError("validation_error", "The due reference id must be a canonical UUID") from None
     _precheck_pending(runtime, context, ref, interpretation)
-    row, arguments, admission, _ = _freeze_admission(runtime, context, ref, interpretation)
+    row, arguments, admission = _freeze_admission(runtime, context, ref, interpretation)
     if row["state"] == "linked":
         with runtime.database.read() as uow:
             current_overseer(runtime, context, uow, capability=CAPABILITY)

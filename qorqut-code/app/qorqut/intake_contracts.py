@@ -72,7 +72,6 @@ EventId = Annotated[str, Field(pattern=EVENT_ID_PATTERN, description="A public s
 ClauseName = Annotated[str, Field(pattern=CLAUSE_PATTERN, description="An event-scoped clause name, c1..cN.")]
 # Each closed vocabulary is written once, above, and unpacked here, so a corrected value is one edit in one place.
 ItemKind = Literal[*ITEM_KINDS]
-SourceKind = Literal[*SOURCE_KINDS]
 RowKind = Literal[*ROW_KINDS]
 EventState = Literal[*EVENT_STATES]
 RowStatus = Literal[*ROW_STATUSES]

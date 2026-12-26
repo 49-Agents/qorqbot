@@ -172,7 +172,6 @@ def ready_made_environment(tools, runtime, platform_tag):
 
 def bundle_tools(tools, runtime, target):
     """Copy git and the agents' browser tool into runtime/native."""
-    import native_launch
     native = runtime / 'native'
     shutil.copytree(tools / 'native', native, symlinks=True)
     shutil.copy2(tools / 'TOOLS.json', native / 'TOOLS.json')

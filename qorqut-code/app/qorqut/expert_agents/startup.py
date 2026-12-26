@@ -44,7 +44,7 @@ def startup_text(application, resolver, *, now=None) -> str:
     header = HEADER.format(moment=_stamp(moment))
     try:
         sections = [*coordinator_sections(application, resolver),
-                    *snapshot.render(owner_call(application), active_projects(application), moment)]
+                    *snapshot.render(owner_call(application), active_projects(application))]
         named = {title for title, _ in sections}
         unavailable = [title for title in (*COPIED, *LIVE) if title not in named]
         kept, dropped = list(sections), []

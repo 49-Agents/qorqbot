@@ -1,20 +1,19 @@
 // Full-page, relationship-first renderer for the Global Context route only.
 // The ordinary Context Map renderer remains the renderer for other graph views.
-function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
+function contextGlobalKnowledgeGraph(el, graph, opts) {
   const model = opts.knowledgeGraph;
-  if (!model) throw new Error("The Global context graph needs its canonical projection");
   const abort = new AbortController();
   const listen = (target, name, fn, options = {}) => target.addEventListener(name, fn, { ...options, signal: abort.signal });
   let saved = {};
   try { saved = JSON.parse(ls(opts.storageKey) || "{}") || {}; } catch (_) { /* invalid local view */ }
   const state = model.stateFrom(saved.state);
-  const canonicalIds = new Set(model.canonical.map(node => node.id));
-  let selected = canonicalIds.has(saved.selected) ? saved.selected : state.selectedId;
+  const byId = model.byId;
+  let selected = byId.has(saved.selected) ? saved.selected : state.selectedId;
   state.selectedId = selected;
   const kinds = [...new Set(model.knowledge.map(node => node.kind))].sort();
   let shownKinds = new Set(Array.isArray(state.shownKinds) ? state.shownKinds : kinds);
   let width = 0, height = 0, frame = 0, saveTimer = 0, destroyed = false;
-  let nodes = [], renderedIds = new Set(), edges = [], visibleState = { objectIds: [], relationshipIds: [], overflowOwners: [] };
+  let nodes = [], renderedIds = new Set(), edges = [], visibleState = { objectIds: [], relationshipIds: [], includedOwners: [], overflowOwners: [], suspendedOwners: [] };
   let searchMatches = [], searchOffset = 0, limitMessage = "", projectionNotice = "";
   let suppressPointerClick = false, suppressPointerClickTimer = 0;
   const clearPointerClickSuppression = () => { suppressPointerClick = false; clearTimeout(suppressPointerClickTimer); suppressPointerClickTimer = 0; };
@@ -23,7 +22,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation?.(); clearPointerClickSuppression(); return true;
   };
   const camera = { k: 1, x: 0, y: 0 }, minZoom = .04, maxZoom = 4;
-  const byId = model.byId, byRef = model.byRef;
   const labelFor = node => model.resultLabel(node);
   const pageCapacityFor = (canvasWidth, canvasHeight) => canvasWidth < 480 || canvasHeight < 360 ? 4 : canvasWidth < 900 ? 8 : 12;
   const neighborhoodLimitFor = (canvasWidth, canvasHeight) => canvasWidth < 480 || canvasHeight < 360 ? 16 : canvasWidth < 900 ? 32 : 48;
@@ -31,7 +29,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
   let kindHtml = "";
   kinds.forEach(kind => { kindHtml += '<label><input type="checkbox" data-kind="' + esc(kind) + '" ' + (shownKinds.has(kind) ? "checked" : "") + "><span>" + esc(globalContextGraphKindLabel(kind)) + "</span></label>"; });
   el.innerHTML = '<div class="ctxgraph global-context-knowledge-graph" aria-label="Global context graph">' +
-    '<div class="ctxgraph-bar"><span class="ctxgraph-caption">Context graph <small>' + esc(opts.caption || 'Context') + '</small></span>' +
+    '<div class="ctxgraph-bar"><span class="ctxgraph-caption">Context graph <small>' + esc(opts.caption) + '</small></span>' +
     '<div class="ctxgraph-search"><input type="search" aria-label="Search loaded graph records" placeholder="Search loaded records…" autocomplete="off" aria-expanded="false" aria-controls="global-context-graph-results">' +
     '<div class="ctxgraph-results" id="global-context-graph-results" role="listbox" aria-label="Loaded graph search results" hidden></div></div>' +
     '<button type="button" data-action="back" class="ctxgraph-back" aria-label="Back to previous focus" title="Back to previous focus" disabled>← Back</button>' +
@@ -69,16 +67,14 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
   const page = ownerId => model.page(state, ownerId, shownKinds);
   const canvasLimit = () => neighborhoodLimitFor(width, height);
   const pointFor = node => ({ x: Number(node.x) || 0, y: Number(node.y) || 0 });
-  const hash = text => Array.from(String(text)).reduce((value, ch) => ((value * 31) + ch.codePointAt(0)) >>> 0, 0);
-  const selectedRelationEndpoints = node => node?.kind === "relationship" ? (Array.isArray(node.item?.endpoints) ? node.item.endpoints : []) : [];
 
   function layout(visible) {
-    const visibleObjects = visible.objectIds.map(id => byId.get(id)).filter(Boolean);
-    const visibleObjectIds = new Set(visibleObjects.map(node => node.id));
-    const visibleRelations = visible.relationshipIds.map(id => byId.get(id)).filter(Boolean);
+    const visibleObjects = visible.objectIds.map(id => byId.get(id));
+    const visibleObjectIds = new Set(visible.objectIds);
+    // A visible relationship has every endpoint among the visible objects: two of them, or the one node of a self relationship.
+    const visibleRelations = visible.relationshipIds.map(id => byId.get(id));
     const adjacency = new Map(visibleObjects.map(node => [node.id, new Set()]));
-    visibleRelations.forEach(rel => {
-      const endpoints = (model.relationshipEndpoints.get(rel.id) || []).filter(id => visibleObjectIds.has(id));
+    visibleRelations.forEach(({ item: { endpoints } }) => {
       endpoints.forEach(id => endpoints.forEach(other => { if (other !== id) adjacency.get(id).add(other); }));
     });
     const focusId = state.focusId;
@@ -86,13 +82,13 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     if (focusId && visibleObjectIds.has(focusId)) { distance.set(focusId, 0); queue.push(focusId); }
     while (queue.length) {
       const id = queue.shift();
-      [...(adjacency.get(id) || [])].sort().forEach(other => {
+      [...adjacency.get(id)].sort().forEach(other => {
         if (distance.has(other)) return;
         distance.set(other, distance.get(id) + 1); queue.push(other);
       });
     }
     visibleObjects.forEach(node => { if (!distance.has(node.id)) distance.set(node.id, 1); });
-    const previous = state.positions && typeof state.positions === "object" ? state.positions : {};
+    const previous = state.positions;
     const positions = new Map();
     if (focusId && visibleObjectIds.has(focusId)) positions.set(focusId, { x: 0, y: 0 });
     const groups = new Map();
@@ -104,13 +100,13 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     const pageSize = state.pageSize || 12;
     const baseRadius = pageSize === 4 ? 180 : pageSize === 8 ? 265 : 390;
     for (const [ring, members] of [...groups.entries()].sort((a, b) => a[0] - b[0])) {
-      members.sort((a, b) => String(a.item?.ref || a.id).localeCompare(String(b.item?.ref || b.id)));
+      members.sort((a, b) => a.id.localeCompare(b.id));
       const radius = baseRadius + Math.max(0, ring - 1) * 250;
       const locked = members.filter(node => Number.isFinite(previous[node.id]?.x) && Number.isFinite(previous[node.id]?.y));
       locked.forEach(node => positions.set(node.id, { x: previous[node.id].x, y: previous[node.id].y }));
       const fresh = members.filter(node => !positions.has(node.id));
       if (!fresh.length) continue;
-      const seed = (hash(focusId || "context") % 360) * Math.PI / 180 + (ring - 1) * .31;
+      const seed = (ctxGraphHash(focusId) % 360) * Math.PI / 180 + (ring - 1) * .31;
       const slots = Math.max(12, members.length + fresh.length);
       const occupied = locked.map(node => Math.atan2(previous[node.id].y, previous[node.id].x));
       const chosen = [];
@@ -128,56 +124,34 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
         positions.set(node.id, { x: Math.cos(best.angle) * radius, y: Math.sin(best.angle) * radius });
       });
     }
-    visibleObjects.forEach(node => { const position = positions.get(node.id) || { x: 0, y: 0 }; node.x = position.x; node.y = position.y; });
-    const relationPositions = new Map(), pairGroups = new Map(), selfSlots = new Map();
+    visibleObjects.forEach(node => { const position = positions.get(node.id); node.x = position.x; node.y = position.y; });
+    const visibleEdges = [], pairGroups = new Map(), selfSlots = new Map();
     visibleRelations.forEach(rel => {
-      const endpoints = (model.relationshipEndpoints.get(rel.id) || []).filter(id => visibleObjectIds.has(id));
-      if (endpoints.length === 2 && (Array.isArray(rel.item?.endpoints) ? rel.item.endpoints.length : 0) === 2) {
+      const endpoints = rel.item.endpoints;
+      if (!rel.selfLoop) {
         const key = endpoints.slice().sort().join("\u0000");
         if (!pairGroups.has(key)) pairGroups.set(key, []);
-        pairGroups.get(key).push({ rel, endpoints });
-      } else if (rel.selfLoop && endpoints.length === 1) {
+        pairGroups.get(key).push(rel);
+      } else {
         // A self relationship sits beside its one node; parallel self relationships step apart.
         const at = positions.get(endpoints[0]), slot = selfSlots.get(endpoints[0]) || 0;
         selfSlots.set(endpoints[0], slot + 1);
-        relationPositions.set(rel.id, { x: at.x + 46 + slot * 24, y: at.y - 46 - slot * 12 });
-      } else if (endpoints.length >= 2) {
-        const points = endpoints.map(id => positions.get(id));
-        relationPositions.set(rel.id, { x: points.reduce((sum, p) => sum + p.x, 0) / points.length,
-          y: points.reduce((sum, p) => sum + p.y, 0) / points.length });
+        rel.x = at.x + 46 + slot * 24; rel.y = at.y - 46 - slot * 12;
       }
     });
     pairGroups.forEach(group => {
-      group.sort((a, b) => a.rel.id.localeCompare(b.rel.id));
-      group.forEach((row, index) => {
-        const a = positions.get(row.endpoints[0]), b = positions.get(row.endpoints[1]), dx = b.x - a.x, dy = b.y - a.y;
-        const length = Math.hypot(dx, dy) || 1, offset = (index - (group.length - 1) / 2) * 20;
-        relationPositions.set(row.rel.id, { x: (a.x + b.x) / 2 - dy / length * offset,
-          y: (a.y + b.y) / 2 + dx / length * offset });
-        row.offset = offset;
-      });
-    });
-    visibleRelations.forEach(rel => {
-      const position = relationPositions.get(rel.id) || { x: 0, y: 0 };
-      rel.x = position.x; rel.y = position.y;
+      group.sort((a, b) => a.id.localeCompare(b.id));
+      group.forEach((rel, index) => { rel.offset = (index - (group.length - 1) / 2) * 20; });
     });
     const nextPositions = { ...previous };
     visibleObjects.forEach(node => { if (node.id !== focusId) nextPositions[node.id] = pointFor(node); });
     state.positions = nextPositions;
-    const junctions = visibleRelations.filter(rel => rel.selfLoop || (Array.isArray(rel.item?.endpoints) ? rel.item.endpoints.length : 0) >= 3);
-    const allNodes = [...visibleObjects, ...junctions];
-    const visibleEdges = [];
     visibleRelations.forEach(rel => {
-      const endpoints = (model.relationshipEndpoints.get(rel.id) || []).filter(id => visibleObjectIds.has(id));
-      const completeEligible = model.relationshipEndpoints.get(rel.id) || [];
-      if ((Array.isArray(rel.item?.endpoints) ? rel.item.endpoints.length : 0) === 2) {
-        const group = pairGroups.get(completeEligible.slice().sort().join("\u0000")) || [];
-        const row = group.find(item => item.rel.id === rel.id);
-        visibleEdges.push({ id: rel.id + ":line", relationshipId: rel.id, source: endpoints[0], target: endpoints[1], offset: row?.offset || 0, direct: true });
-      } else endpoints.forEach(endpointId => visibleEdges.push({ id: rel.id + ":" + endpointId, relationshipId: rel.id,
-        source: rel.id, target: endpointId, direct: false }));
+      const [source, target] = rel.item.endpoints;
+      visibleEdges.push(rel.selfLoop ? { id: rel.id + ":" + source, relationshipId: rel.id, source: rel.id, target: source, direct: false }
+        : { id: rel.id + ":line", relationshipId: rel.id, source, target, offset: rel.offset, direct: true });
     });
-    return { nodes: allNodes, visibleObjects, visibleRelations, visibleEdges, positions };
+    return { nodes: [...visibleObjects, ...visibleRelations.filter(rel => rel.selfLoop)], visibleEdges };
   }
 
   function makeEntry(node) {
@@ -187,21 +161,21 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     const button = document.createElement("button");
     button.type = "button"; button.className = "ctxgraph-node " + String(node.kind).replace(/[^a-zA-Z0-9_-]/g, "-");
     button.dataset.node = node.id; button.setAttribute("aria-pressed", String(selected === node.id));
-    button.setAttribute("aria-label", labelFor(node) + ", " + globalContextGraphKindLabel(node.kind) + (node.defaultCanvas === false ? ", source or filing record" : ""));
+    button.setAttribute("aria-label", labelFor(node) + ", " + globalContextGraphKindLabel(node.kind));
     button.title = node.label;
     const dot = document.createElement("span"); dot.className = "ctxgraph-dot"; dot.setAttribute("aria-hidden", "true"); button.append(dot);
     entry.append(button);
     const label = document.createElement("span"); label.className = "ctxgraph-node-label";
-    label.textContent = node.label || (node.kind === "relationship" ? "Relationship" : "Item"); label.setAttribute("aria-hidden", "true");
+    label.textContent = node.label; label.setAttribute("aria-hidden", "true");
     entry.append(label); entry._label = label;
     return entry;
   }
 
   function paintPageControls() {
     root.dataset.focusId = state.focusId || "";
-    const choices = [...new Set([state.focusId, ...(visibleState.includedOwners || [])].filter(id => model.knowledgeIds.has(id)))];
+    const choices = [...new Set([state.focusId, ...visibleState.includedOwners].filter(id => model.knowledgeIds.has(id)))];
     pageOwner.replaceChildren(...choices.map(id => {
-      const option = document.createElement("option"); option.value = id; option.textContent = model.byId.get(id)?.label || "Item"; return option;
+      const option = document.createElement("option"); option.value = id; option.textContent = byId.get(id).label; return option;
     }));
     const activeOwner = choices.includes(state.pageOwner) ? state.pageOwner : state.focusId;
     pageOwner.value = activeOwner || "";
@@ -212,17 +186,14 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     const backButton = root.querySelector('[data-action="back"]'); backButton.disabled = !state.history.length;
     root.dataset.pageCapacity = String(state.pageSize); root.dataset.canvasWidth = String(width); root.dataset.canvasHeight = String(height);
     root.dataset.visibleLimit = String(canvasLimit());
-    root.dataset.overflowOwners = (visibleState.overflowOwners || []).join(",");
-    root.dataset.suspendedOwners = (visibleState.suspendedOwners || []).join(",");
+    root.dataset.overflowOwners = visibleState.overflowOwners.join(",");
+    root.dataset.suspendedOwners = visibleState.suspendedOwners.join(",");
   }
 
   function updateCount() {
     const objectCount = visibleState.objectIds.length, relationCount = visibleState.relationshipIds.length;
-    if (model.countLabel) countStatus.textContent = model.countLabel(objectCount, relationCount);
-    else countStatus.textContent = "Objects " + objectCount + "/" + model.knowledgeCount + " · connections " + relationCount + "/" +
-      model.graph.counts.eligibleRelationships + " (2+ objects) · records " + model.canonical.length + " searchable / " +
-      model.relationshipCount + " relationships";
-    const overflow = visibleState.overflowOwners.length, suspended = (visibleState.suspendedOwners || []).length;
+    countStatus.textContent = model.countLabel(objectCount, relationCount);
+    const overflow = visibleState.overflowOwners.length, suspended = visibleState.suspendedOwners.length;
     let automaticCapacityMessage = "";
     if (suspended && overflow) automaticCapacityMessage = suspended + " expanded neighborhood" + (suspended === 1 ? " is" : "s are") +
       " temporarily hidden, and part of the current page is outside the visible-node limit. Use a larger view or change pages to explore.";
@@ -231,16 +202,16 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     else if (overflow) automaticCapacityMessage = overflow + " expanded neighborhood" + (overflow === 1 ? " is" : "s are") +
       " held outside the visible-node limit at this size. Focus an object, change pages, or collapse a neighborhood to explore it.";
     const capacityMessage = projectionNotice || automaticCapacityMessage;
-    status.textContent = capacityMessage || "";
-    const focus = model.byId.get(state.focusId), allNeighbors = focus ? model.neighbors(focus.id) : [], shownNeighbors = focus ? model.neighbors(focus.id, shownKinds) : [];
+    status.textContent = capacityMessage;
+    const focus = byId.get(state.focusId), allNeighbors = focus ? model.neighbors(focus.id) : [], shownNeighbors = focus ? model.neighbors(focus.id, shownKinds) : [];
     const noFilteredFocusConnections = !!focus && allNeighbors.length > 0 && shownNeighbors.length === 0;
     const isolatedFocus = !!focus && allNeighbors.length === 0;
     const visibleNotice = capacityMessage || (noFilteredFocusConnections
-      ? "No connections under the active filters for " + (focus.label || "this focus") + ". Change the filters or search all stored records."
-      : isolatedFocus ? "No stored eligible connections for " + (focus.label || "this focus") + ". Search or browse the complete stored inventory." : "");
+      ? "No connections under the active filters for " + focus.label + ". Change the filters or search all stored records."
+      : isolatedFocus ? "No stored eligible connections for " + focus.label + ". Search or browse the complete stored inventory." : "");
     emptyState.hidden = !!visibleState.objectIds.length && !visibleNotice;
     emptyState.dataset.placement = visibleNotice ? "notice" : "empty";
-    if (!visibleState.objectIds.length) emptyState.textContent = model.knowledgeCount
+    if (!visibleState.objectIds.length) emptyState.textContent = model.knowledge.length
       ? "No eligible objects are available in this view. Search all stored records to open any canonical object or relationship."
       : "No knowledge objects are available in the default graph. Search all stored records to open canonical sources and relationships.";
     else if (visibleNotice) emptyState.textContent = visibleNotice;
@@ -253,7 +224,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
       const rel = byId.get(edge.relationshipId), attributes = { class: "ctxgraph-edge " + (edge.direct ? "recorded-line" : "membership"),
         "data-edge": edge.id, "data-relationship": edge.relationshipId };
       if (edge.direct) Object.assign(attributes, { tabindex: "0", role: "button",
-        "aria-label": "Recorded relationship " + (rel?.label || edge.relationshipId) + ". Select to read its canonical endpoints." });
+        "aria-label": "Recorded relationship " + rel.label + ". Select to read its canonical endpoints." });
       const path = svgEl("path", attributes);
       edgeLayer.append(path); return { ...edge, el: path };
     });
@@ -274,7 +245,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     const canvasBox = canvas.getBoundingClientRect(), prior = [];
     const rows = nodes.map(node => ({ node, entry: layer.querySelector('[data-node-entry="' + CSS.escape(node.id) + '"]') }))
       .filter(row => row.entry?._label);
-    const degree = node => model.neighborSets.get(node.id)?.size || model.relationshipEndpoints.get(node.id)?.length || 0;
+    const degree = node => model.neighborSets.get(node.id)?.size || node.item.endpoints?.length || 0;
     rows.sort((a, b) => (a.node.id === state.focusId ? -1 : b.node.id === state.focusId ? 1 :
       selected === a.node.id ? -1 : selected === b.node.id ? 1 : degree(b.node) - degree(a.node) || a.node.id.localeCompare(b.node.id)));
     const reserved = [...layer.querySelectorAll(".ctxgraph-node"), ...root.querySelectorAll(".ctxgraph-zoom button")]
@@ -315,7 +286,6 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     });
     edges.forEach(edge => {
       const a = byId.get(edge.source), b = byId.get(edge.target), rel = byId.get(edge.relationshipId);
-      if (!a || !b || !rel || !renderedIds.has(a.id) || !renderedIds.has(b.id) || (!edge.direct && !renderedIds.has(rel.id))) { edge.el.style.display = "none"; return; }
       let d;
       if (edge.direct) {
         const dx = b.sx - a.sx, dy = b.sy - a.sy, length = Math.hypot(dx, dy) || 1;
@@ -323,75 +293,52 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
         d = "M" + a.sx + " " + a.sy + " Q" + mx + " " + my + " " + b.sx + " " + b.sy;
       } else d = "M" + rel.sx + " " + rel.sy + " L" + b.sx + " " + b.sy;
       edge.el.setAttribute("d", d); edge.el.classList.toggle("hot", selected === rel.id || selected === a.id || selected === b.id);
-      edge.el.style.display = "";
     });
     placeLabels();
     root.querySelector(".ctxgraph-zoom output").textContent = Math.round(camera.k * 100) + "%";
   }
 
   function relationListFor(node) {
-    return (model.incident.get(node.id) || []).map(id => byId.get(id)).filter(Boolean)
+    return model.incident.get(node.id).map(id => byId.get(id))
       .sort((a, b) => String(a.label).localeCompare(String(b.label)) || a.id.localeCompare(b.id));
   }
   function renderObjectReader(node) {
-    const item = node.item || {}, role = node.displayRole;
+    const item = node.item;
     const connected = relationListFor(node);
     const loadedAll = item.relationshipsTruncated || (Number.isSafeInteger(item.relationshipCount) && item.relationshipCount > connected.length);
     const note = (item.placeholder ? '<p class="ctxgraph-display-note">More available. Open the record for details.</p>' : "") +
       (loadedAll ? '<p class="ctxgraph-display-note">More available. Open the record for the rest.</p>' : "");
-    const tags = Array.isArray(item.tags) && item.tags.length ? '<div class="ctxgraph-tags">' + item.tags.map(tag => '<span>' + esc(tag) + '</span>').join("") + '</div>' : "";
     const summary = item.summary ? '<p>' + esc(item.summary) + '</p>' : "";
-    const definition = item.definition ? '<div class="ctxgraph-definition"><strong>Definition</strong><p>' + esc(item.definition) + '</p></div>' : "";
-    const focusButton = role === "knowledge" ? '<button type="button" class="ctxgraph-reader-action" data-action="focus">Focus here</button>' : "";
-    const neighbors = role === "knowledge" ? model.neighbors(node.id, shownKinds).length : 0;
+    const neighbors = model.neighbors(node.id, shownKinds).length;
     const isExpanded = state.expanded.includes(node.id);
     const canChangeExpansion = isExpanded || renderedIds.has(node.id);
-    const expandButton = role === "knowledge" && canChangeExpansion && neighbors && node.id !== state.focusId ? '<button type="button" class="ctxgraph-reader-action" data-action="' + (isExpanded ? "collapse" : "expand") + '">' +
+    const expandButton = canChangeExpansion && neighbors && node.id !== state.focusId ? '<button type="button" class="ctxgraph-reader-action" data-action="' + (isExpanded ? "collapse" : "expand") + '">' +
       (isExpanded ? "Collapse connections" : "Expand connections") + ' · ' + neighbors + '</button>' : "";
-    const outsideViewNote = role === "knowledge" && !renderedIds.has(node.id)
+    const outsideViewNote = !renderedIds.has(node.id)
       ? '<p class="ctxgraph-limit-note" role="status">This record is outside the current view. Use Focus here to open its connections.</p>' : "";
-    const connectedHtml = connected.length ? '<section class="ctxgraph-reader-section"><h4>Relationships</h4>' + connected.map(rel => {
-      return '<div class="ctxgraph-related-record"><button type="button" class="quiet" data-select="' + esc(rel.id) + '">' + esc(labelFor(rel)) + '</button>' +
-        ((rel.item?.tags || []).length ? '<small>' + esc(rel.item.tags.join(" · ")) + '</small>' : "") + '</div>';
-    }).join("") + '</section>' : '<p class="ctxgraph-no-records">No relationships.</p>';
+    const connectedHtml = connected.length ? '<section class="ctxgraph-reader-section"><h4>Relationships</h4>' + connected.map(rel =>
+      '<div class="ctxgraph-related-record"><button type="button" class="quiet" data-select="' + esc(rel.id) + '">' + esc(labelFor(rel)) + '</button></div>').join("") + '</section>' : '<p class="ctxgraph-no-records">No relationships.</p>';
     reader.hidden = false;
-    reader.innerHTML = '<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">' + esc(globalContextGraphKindLabel(node.kind)) +
-      (role !== "knowledge" ? ' · Source' : "") + '</div><h3>' + esc(labelFor(node)) + '</h3></div>' +
-      '<button type="button" data-action="clear" class="ctxgraph-reader-close" aria-label="Close record details">×</button></div>' + note + summary + definition + tags +
+    reader.innerHTML = '<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">' + esc(globalContextGraphKindLabel(node.kind)) + '</div><h3>' + esc(labelFor(node)) + '</h3></div>' +
+      '<button type="button" data-action="clear" class="ctxgraph-reader-close" aria-label="Close record details">×</button></div>' + note + summary +
       outsideViewNote + (limitMessage ? '<p class="ctxgraph-limit-note" role="status">' + esc(limitMessage) + '</p>' : "") +
-      '<div class="ctxgraph-reader-actions">' + focusButton + expandButton + (item.ref ? '<button type="button" class="ctxgraph-open" data-action="open">Open →</button>' : "") +
+      '<div class="ctxgraph-reader-actions"><button type="button" class="ctxgraph-reader-action" data-action="focus">Focus here</button>' + expandButton + '<button type="button" class="ctxgraph-open" data-action="open">Open →</button>' +
       '<span>' + connected.length + ' relationship' + (connected.length === 1 ? "" : "s") + '</span></div>' + connectedHtml + '<div class="ctxgraph-reviews"></div>';
-    opts.onSelect?.(node, reader.querySelector(".ctxgraph-reviews"));
   }
   function renderRelationshipReader(node) {
-    const item = node.item || {}, endpoints = Array.isArray(item.endpoints) ? item.endpoints : [];
-    const endpointRows = endpoints.map((ref, index) => {
-      const endpoint = typeof ref === "string" ? byRef.get(ref) : null;
-      const label = endpoint?.label || "Item";
-      const action = endpoint ? '<button type="button" class="quiet" data-select="' + esc(endpoint.id) + '">' + esc(label) + '</button>' : '<span>' + esc(label) + ' <small>Unavailable</small></span>';
-      return '<div class="ctxgraph-endpoint"><span>' + (index + 1) + '.</span>' + action + '</div>';
-    }).join("");
-    const definition = item.definition ? '<div class="ctxgraph-definition"><strong>Definition</strong><p>' + esc(item.definition) + '</p></div>' : "";
+    const item = node.item, endpoints = item.endpoints;
+    const endpointRows = endpoints.map((id, index) => '<div class="ctxgraph-endpoint"><span>' + (index + 1) + '.</span><button type="button" class="quiet" data-select="' + esc(id) + '">' +
+      esc(byId.get(id).label) + '</button></div>').join("");
     const summary = item.summary ? '<p>' + esc(item.summary) + '</p>' : "";
-    const tags = Array.isArray(item.tags) && item.tags.length ? '<div class="ctxgraph-tags">' + item.tags.map(tag => '<span>' + esc(tag) + '</span>').join("") + '</div>' : "";
-    const source = item.source && typeof item.source === "object" ? Object.entries(item.source).map(pair => pair[0] + ": " +
-      (typeof pair[1] === "string" ? pair[1] : JSON.stringify(pair[1]))).join(" · ") : "";
-    const listed = (model.relationshipEndpoints.get(node.id) || []).filter(id => renderedIds.has(id)).length;
-    const offCanvas = Math.max(0, endpoints.length - listed);
-    const statusLine = "Both ends are the same item.";
-    const unavailable = item.unavailableEndpointCount || 0, malformed = item.malformedEndpointCount || 0;
+    const offCanvas = endpoints.filter(id => !renderedIds.has(id)).length;
     reader.hidden = false;
     reader.innerHTML = '<div class="ctxgraph-reader-head"><div><div class="ctxgraph-kind">Relationship</div><h3>' + esc(labelFor(node)) + '</h3></div>' +
       '<button type="button" data-action="clear" class="ctxgraph-reader-close" aria-label="Close relationship details">×</button></div>' +
-      (node.selfLoop ? '<p class="ctxgraph-display-note">' + esc(statusLine) + '</p>' : "") + summary + definition + tags +
-      '<section class="ctxgraph-reader-section"><h4>Connects</h4>' + (endpointRows || '<p>No endpoints recorded.</p>') +
-      (offCanvas ? '<small>' + offCanvas + ' endpoint' + (offCanvas === 1 ? " is" : "s are") + ' outside the visible neighborhood.</small>' : "") +
-      (unavailable ? '<small>' + unavailable + ' stored endpoint' + (unavailable === 1 ? " is" : "s are") + ' unavailable in this snapshot.</small>' : "") +
-      (malformed ? '<small>' + malformed + ' endpoint value' + (malformed === 1 ? " is" : "s are") + ' malformed in the stored record.</small>' : "") + '</section>' +
-      (source ? '<p class="ctxgraph-provenance">Recorded source: ' + esc(source) + '</p>' : "") +
-      '<div class="ctxgraph-reader-actions">' + (item.ref ? '<button type="button" class="ctxgraph-open" data-action="open">Open →</button>' : "") +
+      (node.selfLoop ? '<p class="ctxgraph-display-note">Both ends are the same item.</p>' : "") + summary +
+      '<section class="ctxgraph-reader-section"><h4>Connects</h4>' + endpointRows +
+      (offCanvas ? '<small>' + offCanvas + ' endpoint' + (offCanvas === 1 ? " is" : "s are") + ' outside the visible neighborhood.</small>' : "") + '</section>' +
+      '<div class="ctxgraph-reader-actions"><button type="button" class="ctxgraph-open" data-action="open">Open →</button>' +
       '<span>' + endpoints.length + ' end' + (endpoints.length === 1 ? "" : "s") + '</span></div><div class="ctxgraph-reviews"></div>';
-    opts.onSelect?.(node, reader.querySelector(".ctxgraph-reviews"));
   }
   function showReader() {
     if (!selected || !byId.has(selected)) { reader.hidden = true; reader.replaceChildren(); schedule(); return; }
@@ -401,11 +348,10 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     draw();
   }
 
-  function select(id, { reveal = false, focus = false } = {}) {
-    selected = canonicalIds.has(id) ? id : null;
+  function select(id, { reveal = false } = {}) {
+    selected = byId.has(id) ? id : null;
     state.selectedId = selected; limitMessage = ""; projectionNotice = "";
     if (selected && reveal) model.reveal(state, selected, shownKinds);
-    if (selected && focus && model.knowledgeIds.has(selected)) { focusHere(selected, false); return; }
     rebuild(); showReader();
     if (!selected) { status.textContent = "Record selection cleared"; canvas.focus({ preventScroll: true }); }
     persist();
@@ -416,10 +362,8 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     if (!node || !Number.isFinite(node.x)) return;
     camera.x = width / 2 - node.x * camera.k; camera.y = height / 2 - node.y * camera.k; schedule();
   }
-  function focusHere(id, pushHistory = true) {
-    const oldHistory = state.history.slice();
+  function focusHere(id) {
     if (!model.setFocus(state, id)) return;
-    if (!pushHistory) state.history = oldHistory;
     selected = id; state.selectedId = id; limitMessage = ""; projectionNotice = "";
     rebuild(); showReader(); centerOnFocus(); persist();
     requestAnimationFrame(() => layer.querySelector('[data-node="' + CSS.escape(id) + '"]')?.focus({ preventScroll: true }));
@@ -455,7 +399,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     const end = Math.min(searchOffset + 12, searchMatches.length);
     const buttons = searchMatches.slice(searchOffset, end).map(node => '<button type="button" role="option" aria-selected="false" data-select="' + esc(node.id) + '">' +
       esc(labelFor(node)) + '<span>' + esc(globalContextGraphKindLabel(node.kind)) +
-      (node.displayRole && node.displayRole !== "knowledge" ? ' · ' + esc(node.displayRole.replace(/-/g, " ")) : "") + '</span></button>').join("");
+      (node.kind === "relationship" ? ' · relationship' : "") + '</span></button>').join("");
     const pager = searchMatches.length > 12 ? '<div class="ctxgraph-search-pager"><span>' + (searchOffset + 1) + "–" + end + " of " + searchMatches.length +
       '</span><button type="button" class="ctxgraph-control" data-search-page="-1" ' + (searchOffset === 0 ? "disabled" : "") + ' aria-label="Previous search results">‹</button>' +
       '<button type="button" class="ctxgraph-control" data-search-page="1" ' + (end >= searchMatches.length ? "disabled" : "") + ' aria-label="Next search results">›</button></div>' : "";
@@ -506,7 +450,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
     else if (button.dataset.action === "out") zoom(1 / 1.2);
     else if (button.dataset.action === "fit") fit();
     else if (button.dataset.action === "clear") select(null);
-    else if (button.dataset.action === "open" && selected && opts.onOpen) opts.onOpen(byId.get(selected));
+    else if (button.dataset.action === "open" && selected) opts.onOpen(byId.get(selected));
     else if (button.dataset.action === "copy") {
       const text = ctxGraphMermaid(graph);
       (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(() => toast("Context graph copied"), () => {
@@ -525,7 +469,7 @@ function contextGlobalKnowledgeGraph(el, graph, opts = {}) {
   });
   listen(search, "input", () => {
     const query = search.value.trim().toLocaleLowerCase();
-    searchMatches = query ? model.searchNodes.filter(node => model.searchText(node).includes(query)) : [];
+    searchMatches = query ? model.canonical.filter(node => model.searchText(node).includes(query)) : [];
     searchOffset = 0; results.hidden = !query; search.setAttribute("aria-expanded", String(!!query));
     if (query) { renderSearch(); status.textContent = searchMatches.length + " matching stored records"; }
   });

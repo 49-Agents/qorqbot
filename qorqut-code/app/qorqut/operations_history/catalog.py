@@ -7,8 +7,8 @@ The manifest names omitted columns; full recovery and per-document/table histori
 from qorqut_context.integration import registration as context_registration
 from qorqut_operations import crm, tables as operations_tables
 from qorqut_operations.inbox import CLASSIFICATIONS as INBOX_CLASSIFICATIONS, HISTORY_CONTRIBUTION as INBOX_HISTORY
-from qorqut_operations.history_exports import (Arr, Boolean, ExportCatalog, HistoryContribution, Integer, Obj,
-    PRIVATE_EXCLUDED, SEPARATE_HISTORY, StructuredField, TECHNICAL_EXCLUDED, TableClassification, TableExport, Text, declared_json)
+from qorqut_operations.history_exports import (ExportCatalog, HistoryContribution, Integer, PRIVATE_EXCLUDED,
+    SEPARATE_HISTORY, TECHNICAL_EXCLUDED, TableClassification, TableExport, Text)
 from qorqut_operations.records import exports as record_exports
 from qorqut_operations.relationships import exports as relationship_exports
 

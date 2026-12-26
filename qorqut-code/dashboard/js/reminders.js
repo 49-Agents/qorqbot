@@ -38,9 +38,6 @@ function remPath(reminder, op, project = null) {
     ? (state.projects || []).find(b => b.id === reminder.project_id || b.project_id === reminder.project_id)?.slug : null);
   return slug ? `/project/${encodeURIComponent(slug)}/operations/${op}` : `/root/operations/${op}`;
 }
-async function remCall(reminder, op, args = {}, project = null) {
-  return coreData(await post(remPath(reminder, op, project), args));
-}
 
 const remPad = n => String(n).padStart(2, '0');
 // datetime-local text is a wall time in the app zone -> the instant it names, or null (invalid, or skipped by a DST gap).
@@ -174,19 +171,18 @@ function remindersSnoozeDue(reminder, date) {
   return work;
 }
 
-// Snooze presets use the viewer's own clock and write an explicit offset.
+// Snooze presets use the app's time zone, as every other reminder time here, and write an explicit offset.
 const REM_SNOOZES = [['1h', '1 hour'], ['3h', '3 hours'], ['tomorrow', 'Tomorrow 9:00'], ['week', 'Next week']];
 function remSnoozeTime(option, now = new Date()) {
   if (option === '1h' || option === '3h') return new Date(now.getTime() + (option === '1h' ? 1 : 3) * 3600000);
-  const next = new Date(now); next.setHours(9, 0, 0, 0); next.setDate(next.getDate() + (option === 'week' ? 7 : 1));
-  return next;
+  return sjInstant(sjAddDays(sjToday(now), option === 'week' ? 7 : 1), 9);
 }
 const remInputOf = date => remLocalInput(date);
 
 // ---------------------------------------------------------------- detail (shared by modal and record reader)
 // Controller for one reminder. `opts.onChange(reminder|null, op)` runs after an applied or refreshed result.
 function remindersDetailMount(host, initial, opts = {}) {
-  let current = remNormalize(initial), busy = false, verifiedOwner = null, duplicate = null, error = '', gone = false, snoozeOpen = false, disposed = false, loaded = false;
+  let current = remNormalize(initial), busy = false, verifiedOwner = null, duplicate = null, error = '', gone = false, snoozeOpen = false, snoozeAt = '', disposed = false, loaded = false;
   const box = document.createElement('div');
   box.className = 'rem-detail';
   host.append(box);
@@ -317,7 +313,8 @@ function remindersDetailMount(host, initial, opts = {}) {
     }
     picker.append(row);
     const custom = node('div', 'rem-snooze-custom');
-    const input = node('input', 'inp'); input.type = 'datetime-local'; input.setAttribute('aria-label', 'Snooze until'); input.value = remInputOf(remSnoozeTime('1h'));
+    const input = node('input', 'inp'); input.type = 'datetime-local'; input.setAttribute('aria-label', 'Snooze until'); input.value = snoozeAt || remInputOf(remSnoozeTime('1h'));
+    input.dataset.remFocus = 'until'; input.oninput = () => { snoozeAt = input.value; };     // kept over a repaint
     const go = node('button', 'quiet', 'Snooze'); go.type = 'button'; go.disabled = busy;
     go.onclick = () => choose(remInstant(input.value) || new Date(NaN));
     custom.append(input, go);
@@ -333,7 +330,7 @@ function remindersDetailMount(host, initial, opts = {}) {
   async function reload() {
     let data;
     try {
-      data = await remCall(current, 'schedules_get', {schedule_id: remId(current)}, opts.project);
+      data = coreData(await post(remPath(current, 'schedules_get', opts.project), {schedule_id: remId(current)}));
     } catch (failure) {
       if (!alive()) return false;
       if (accessLost(failure) || sourceGone(failure)) { gone = true; paint(); opts.onChange?.(null, 'schedules_get'); }
@@ -363,7 +360,7 @@ function remindersDetailMount(host, initial, opts = {}) {
         if (attempt.owner !== owner) throw new Error('The owner session changed. Retry.');
       }
       const data = await remSubmitAttempt(attempt);
-      snoozeOpen = false;
+      snoozeOpen = false; snoozeAt = '';
       if (saved || !data.reminder) await reload(); else current = remNormalize(data.reminder);
       opts.onChange?.(current, op);
     } catch (failure) {
@@ -459,10 +456,10 @@ function remindersOpenUnconfirmed() {
 // ---------------------------------------------------------------- owner reads (self only)
 // The owner's own reminders in every readable scope; never a recipient chosen from the selected agent.
 // schedules_list from Global reads every scope; `due` keeps the owner's reminders with an open occurrence (not ended).
-async function remindersOwnerList(cursor = null, limit = 100) {
+async function remindersOwnerList(cursor) {
   await loadSession();
   const recipient = remSelf();
-  const data = coreData(await post('/root/operations/schedules_list', {shape: 'reminder', due: true, limit, ...(recipient ? {recipient_id: recipient} : {}), ...(cursor ? {cursor} : {})}));
+  const data = coreData(await post('/root/operations/schedules_list', {shape: 'reminder', due: true, limit: 100, ...(recipient ? {recipient_id: recipient} : {}), ...(cursor ? {cursor} : {})}));
   if (!Array.isArray(data?.schedules)) return data;
   return {reminders: data.schedules.map(remFromSchedule).filter(Boolean), next_cursor: data.next_cursor || null};
 }

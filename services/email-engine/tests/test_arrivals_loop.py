@@ -1,6 +1,5 @@
 """The new-mail loop: first pass records nothing, later passes record once, a failing account never stops another,
 pruning, the /arrivals route, and the loop actually running inside the app. Injected fakes only; no network."""
-import logging
 import os
 import time
 import unittest

@@ -13,7 +13,6 @@ so they open the SQLite file directly instead of composing the service.
 """
 from __future__ import annotations
 
-import argparse
 import csv
 import json
 import sqlite3

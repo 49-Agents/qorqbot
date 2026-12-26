@@ -11,8 +11,8 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 
-from qorqut_operations.application.plans import PlanBuilder, apply_records, page, ref, require_revision, timestamp
-from qorqut_operations.contracts import DomainError, OperationResult, new_id, plain
+from qorqut_operations.application.plans import PlanBuilder, page, ref, require_revision, timestamp
+from qorqut_operations.contracts import DomainError, OperationResult, namespace_of, new_id, plain
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.tables import crm_model
 from qorqut_operations.tables.operations import MAX_ROWS, cells_checked, columns_checked, table_context, table_namespace
@@ -20,7 +20,7 @@ from qorqut_operations.tasks import lifecycle
 from qorqut_operations.tasks.outcomes import open_outcome_warnings
 
 from .access import ScopeCache
-from .refs import namespace_of, record_ref
+from .refs import record_ref
 
 PAGE_MAXIMUM = 100
 # Entries one ``crm_entries_update`` may change together, and the only fields such a change may write.
@@ -92,9 +92,6 @@ class Entries:
     @staticmethod
     def reference(entry):
         return record_ref(entry["record_project_id"], entry["record_task_id"])
-
-    def builder(self, ctx, operation, args, title):
-        return PlanBuilder(ctx, operation, args, title, clock=self.crm.clock, namespace=table_namespace(ctx, args))
 
     # -- reads -----------------------------------------------------------------------------------------------------
 
@@ -213,7 +210,8 @@ class Entries:
 
     def prepare(self, operation, ctx, args, options, uow):
         ctx = table_context(ctx, args, uow)
-        builder = self.builder(ctx, operation, args, operation.replace("_", " ").title())
+        builder = PlanBuilder(ctx, operation, args, operation.replace("_", " ").title(), clock=self.crm.clock,
+                              namespace=table_namespace(ctx, args))
         table = self.writable(ctx, args["table_id"], options, uow)
         resource = ref("data_tables", table["id"], ctx.project_id)
         builder.expect(resource, table)
@@ -314,13 +312,11 @@ class Entries:
         builder.resources.extend(preview["resources"])
         builder.previews.extend(preview["changes"])
         builder.effects.extend(preview["effects"])
-        task_id = next(change.resource.resource_id for change in prepared.changes
-                       if change.resource.resource_type == "tasks" and change.action == "insert")
         # The new Task is judged by the Task service's own policy too: both authority sets must allow the whole change.
         created = next(change.resource for change in prepared.changes
                        if change.resource.resource_type == "tasks" and change.action == "insert")
         builder.policy_effect(created, "tasks_create", "Creates the Task of the new entry")
-        return task_id
+        return created.resource_id
 
     @staticmethod
     def update_items(args):
@@ -459,9 +455,7 @@ class Entries:
             # The Task service's own apply: its writes, follows, system entry and event, inside this one transaction.
             self.crm.tasks.apply(ctx, replace(plan, operation_name="tasks_create", arguments=self.task_arguments(ctx, args, uow),
                                               changes=task_changes), uow)
-        table_plan = replace(plan, changes=table_changes)
-        applied = apply_records(ctx, replace(table_plan, changes=tuple(c for c in table_changes if c.action != "capture_table_version")), uow)
-        captured = self.crm.tables.capture_all(ctx, table_plan, applied, uow)
+        captured, _ = self.crm.tables.capture_all(ctx, replace(plan, changes=table_changes), uow)
         if entry_change is not None:
             after = uow.repository("crm_entries", project_id=ctx.project_id).get(entry_change.resource.resource_id)
             self.crm.threads.record_membership(ctx, uow, before, after)
@@ -487,9 +481,7 @@ class Entries:
         changed = [change.resource.resource_id for change in table_changes
                    if change.resource.resource_type == "crm_entries" and change.action == "update"]
         before = {identity: entries.get(identity) for identity in changed}
-        table_plan = replace(plan, changes=table_changes)
-        applied = apply_records(ctx, replace(table_plan, changes=tuple(c for c in table_changes if c.action != "capture_table_version")), uow)
-        captured = self.crm.tables.capture_all(ctx, table_plan, applied, uow)
+        captured, _ = self.crm.tables.capture_all(ctx, replace(plan, changes=table_changes), uow)
         for identity in changed:
             self.crm.threads.record_membership(ctx, uow, before[identity], entries.get(identity))
         table = captured[0][0] if captured else self.crm.tables.table(ctx, plan.arguments["table_id"], uow)

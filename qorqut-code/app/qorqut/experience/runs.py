@@ -118,28 +118,125 @@ def kickoff(run, zone=None, open_flares=0) -> str:
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
 
 
-class Runs:
-    def __init__(self, runtime, *, clock=None, monotonic=time.monotonic, spawn=None, environ=None, zone=None):
+class RunQueue:
+    """What the queues of runs share: the clock, the owner's time zone, and the pace of the look at what is due (``_due``)."""
+
+    def __init__(self, runtime, *, clock, monotonic, environ, zone):
         self.runtime = runtime
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
         self._environ, self._zone = environ, zone
         self._due_at = float('-inf')
-        # The starting and watching of the runs is the driver's; this class only shows it the table (``ExperienceSource``).
-        self.driver = FreshRuns(runtime, clock=self._clock, monotonic=monotonic, spawn=spawn)
-        self.driver.register(ExperienceSource(self))
 
     @property
     def zone(self):
         # Not kept: the owner can change the timezone setting while the service runs.
         return self._zone if self._zone is not None else zone_name(self._environ)
 
-    def schedules(self) -> dict:
-        return schedules(self._environ)
-
     @property
     def database(self):
         return self.runtime.database
+
+    def due(self, uow, *, force: bool = False) -> list[str]:
+        """Do what is due in the queue. The caller owns the write transaction. Returns the ids of the runs it changed. Paced
+        like ``nudges.paced``: the time is kept once the look has finished or failed, so a unit that is abandoned at its
+        first write and run again holding the writer looks again."""
+        tick = self._monotonic()
+        if not force and tick - self._due_at < DUE_SECONDS:
+            return []
+        try:
+            changed = self._due(uow)
+        except Exception:
+            self._due_at = tick
+            raise
+        self._due_at = tick
+        return changed
+
+    def _due(self, uow) -> list[str]:
+        raise NotImplementedError
+
+
+class RowSource(RunSource):
+    """A source whose runs are the rows of one table (``table``)."""
+
+    table = ''
+
+    def __init__(self, runs):
+        self.runs = runs
+
+    @staticmethod
+    def _row(found):
+        return dict(found) if found else None
+
+    def mark_opened(self, uow, run, conversation_id, now):
+        return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
+
+    def mark_seen(self, uow, run, now):
+        return self._change(uow, run, {'seen_at': now})
+
+    def mark_waiting(self, uow, run, *, clear_seen=False):
+        return self._change(uow, run, {'state': 'queued', 'conversation_id': None, **({'seen_at': None} if clear_seen else {})})
+
+    def mark_abandoned(self, uow, run, reason, code, now):
+        return self._change(uow, run, {'state': 'abandoned', 'finished_at': now,
+                                       'result_json': {'reason': reason, **({'code': code} if code else {})}})
+
+    def _change(self, uow, run, values) -> bool:
+        """Change one run that is still running. False when it is not: the agent finished it meanwhile."""
+        current = uow.repository(self.table).get(run['id'])
+        if current is None or current['state'] != 'running':
+            return False
+        uow.repository(self.table).update(run['id'], values)
+        return True
+
+
+class RoleSource(RowSource):
+    """The runs of the holder of one role (``role``), the one agent that can have a waiting run."""
+
+    role = ''
+
+    def agents(self, conn) -> list[str]:
+        found = [row[0] for row in conn.execute(
+            f"SELECT DISTINCT agent_id FROM {self.table} WHERE state='running' AND agent_id IS NOT NULL ORDER BY agent_id")]
+        if conn.execute(f"SELECT 1 FROM {self.table} WHERE state='queued' LIMIT 1").fetchone():
+            holder = active_role_holder(conn, self.role)
+            if holder and holder not in found:
+                found.append(holder)
+        return found
+
+    def running(self, conn, agent_id):
+        return self._row(conn.execute(
+            f"SELECT * FROM {self.table} WHERE state='running' AND agent_id=? ORDER BY started_at, id LIMIT 1", (agent_id,)).fetchone())
+
+    def waiting(self, conn, agent_id):
+        if active_role_holder(conn, self.role) != agent_id:
+            return None
+        return self._row(conn.execute(
+            f"SELECT * FROM {self.table} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone())
+
+    def mark_running(self, uow, run, agent_id, now):
+        current = uow.repository(self.table).get(run['id'])
+        if current is None or current['state'] != 'queued' or self.runs.running(uow) is not None:
+            return None
+        values = {'state': 'running', 'agent_id': agent_id, 'conversation_id': None, 'attempts': current['attempts'] + 1,
+                  'started_at': now, 'seen_at': now, 'window_start': self.window_start(uow, current)}
+        uow.repository(self.table).update(run['id'], values)
+        return {**current, **values}
+
+    def window_start(self, uow, run) -> str:
+        """Where a run that starts now reads from."""
+        raise NotImplementedError
+
+
+class Runs(RunQueue):
+    def __init__(self, runtime, *, clock=None, monotonic=time.monotonic, spawn=None, environ=None, zone=None):
+        super().__init__(runtime, clock=clock, monotonic=monotonic, environ=environ, zone=zone)
+        # The starting and watching of the runs is the driver's; this class only shows it the table (``ExperienceSource``).
+        self.driver = FreshRuns(runtime, clock=self._clock, monotonic=monotonic, spawn=spawn)
+        self.driver.register(ExperienceSource(self))
+
+    def schedules(self) -> dict:
+        return schedules(self._environ)
 
     # ----- rows -------------------------------------------------------------------------------------------------------
 
@@ -169,23 +266,9 @@ class Runs:
 
     # ----- what is due ------------------------------------------------------------------------------------------------
 
-    def due(self, uow, *, force: bool = False) -> list[str]:
-        """Queue the runs whose scheduled time has passed. The caller owns the write transaction. Returns the ids it queued
-        or moved to a newer time. Nothing is queued while no Learning Applier is registered. Paced like ``nudges.paced``:
-        the time is kept once the look has finished or failed, so a unit that is abandoned at its first write and run
-        again holding the writer looks again."""
-        tick = self._monotonic()
-        if not force and tick - self._due_at < DUE_SECONDS:
-            return []
-        try:
-            changed = self._due(uow)
-        except Exception:
-            self._due_at = tick
-            raise
-        self._due_at = tick
-        return changed
-
     def _due(self, uow) -> list[str]:
+        """Queue the runs whose scheduled time has passed, or move the waiting ones to the newer time. Nothing is queued while
+        no Learning Applier is registered."""
         found = self.schedules()
         if not found or active_role_holder(uow.connection, LEARNING_APPLIER_ROLE) is None:
             return []
@@ -222,61 +305,18 @@ class Runs:
         self.driver.step()
 
 
-class ExperienceSource(RunSource):
+class ExperienceSource(RoleSource):
     """The Learning Applier's runs, as the fresh-conversation driver sees them. The one agent that can have a waiting run is
     the holder of the role; the states are the table's own, and so are the texts."""
 
     name = 'experience'
     label = 'Experience run'
     operation = 'experience.run'
+    table = RUNS
+    role = LEARNING_APPLIER_ROLE
 
-    def __init__(self, runs: Runs):
-        self.runs = runs
-
-    @staticmethod
-    def _row(found):
-        return dict(found) if found else None
-
-    def agents(self, conn) -> list[str]:
-        found = [row[0] for row in conn.execute(
-            f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='running' AND agent_id IS NOT NULL ORDER BY agent_id")]
-        if conn.execute(f"SELECT 1 FROM {RUNS} WHERE state='queued' LIMIT 1").fetchone():
-            holder = active_role_holder(conn, LEARNING_APPLIER_ROLE)
-            if holder and holder not in found:
-                found.append(holder)
-        return found
-
-    def running(self, conn, agent_id):
-        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='running' AND agent_id=? ORDER BY started_at, id LIMIT 1",
-                                      (agent_id,)).fetchone())
-
-    def waiting(self, conn, agent_id):
-        if active_role_holder(conn, LEARNING_APPLIER_ROLE) != agent_id:
-            return None
-        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone())
-
-    def mark_running(self, uow, run, agent_id, now):
-        current = uow.repository(RUNS).get(run['id'])
-        if current is None or current['state'] != 'queued' or Runs.running(uow) is not None:
-            return None
-        values = {'state': 'running', 'agent_id': agent_id, 'conversation_id': None, 'attempts': current['attempts'] + 1,
-                  'started_at': now, 'seen_at': now,
-                  'window_start': self.runs.window_start(uow, current['kind'], current['window_end'], current['window_start'])}
-        uow.repository(RUNS).update(run['id'], values)
-        return {**current, **values}
-
-    def mark_opened(self, uow, run, conversation_id, now):
-        return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
-
-    def mark_seen(self, uow, run, now):
-        return self._change(uow, run, {'seen_at': now})
-
-    def mark_waiting(self, uow, run, *, clear_seen=False):
-        return self._change(uow, run, {'state': 'queued', 'conversation_id': None, **({'seen_at': None} if clear_seen else {})})
-
-    def mark_abandoned(self, uow, run, reason, code, now):
-        return self._change(uow, run, {'state': 'abandoned', 'finished_at': now,
-                                       'result_json': {'reason': reason, **({'code': code} if code else {})}})
+    def window_start(self, uow, run):
+        return self.runs.window_start(uow, run['kind'], run['window_end'], run['window_start'])
 
     def kickoff(self, run):
         with labelled(self.runs.database, 'experience.runs.kickoff'), self.runs.database.read() as uow:
@@ -286,14 +326,5 @@ class ExperienceSource(RunSource):
     def key(self, run):
         return f'experience:{run["id"]}:{run["attempts"]}'
 
-    @staticmethod
-    def _change(uow, run, values) -> bool:
-        """Change one run that is still running. False when it is not: the agent finished it meanwhile."""
-        current = uow.repository(RUNS).get(run['id'])
-        if current is None or current['state'] != 'running':
-            return False
-        uow.repository(RUNS).update(run['id'], values)
-        return True
 
-
-__all__ = ['EXTRACTION', 'REVIEW', 'ExperienceSource', 'Runs', 'TITLES', 'kickoff', 'moment', 'schedules', 'stamp', 'zone_name']
+__all__ = ['EXTRACTION', 'REVIEW', 'ExperienceSource', 'RoleSource', 'RowSource', 'RunQueue', 'Runs', 'TITLES', 'kickoff', 'moment', 'schedules', 'stamp', 'zone_name']

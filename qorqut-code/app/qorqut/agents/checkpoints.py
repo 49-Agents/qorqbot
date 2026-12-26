@@ -83,7 +83,7 @@ class AgentCheckpoints:
             key = 'task:' + hashlib.sha256(json.dumps([project, task_id]).encode()).hexdigest()
             code, message = None, None
             try:
-                selected = self.runtime.activity.allowed(ctx, project, 'tasks_get', uow)
+                self.runtime.activity.allowed(ctx, project, 'tasks_get', uow)
                 task = uow.repository('tasks', project_id=project).get(task_id, required=True)
                 if task['archived'] or task['status'] in CLOSED_STATES:
                     code = 'finished_work_listed'

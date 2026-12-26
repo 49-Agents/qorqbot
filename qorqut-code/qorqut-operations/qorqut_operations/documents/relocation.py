@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
 import uuid
@@ -148,8 +149,8 @@ class DocumentRelocation:
         material["subscriptions"] = [len(subscriptions), digest(subscriptions)]
         blockers.sort(key=lambda item: (item["code"], item.get("task_id") or "", item["message"]))
         material["blockers"] = blockers
-        shown = [{"id": row["id"], "kind": row["kind"], "path": row["path"], "title": (row["metadata_json"] or {}).get("title")
-                  if isinstance(row["metadata_json"], dict) else None} for row in found.values()]
+        shown = [{"id": row["id"], "kind": row["kind"], "path": row["path"], "title": json.loads(row["metadata_json"] or "{}").get("title")}
+                 for row in found.values()]
         return DocumentInspection(source, destination, ids, shown, counts, blockers, material,
                                   {"documents": found, "edges": carried, "links": links, "versions": versions, "store": tables})
 

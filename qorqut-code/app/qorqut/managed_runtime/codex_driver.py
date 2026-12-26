@@ -62,7 +62,8 @@ import uuid
 
 from . import account_errors
 from .claude_driver import (
-    ClaudeSessionError as _TransportError, _ProcessTransport, _bounded, _bounded_input, _clean, said_activity, scrub_diagnostic,
+    ClaudeSessionError as _TransportError, SessionEvents, _ProcessTransport, _bounded, _bounded_input, _clean, said_activity,
+    scrub_diagnostic,
 )
 
 __all__ = ["CodexSession", "CodexSessionError"]
@@ -112,39 +113,9 @@ class _CodexTransport(_ProcessTransport):
     """The shared process transport, with one change: an oversized line reports its first bytes, so the driver can tell that the
     record that ends a turn was lost and finish the turn instead of waiting for it."""
 
-    def _read_stdout(self):
-        stream, limit = self._process.stdout, self.MAX_LINE_BYTES
-        try:
-            while True:
-                line = stream.readline(limit + 1)
-                if not line:
-                    return
-                if len(line) > limit and not line.endswith(b"\n"):
-                    head, length = bytes(line[:128]), len(line)
-                    while True:  # discard the rest of the oversized record without holding it
-                        chunk = stream.readline(limit)
-                        length += len(chunk)
-                        if not chunk or chunk.endswith(b"\n"):
-                            break
-                    self._on_problem("oversized_line", {"bytes": length, "looks_like_result": bool(_TURN_COMPLETED_HEAD.match(head))})
-                    continue
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    self._on_problem("malformed_line", {"bytes": len(line)})
-                    continue
-                if not isinstance(message, dict):
-                    self._on_problem("malformed_line", {"bytes": len(line)})
-                    continue
-                try:
-                    self._on_message(message)
-                except Exception as error:  # a bug in a handler must not stop the pipe being drained
-                    self._on_problem("handler_failed", type(error).__name__)
-        except (OSError, ValueError):
-            return
+    @staticmethod
+    def _looks_like_result(line, tail):
+        return bool(_TURN_COMPLETED_HEAD.match(line[:128]))
 
 
 def _read_prepared(folder):
@@ -208,7 +179,7 @@ def hook_trust_arguments(executable, base_arguments, hook_arguments, folder, env
     return ["-c", "hooks.state=" + _toml_value(state)], None
 
 
-class CodexSession:
+class CodexSession(SessionEvents):
     """One Codex thread, driven through its own ``codex app-server`` child process, in ``folder``. Thread-safe; events go to
     ``on_event(dict)`` on a private thread, in order.
 
@@ -235,7 +206,6 @@ class CodexSession:
     CLOSE_GRACE_SECONDS = 5.0
     TERMINATE_GRACE_SECONDS = 3.0
     MAX_MESSAGE_BYTES = 2 * 1024 * 1024
-    MAX_QUEUED_EVENTS = 10_000
     MAX_PROBLEM_EVENTS = 20
     MAX_PENDING_REQUESTS = 16
     MAX_UNANSWERED_INTERRUPTS = 8
@@ -331,10 +301,7 @@ class CodexSession:
         self._start_timer = None
         self._exit_code = None
 
-        self._events = collections.deque()
-        self._events_wake = threading.Condition(threading.Lock())
-        self._dispatch_done = False
-        self._dispatcher = None
+        self._open_events()
         self._closed = threading.Event()
         self._close_claimed = False
         self._expected_exit = False
@@ -354,10 +321,6 @@ class CodexSession:
     def busy(self):
         with self._lock:
             return bool(self._inflight) or self._turn_id is not None
-
-    @property
-    def pid(self):
-        return self._transport.pid if self._transport is not None else None
 
     @property
     def bypass(self):
@@ -567,49 +530,6 @@ class CodexSession:
             config["model_reasoning_effort"] = self._effort
         return config
 
-    # -- events ------------------------------------------------------------------------------------------------------
-    def _emit(self, event_type, /, **fields):
-        event = {"type": event_type, **fields}
-        with self._events_wake:
-            if event_type == "activity" and len(self._events) >= self.MAX_QUEUED_EVENTS:
-                return  # a stalled consumer loses progress lines, never outcomes
-            self._events.append(event)
-            self._events_wake.notify()
-
-    def _dispatch(self):
-        while True:
-            with self._events_wake:
-                while not self._events and not self._dispatch_done:
-                    self._events_wake.wait()
-                if not self._events:
-                    return
-                event = self._events.popleft()
-            callback = self._on_event
-            if callback is not None:
-                try:
-                    callback(event)
-                except Exception:
-                    pass  # a consumer's bug cannot stop events or the session
-
-    def _stop_dispatcher(self):
-        with self._events_wake:
-            self._dispatch_done = True
-            self._events_wake.notify_all()
-
-    # The agent's own words change with every message: at most one such line a second, so a burst of messages is not a burst of events.
-    SAID_ACTIVITY_SECONDS = 1.0
-    _said_at = float("-inf")
-
-    def _activity(self, text, said=False):
-        text = _bounded(text, 100)
-        if said:
-            if time.monotonic() - self._said_at < self.SAID_ACTIVITY_SECONDS:
-                return
-            self._said_at = time.monotonic()
-        if text and text != self._last_activity:
-            self._last_activity = text
-            self._emit("activity", text=text)
-
     def _report(self, kind, message, limit=3):
         """An ``error`` event, at most ``limit`` per kind."""
         self._reported[kind] += 1
@@ -791,6 +711,9 @@ class CodexSession:
         self._inflight.pop(message_uuid, None)
         self._texts.pop(message_uuid, None)
         self._msg_turn.pop(message_uuid, None)
+        if self._turn_id is None and not any(state in ("sent", "accepted") for state in self._inflight.values()):
+            # the message an early interrupt was meant for is gone: it must not stop the turn of the next one
+            self._interrupt_wanted = self._interrupt_requested = False
 
     # -- protocol ----------------------------------------------------------------------------------------------------
     def _on_problem(self, kind, detail):

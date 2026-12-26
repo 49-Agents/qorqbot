@@ -178,7 +178,7 @@ class HostRelocation:
 
     def inspect(self, uow, relocation: Relocation) -> AdapterReport:
         connection, tables = uow.connection, existing_tables(uow)
-        ids, blockers, counts, material = relocation.ids, [], {"private_messages": 0, "focus_cards": 0}, {}
+        blockers, counts, material = [], {"private_messages": 0, "focus_cards": 0}, {}
         conversations, cards = self.conversations(connection, tables, relocation), self.cards(connection, tables, relocation)
         material["conversations"] = digest([[row["id"], row["revision"], row["source_key"], row["latest_sequence"]] for row in conversations])
         material["cards"] = digest([[row["id"], row["revision"], row["source_key"]] for row in cards])

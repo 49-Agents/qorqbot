@@ -98,10 +98,10 @@ def _relation_at(relations, index):
     return earlier if isinstance(earlier, dict) else None
 
 
-def _frame(candidate, *, offset=0, child=0, index=0):
+def _frame(candidate, *, index=0):
     relations = candidate.get("reconciliations") or []
     return {"candidate": candidate, "references": _reference_count(candidate), "relations": relations,
-            "offset": offset, "child": child, "index": index}
+            "offset": 0, "child": 0, "index": index}
 
 
 class LearningReview:

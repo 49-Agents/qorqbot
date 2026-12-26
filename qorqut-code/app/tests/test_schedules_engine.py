@@ -586,7 +586,7 @@ class MessageScheduleEngineTests(RunCase):
         self.assertEqual([(d['occurrence'], d['state']) for d in deliveries], [(1, 'delivered')])
 
     def test_manual_count_materializes_once_on_migration_and_delivers_once(self):
-        from test_migration_upgrade import WORK_REMOVAL, BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES
+        from test_migration_upgrade import WORK_REMOVAL
         import sqlite3, tempfile
         from pathlib import Path
         from qorqut.extensions import NO_EXTENSIONS
@@ -613,7 +613,7 @@ class MessageScheduleEngineTests(RunCase):
                 (recips, timing),
             )
             res1 = upgrade.apply(conn, NO_EXTENSIONS)
-            self.assertEqual(res1['added'][:3], [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES])
+            self.assertEqual(res1['added'], list(upgrade.STATES[upgrade.STATES.index(WORK_REMOVAL) + 1:]))
             rows1 = conn.execute('SELECT broadcast_id,occurrence,state,payload_json FROM broadcast_deliveries').fetchall()
             self.assertEqual(len(rows1), 1)
             self.assertEqual((rows1[0][0], rows1[0][1], rows1[0][2]), ('b1', 1, 'pending'))

@@ -1,7 +1,7 @@
 /* Work-group (parent Task) associations and related-context review. */
 .work-source{white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto}
 .work-asset-preview{display:block;max-width:100%;max-height:55vh;object-fit:contain;margin:0 auto}
-.work-associations{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:12px 0;font-size:12px}.work-association-list{max-height:55vh;overflow:auto;margin-top:12px}.work-association-choice{display:flex;align-items:center;gap:10px;padding:12px 3px;border-bottom:1px solid var(--line,#333);cursor:pointer}.work-association-choice input{width:16px;height:16px;accent-color:#fff}.work-association-choice span:last-child{min-width:0;overflow-wrap:anywhere}.work-association-choice small{display:block;color:var(--muted,#999);margin-top:4px}.up-work{margin:0 0 16px}.work-association-error{margin-top:12px}
+.work-associations{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:12px 0;font-size:12px}.work-association-list{max-height:55vh;overflow:auto;margin-top:12px}.work-association-choice{display:flex;align-items:center;gap:10px;padding:12px 3px;border-bottom:1px solid var(--line,#333);cursor:pointer}.work-association-choice input{width:16px;height:16px;accent-color:#fff}.work-association-choice span:last-child{min-width:0;overflow-wrap:anywhere}.work-association-choice small{display:block;color:var(--muted,#999);margin-top:4px}.up-work{margin:0 0 16px}
 .context-review-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; font-size:12px; }
 .context-review-toolbar label { display:flex; align-items:center; gap:6px; }
 .context-relation { padding:14px 0; border-bottom:1px solid var(--line); min-width:0; overflow-wrap:anywhere; }
@@ -19,4 +19,3 @@
 .task-assignee-choices { display:grid; gap:10px; padding:8px 0; }
 .task-assignee-choices label { display:flex; align-items:center; gap:8px; overflow-wrap:anywhere; }
 .task-assignee-count { font-size:10px; font-weight:600; }
-.work-field{display:block;font-size:12px;margin-bottom:14px}.work-field .inp{display:block;margin-top:6px;width:100%;box-sizing:border-box}

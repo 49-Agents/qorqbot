@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.errors import DomainError
 from .client import load_registration, path_has_symlink, write_json_private
 from qorqut.release_worker.lifetime import local_instance
 from qorqut_system import processes as _processes
@@ -365,17 +365,12 @@ class NativeBindingAdapter:
         return local_binding.register(path, native, {'inbox_generation': selected.generation,
             'inbox_desired_state': selected.desired_state})
 
-    def terminal_session(self, agent_id, profile):
-        """The agent's tmux session name, through the terminal service and the broker of its execution (Terminals mode)."""
-        terminals = self.runtime.terminals
-        execution = terminals.execution(None)
-        _, session, _ = terminals.binding(profile, execution.broker)
-        return execution, session
-
     def verify_terminal(self, profile, agent_id, registration_id, session_id):
         """The observation of the interactive Claude Code client in the agent's one tmux pane, or an error when it is not
         provably that client. Codex has no terminal binding."""
-        execution, terminal = self.terminal_session(agent_id, profile)
+        terminals = self.runtime.terminals
+        execution = terminals.execution(None)
+        _, terminal, _ = terminals.binding(profile, execution.broker)
         code, pane = execution.broker.tmux('list-panes', '-t', '=' + terminal, '-F', '#{pane_pid}')
         if code or len(pane.strip().splitlines()) != 1:
             pane = ''

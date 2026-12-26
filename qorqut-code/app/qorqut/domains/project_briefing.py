@@ -21,10 +21,8 @@ CAPS = {"context": 6, "blocked": 5, "active": 6, "paused": 3, "groups": 5, "rout
 DESCRIPTION = (instruction_text('project-briefing-one-bounded-snapshot-of-a-project-the'))
 
 
-def clip(value, limit, *, lines=False):
-    text = str(value or "")
-    text = ("\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip()) if lines
-            else " ".join(text.split()))
+def clip(value, limit):
+    text = " ".join(str(value or "").split())
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 

@@ -45,7 +45,6 @@ import json
 import logging
 import queue
 import threading
-import time
 from collections import deque
 
 from qorqut_operations.contracts import new_id

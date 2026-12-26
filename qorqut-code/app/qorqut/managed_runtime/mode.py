@@ -92,10 +92,6 @@ def is_terminal(paths) -> bool:
     return current(paths) == TERMINAL
 
 
-def is_managed(paths) -> bool:
-    return current(paths) == MANAGED
-
-
 def mode_of(paths, agent_id=None) -> str:
     """The installation's mode. ``agent_id`` is accepted and ignored: there is no per-agent choice."""
     return current(paths)

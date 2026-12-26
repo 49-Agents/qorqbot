@@ -50,10 +50,7 @@ def active_role_holder(connection, role: str) -> str | None:
 
     The roster holds at most one active registration per role, so a second holder is a configuration error, never a
     choice; nothing is provisioned and no other role stands in."""
-    holders = [row["agent_id"] for row in connection.execute(
-        "SELECT a.agent_id, a.status, a.profile_json, p.kind, p.active FROM agent_profiles a "
-        "JOIN principals p ON p.id=a.agent_id WHERE a.status='active' ORDER BY a.agent_id")
-        if (data := global_profile_data(row)) is not None and data["role"]["id"] == role]
+    holders = active_role_holders(connection, role)
     if len(holders) > 1:
         raise DomainError("invalid_configuration", f"More than one active {role} agent is registered")
     return holders[0] if holders else None

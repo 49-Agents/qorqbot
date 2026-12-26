@@ -50,22 +50,6 @@ def renamed(policy: Mapping[str, str]) -> dict:
     return result
 
 
-def gone_tools(role: Mapping, registry) -> tuple[str, ...]:
-    """The tools ``role`` gives a rule for that this installation does not have, by their current name: a rule for one
-    of them keeps its effect only as a deny, and any other rule is left out."""
-    return tuple(sorted(name for name in renamed(role.get("default_tool_policy", {})) if not registry.known(name)))
-
-
-def gone_skills(role: Mapping, available) -> tuple[str, ...]:
-    """The skill ids ``role`` declares whose ``SKILL.md`` the installed layer does not have, in the declared order."""
-    return tuple(skill["id"] for skill in role.get("skills", []) if skill["path"] not in available)
-
-
-def gone_connections(role: Mapping, available) -> tuple[str, ...]:
-    """The external connections ``role`` declares that this installation does not have, in the declared order."""
-    return tuple(name for name in role.get("external_connections", []) or [] if name not in available)
-
-
 def _version(version) -> tuple | None:
     try:
         return tuple(int(part) for part in str(version).split("."))

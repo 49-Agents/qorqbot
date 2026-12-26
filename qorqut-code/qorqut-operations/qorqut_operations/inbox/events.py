@@ -15,7 +15,7 @@ named call on the required ``EventRouting`` adapter, made where the flow always 
 import json
 from typing import Protocol
 
-from qorqut_operations.contracts import utc_now
+from qorqut_operations.contracts import namespace_of as reference_namespace, utc_now
 from qorqut_operations.discussion.follows import ThreadItem, followers as follower_ids
 
 from .related import routed
@@ -71,11 +71,6 @@ def source_summary(record, table):
                or record.get('display_name') or profile.get('display_name') or metadata.get('title')
                or metadata.get('name') or metadata.get('filename') or preview.get('title')
                or record.get('path') or table.replace('_', ' ').rstrip('s'))[:500]
-
-
-def reference_namespace(project):
-    """The reference namespace a note written in ``project`` names (``None`` is Global)."""
-    return 'global' if project is None else 'project:' + project
 
 
 def signoff_recipients(uow, pairs):

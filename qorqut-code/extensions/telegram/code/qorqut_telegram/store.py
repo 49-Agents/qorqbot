@@ -10,7 +10,6 @@ import json
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
 
-OUTBOX_OPEN = ("queued", "dispatching", "uncertain")
 # What an outbound message row shows an agent as history. Notices, Signoff posts and urgent events are
 # bridge-owned and never appear in an agent's bounded history.
 HISTORY_PURPOSES = ("reply", "blocking_input", "update", "owner")
@@ -50,10 +49,6 @@ def target_fingerprint(profile):
     return canonical_hash({"agent": profile["agent_id"], "home": None, "namespace": "ecosystem",
                            "workspace": profile["workspace"], "role": (data.get("role") or {}).get("id"),
                            "runtime": data.get("runtime")})
-
-
-def inserted(uow, table, values):
-    return uow.repository(table).insert(values)
 
 
 def principal_or_none(uow, principal_id):
@@ -176,7 +171,7 @@ def store_batch(uow, bot_id, updates, *, now, polled_at):
     return new
 
 
-def pending_updates(uow, bot_id, limit=100):
+def pending_updates(uow, bot_id, limit):
     return [dict(row) | {"normalized": json.loads(row["normalized_json"])} for row in uow.connection.execute(
         "SELECT * FROM telegram_updates WHERE bot_id=? AND state='received' ORDER BY update_id LIMIT ?", (bot_id, limit))]
 
@@ -346,8 +341,6 @@ def outbox_by_source(uow, source_kind, source_key, part="main"):
 
 
 def decode(row):
-    if row is None:
-        return None
     from qorqut_operations.storage.repositories import decode_row
     return decode_row(row)
 
@@ -497,7 +490,7 @@ def _with_attachments(uow, entries):
     return entries
 
 
-def status_counts(uow, now):
+def status_counts(uow):
     c = uow.connection
     return {
         "updates_backlog": c.execute("SELECT count(*) FROM telegram_updates WHERE state='received'").fetchone()[0],

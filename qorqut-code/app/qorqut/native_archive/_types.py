@@ -33,7 +33,6 @@ REASON_UNSTABLE = "source_changed_during_observation"
 REASON_PARTIAL_TAIL = "partial_tail"
 REASONS = (REASON_PARTIAL_TAIL, REASON_UNSTABLE)
 
-RECORD_KINDS = ("json", "blank", "malformed", "oversized", "partial")
 INDEX_KINDS = {1: "malformed", 2: "oversized"}
 
 

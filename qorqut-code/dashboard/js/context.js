@@ -196,9 +196,9 @@ function ctxQueueDraw() {
   q.innerHTML = bits.filter(Boolean).join(`<span class="dot">·</span>`);
 }
 async function ctxQueueRefresh() {
-  const project = state.project, generation = _ctxGeneration, read = ++_ctxQueueRead, signal = pageReads.signal;
+  const project = state.project, generation = _ctxGeneration, read = ++_ctxQueueRead;
   try {
-    const data = await srcReadProcesses({kind: "project", id: project}, signal);
+    const data = await srcReadProcesses({kind: "project", id: project});
     if (data?.error) throw new Error("Context queue status is unavailable");
     if (!srcQueueValid(data?.context_queue)) throw new Error("Context queue status was not returned");
     if (read !== _ctxQueueRead || generation !== _ctxGeneration || state.project !== project) return;
@@ -340,7 +340,7 @@ function openTopic(p) {
   _ctxLastSig = ctxSig(d, p);
   v.innerHTML = `${ctxCrumbs(p)}<div id="topicmap"></div>`;
   const project = state.project;
-  _ctxGraph = contextGraph($("#topicmap"), ctxGraphData(d, node, false), { storageKey: `ctxgraph:v4:${project}:${p || ''}`,
+  _ctxGraph = contextGraph($("#topicmap"), ctxRelationshipGraph(d.graph, node.document_id), { storageKey: `ctxgraph:v4:${project}:${p || ''}`,
     onOpen:n=>contextOpenItem(project,n.item), onSelect:(n,host)=>contextReviewPanel(host,project,{type:n.item.type,id:n.item.id}) });
   wireCrumbs(v);
 }

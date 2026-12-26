@@ -37,6 +37,8 @@ import uuid
 from qorqut_operations.contracts import DomainError
 from qorqut_system import platform as _platform
 
+from . import control
+
 TAB_ID = re.compile(r"[0-9A-F]{32}")
 FRAME_INTERVAL = 1 / 20          # At most this many pictures a second reach the dashboard; Chrome offers up to 60.
 JPEG_QUALITY = 70
@@ -93,9 +95,8 @@ def shared_port(runtime):
 
 def tabs(port_):
     """The browser's open pages, as Chrome lists them."""
-    from .sign_in import _get_json
     try:
-        targets = _get_json(port_, "/json/list")
+        targets = control.devtools_json(port_, "/json/list")
     except (OSError, ValueError) as error:
         raise DomainError("browser_not_ready", "This agent's browser isn't running") from error
     return [{"id": item["id"], "title": str(item.get("title") or "")[:300], "url": str(item.get("url") or "")[:2000]}
@@ -157,10 +158,10 @@ def command(event):
     raise DomainError("validation_error", "Browser input is invalid")
 
 
-def _mac_command(key, modifiers, platform=None):
+def _mac_command(key, modifiers):
     """The editing command a Command-key shortcut needs spelled out, as extra key event parameters. The browser runs on
     this computer, so this computer's system decides."""
-    if (platform or _platform.family()) != "mac" or modifiers & (ALT | CTRL | META) != META:
+    if _platform.family() != "mac" or modifiers & (ALT | CTRL | META) != META:
         return {}
     name = MAC_COMMANDS.get((bool(modifiers & SHIFT), key.lower() if len(key) == 1 else key))
     return {"commands": [name]} if name else {}
@@ -178,15 +179,10 @@ def picture_width(value):
     return value
 
 
-def _connect(port_, tab_id):
-    from websockets.sync.client import connect
-    return connect(f"ws://127.0.0.1:{port_}/devtools/page/{tab_id}", proxy=None, max_size=None, open_timeout=5, close_timeout=2)
-
-
 class View:
     """One open stream of one tab. ``next`` is called by the stream's own thread; ``send`` by any request thread."""
 
-    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, connect=_connect, clock=time.monotonic):
+    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, connect=control.connect_tab, clock=time.monotonic):
         self.agent_id, self.tab_id, self.id = agent_id, tab_id, str(uuid.uuid4())
         width = picture_width(width)
         with _lock:     # The slot is taken before the connection is made, so concurrent requests cannot all pass the check.

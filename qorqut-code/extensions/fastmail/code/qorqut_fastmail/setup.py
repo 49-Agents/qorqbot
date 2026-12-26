@@ -85,18 +85,12 @@ class FastmailSetup(KeySetup):
     def connection(self) -> dict | None:
         """The connected account's public record plus the engine's ``account_id`` for it, or None when nothing is connected
         (also when the saved files cannot be used: the tools then say so, and ``status`` says needs attention)."""
-        try:
-            record = store.load(self.folder)
-        except DomainError:
-            return None
+        record = self._record()
         return store.public(record) if record is not None else None
 
     def accounts(self) -> tuple:
         """The Fastmail account for the built-in email engine: asked after every engine start; ``()`` while not connected."""
-        try:
-            record = store.load(self.folder)
-        except DomainError:
-            return ()
+        record = self._record()
         if record is None:
             return ()
         return ({"kind": "fastmail", "account_id": store.registry_id(record["jmap_account_id"]),
@@ -167,7 +161,7 @@ class FastmailSetup(KeySetup):
         refused changes nothing: the saved token and the identity stay as they were."""
         with self.lock:
             self._found = None
-            previous = self._previous()
+            previous = self._record()
             try:
                 outcome = super().accept(values)
                 found = self._found
@@ -184,7 +178,7 @@ class FastmailSetup(KeySetup):
 
     def disconnect(self) -> SetupStatus:
         with self.lock:
-            previous = self._previous()        # an unreadable record cannot be named to the engine; it is still removed below
+            previous = self._record()        # an unreadable record cannot be named to the engine; it is still removed below
             if previous is not None:
                 self._release(store.registry_id(previous["jmap_account_id"]))
             store.delete(self.folder)
@@ -192,7 +186,8 @@ class FastmailSetup(KeySetup):
             LOG.info("Fastmail disconnected")
             return outcome
 
-    def _previous(self) -> dict | None:
+    def _record(self) -> dict | None:
+        """The saved record, or None when there is none or it cannot be used."""
         try:
             return store.load(self.folder)
         except DomainError:

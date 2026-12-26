@@ -281,17 +281,15 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
         return unconfigured
 
     async def configure_mailbox(request):
-        token = settings.admin_token
-        if (not token or "token" in request.query_params or not hmac.compare_digest(
-                request.headers.get("Authorization", "").encode(), ("Bearer " + token).encode())):
-            return JSONResponse({"error": "unauthenticated"}, status_code=401)
-        content = bytearray()
-        async for chunk in request.stream():
-            content.extend(chunk)
-            if len(content) > 65536:
-                return JSONResponse({"error": "request_too_large"}, status_code=413)
+        denied = authenticate_account(request)
+        if denied is not None:
+            return denied
         try:
-            change = MailboxUpdate.model_validate_json(bytes(content))
+            body = await admin_body(request)
+        except ValueError:
+            return JSONResponse({"error": "request_too_large"}, status_code=413)
+        try:
+            change = MailboxUpdate.model_validate_json(body)
             result = await anyio.to_thread.run_sync(lambda: configure(service, change))
             refresh_views()
             return JSONResponse(result)
@@ -305,11 +303,11 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
                 "fastmail_sender_identity_missing_or_ambiguous", "fastmail_identity_remove_auto_bcc_and_reply_to"}
             return JSONResponse({"error": exc.code}, status_code=400 if invalid_setup else 502)
 
-    async def admin_body(request, limit=65536):
+    async def admin_body(request):
         content = bytearray()
         async for chunk in request.stream():
             content.extend(chunk)
-            if len(content) > limit:
+            if len(content) > 65536:
                 raise ValueError("request_too_large")
         return bytes(content)
 
@@ -520,27 +518,16 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
         except ValueError as exc:
             return JSONResponse({"error": "invalid_handoff_request", "message": str(exc)}, status_code=400)
 
-    async def project_search(request):
+    async def project_page(request):
+        """``/mailboxes/{mailbox}/search`` and ``/drafts``."""
         denied = authenticate(request)
         if denied is not None:
             return denied
+        page = project.drafts if request.url.path.endswith("/drafts") else project.search
         try:
             mailbox = service.settings.mailbox(request.path_params["mailbox"])
             params = dict(request.query_params)
-            return JSONResponse(await anyio.to_thread.run_sync(lambda: project.search(mailbox, params)))
-        except ValueError:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
-        except ProviderError as exc:
-            return JSONResponse({"error": exc.code}, status_code=exc.status or 502)
-
-    async def project_drafts(request):
-        denied = authenticate(request)
-        if denied is not None:
-            return denied
-        try:
-            mailbox = service.settings.mailbox(request.path_params["mailbox"])
-            params = dict(request.query_params)
-            return JSONResponse(await anyio.to_thread.run_sync(lambda: project.drafts(mailbox, params)))
+            return JSONResponse(await anyio.to_thread.run_sync(lambda: page(mailbox, params)))
         except ValueError:
             return JSONResponse({"error": "invalid_request"}, status_code=400)
         except ProviderError as exc:
@@ -634,8 +621,8 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
             return await read(request)
         routes.append(Route("/mailboxes/{mailbox}/" + kind, needs_fastmail(endpoint, "read")))
     routes.append(Route("/mailboxes/{mailbox}/messages", needs_fastmail(mailbox_messages, "read", "integration")))
-    routes.append(Route("/mailboxes/{mailbox}/search", needs_fastmail(project_search, "read")))
-    routes.append(Route("/mailboxes/{mailbox}/drafts", needs_fastmail(project_drafts, "read")))
+    routes.append(Route("/mailboxes/{mailbox}/search", needs_fastmail(project_page, "read")))
+    routes.append(Route("/mailboxes/{mailbox}/drafts", needs_fastmail(project_page, "read")))
     routes.insert(0, Route("/mailboxes/configure", needs_fastmail(configure_mailbox, "admin"), methods=["POST"]))
     routes.append(Route("/fastmail", fastmail_account, methods=["GET"]))
     routes.append(Route("/fastmail/{path:path}", fastmail_account, methods=["GET", "POST"]))

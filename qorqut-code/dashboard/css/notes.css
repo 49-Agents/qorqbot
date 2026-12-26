@@ -32,12 +32,6 @@
 }
 @media (max-width: 760px) { .nt-loading, .nt-load-error { padding: 24px 16px; } }
 
-/* sidebar's "Pinned" group label (jreyebrow's detail-view analog — the homepage uses .jreyebrow
-   itself now, not this) */
-.nteyebrow {
-  display: flex; align-items: center; gap: 5px; font: 600 11px/1 var(--sans); letter-spacing: .12em;
-  text-transform: uppercase; color: var(--fg-2); opacity: .6; margin-bottom: 12px;
-}
 .ntfaint { color: var(--fg-3); }
 .ntfaint-pad { padding: 16px 12px; font-size: 12.5px; }
 
@@ -120,9 +114,7 @@
 /* one quiet line under the title: date · words · Pinned (then filing status) */
 .ntmeta { margin-top: 16px; padding: 0 0 7px 4px; font: 400 12.5px/1.5 var(--sans); color: var(--fg-3); }
 .ntmeta .sep { color: var(--fg-3); opacity: .7; }
-.nthr, .jrhr { height: 1px; background: var(--line); margin: 0 0 48px; }
-
-
+.nthr { height: 1px; background: var(--line); margin: 0 0 48px; }
 
 .ntlinewrap { position: relative; min-height: 280px; }
 .ntlines { position: relative; display: flex; flex-direction: column; }

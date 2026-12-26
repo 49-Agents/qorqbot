@@ -29,7 +29,6 @@ from qorqut_context.input_modes import ACTION_DIGEST_PREFIX
 
 STATES = ("queued", "processing", "blocked", "published", "discard_requested", "discarded")
 TERMINAL_STATES = ("published", "discarded")
-OPEN_HEAD_STATES = ("processing", "blocked", "discard_requested")
 OPERATIONS = ("add", "edit", "remove")
 # The official Action evidence namespace and its source metadata belong to the Action mode alone; a GENERAL claim
 # cannot select or imitate it.

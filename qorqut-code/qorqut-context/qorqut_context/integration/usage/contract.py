@@ -29,8 +29,6 @@ RECEIPT_KEYS = frozenset({"call_id", "event_id", "attempt_id", "attempt_sequence
                           "configured", "observed", "usage", "evidence", "bootstrap_call_id", "error"})
 EVIDENCE_KEYS = frozenset({"usage_source", "usage_scope", "usage_updates", "ignored_updates", "usage_observed", "counters_complete",
                            "usage_complete", "cost_observed", "limitations"})
-LIMITATIONS = ("unfinished_call", "usage_unreported", "partial_counters", "final_totals_unproven", "cost_unreported",
-               "ignored_updates")
 TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z")
 EVENT_ID = re.compile(r"[a-z0-9]{5}")
 ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")

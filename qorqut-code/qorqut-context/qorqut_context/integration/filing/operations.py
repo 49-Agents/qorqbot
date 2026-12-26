@@ -16,11 +16,12 @@ import hashlib
 from qorqut_context.integration import filing as context_filing
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.application.plans import TEXT, UUID, apply_records, ref, require_revision
-from qorqut_operations.contracts import DomainError, OperationResult, new_id
+from qorqut_operations.contracts import DomainError, OperationResult, new_id, selected_namespace
 from qorqut_operations.documents.project_notes import KIND as PROJECT_NOTE, TARGET
 from qorqut_operations.documents.journal_access import JOURNAL_KINDS, require_owner
 from qorqut_operations.documents.note_snapshot import filing_snapshot, snapshot_hash
-from qorqut_operations.documents.operations import GLOBAL_NOTE_OPS, GLOBAL_OWNER_CONTEXT, DocumentSources, append_plan
+from qorqut_operations.documents.operations import (GLOBAL_NOTE_OPS, GLOBAL_OWNER_CONTEXT, DocumentSources, append_plan,
+                                                    own_namespace)
 from qorqut_operations.documents.serialization import BODY, HASH, split_document
 from qorqut_operations.records.associations import TASK_IDS
 from qorqut_operations.team_channel import is_installation_owner
@@ -67,10 +68,6 @@ GLOBAL_CONTEXT = WORKERS | {"context_retry", "context_retract"}
 GLOBAL_SCOPED = GLOBAL_CONTEXT | GLOBAL_OWNER_CONTEXT
 
 
-def project_namespace(ctx, args):
-    return 'project:' + ctx.project_id if ctx.project_id else 'global'
-
-
 class FilingOperations:
     """``sources`` is the Operations source service; ``filing`` the host's ``ContextFiling`` or None when filing is not composed
     (the filing operations are then registered but unavailable, exactly as before)."""
@@ -102,7 +99,7 @@ class FilingOperations:
                 apply=self.apply, validate_targets=self.validate_targets,
                 description=FILING_DESCRIPTIONS.get(name, ""),
                 scope_kinds={"global"} if name == "journal_upload_to_filer" else {"project", "global"} if name in GLOBAL_SCOPED else {"project", "agent_workspace"},
-                resolve_namespace=project_namespace if name in GLOBAL_SCOPED else DocumentSources.own_namespace if name.startswith("notes_") else None,
+                resolve_namespace=selected_namespace if name in GLOBAL_SCOPED else own_namespace if name.startswith("notes_") else None,
                 global_capability="read_global_context" if name in GLOBAL_SCOPED or name in GLOBAL_NOTES else None,
                 # Legacy authoring remains a dashboard/worker compatibility surface only.
                 # Agent and owner-session MCP clients use canonical context_edit/instruct/upload.
@@ -238,8 +235,7 @@ class FilingOperations:
         if plan.operation_name in {"context_retry", "context_retract"}:
             # The document already exists with its file, so its applicable filing (the new version when this plan admitted
             # one) can be read now. A brand-new upload has no file until its effect runs, so it is read separately.
-            requested_id = plan.arguments.get("document_id", plan.arguments.get("upload_id"))
-            row = uow.repository("documents", project_id=ctx.project_id).get(requested_id, required=True)
+            row = uow.repository("documents", project_id=ctx.project_id).get(plan.arguments["upload_id"], required=True)
             result["filing"], _ = self.filing.document_filing(uow, ctx, row)
             if not jobs and result["filing"]["job_id"]:
                 state = uow.repository("jobs", project_id=ctx.project_id).get(result["filing"]["job_id"], required=True)["state"]

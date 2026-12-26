@@ -5,12 +5,13 @@ The existing inbox is the only publication path; a real submission also ends the
 to (``task_wakes``).
 """
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 
 from qorqut_operations.application.plans import PlanBuilder, UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain
+from qorqut_operations.local_time import utc_text
 from qorqut_operations.storage.specs import TableSpec
 from qorqut_operations.discussion.threads import read_attribution
 from qorqut_operations.project_lifecycle import owner_may_act
@@ -402,8 +403,7 @@ class Submissions:
         if state['lease_until'] and state['lease_until']>now and state['status']=='processing':
             raise DomainError('submission_claimed','A live handler owns this submission; wait for lease_until',
                               retryable=True)
-        until = datetime.fromisoformat(now.replace('Z','+00:00')) + timedelta(seconds=lease_seconds)
-        until = until.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00','Z')
+        until = utc_text(datetime.fromisoformat(now.replace('Z','+00:00')) + timedelta(seconds=lease_seconds))
         uow.connection.execute("UPDATE signoff_submission_state SET status='processing',generation=generation+1,"
             "claimed_by=?,lease_until=?,handler_version=?,last_attempt_at=?,blocker=NULL WHERE submission_id=?",
             (ctx.principal_id,until,handler_version,now,submission['id']))

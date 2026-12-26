@@ -320,19 +320,6 @@ def apply(paths, plan, *, attribution):
         return _result(plan, git_journal, candidate_digest, receipt, worked)
 
 
-def read_receipt(paths, plan):
-    store = Store(paths.agentic_runtime)
-    with store.lock(exclusive=False, timeout=10):
-        directory = history_directory(paths)
-        intents = [item for item in retained_intents(paths) if item['plan'] == plan]
-        if len(intents) != 1:
-            raise _conflict('Matching intent required')
-        attr = intents[0]['attribution']
-        _, path, intent, relocation, gj, _, candidate_digest, _ = _evidence(paths, plan, attr, binding=False, current=False, retained=True)
-        journal = _read(path)
-        return _read_verified_receipt(store, plan, attr, intent, relocation, gj, candidate_digest, journal)
-
-
 @contextmanager
 def _offline_reader(store):
     """Inspect a quiescent runtime without SQLite creating or consuming sidecars."""

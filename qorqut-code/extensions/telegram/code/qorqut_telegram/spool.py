@@ -22,7 +22,6 @@ from .store import parse
 SPOOL_ID = re.compile(r"^[0-9a-f]{32}$")
 SUFFIX = ".spool"
 MAX_SPOOL_BYTES = 80_000
-MAX_LIFETIME_SECONDS = 600
 
 
 class SecretSpool:

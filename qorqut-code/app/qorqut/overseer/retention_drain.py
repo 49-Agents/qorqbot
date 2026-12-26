@@ -10,14 +10,10 @@ from qorqut.native_chat.reader import ConversationReader, visible
 from qorqut.native_chat.user_input import stored_key
 from qorqut_operations.storage.database import labelled
 from .archive import PrivateArchive
-from .retention import _digest
+from .retention import _digest, canonical
 from .retention_access import RetentionEventAccess
 
 LOG = logging.getLogger(__name__)
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
 class RetentionDrain:
@@ -82,20 +78,20 @@ class RetentionDrain:
                 metadata = {'kind': event['kind'], 'count': len(records)}
                 uow.connection.execute('''INSERT OR IGNORE INTO overseer_retained_materials
                     (material_key,event_key,material_ref_json,record_json,targets_json,occurred_at,created_at)
-                    VALUES (?,?,?,?,?,NULL,?)''', (operation, key, _json(material), _json(metadata), _json(targets), utc_now()))
+                    VALUES (?,?,?,?,?,NULL,?)''', (operation, key, canonical(material), canonical(metadata), canonical(targets), utc_now()))
                 if event['kind'] == 'native_capture':
                     for record in records:
                         if record.get('owner_source') is not None:
                             owner_source = record['owner_source']
                             identity = owner_source['native_input_id']
-                            source_json = _json(owner_source)
+                            source_json = canonical(owner_source)
                             revision = _digest({'source': owner_source, 'text': record['text']})
                             text_hash = hashlib.sha256(record['text'].encode('utf-8')).hexdigest()
                             old = uow.connection.execute('SELECT * FROM overseer_owner_inputs WHERE input_id=?', (identity,)).fetchone()
                             if old is None:
                                 uow.connection.execute('INSERT INTO overseer_owner_inputs VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)',
                                     (identity, ctx.principal_id, owner_source['owner_principal_id'], owner_source['session_id'],
-                                     source_json, revision, text_hash, _json(material)))
+                                     source_json, revision, text_hash, canonical(material)))
                                 uow.connection.execute('INSERT INTO overseer_telegram_associations VALUES (?, ?, ?)',
                                                        (identity, key, record['entry_id']))
                             elif (old['source_json'] != source_json or old['reference_revision'] != revision
@@ -117,7 +113,7 @@ class RetentionDrain:
                                     (material_key,entry_id,target_kind,target_id,occurred_at) VALUES (?,?,?,?,?)''',
                                     (operation, message['id'], kind, binding[field], message['created_at']))
             uow.connection.execute('UPDATE overseer_retention_events SET cursor_json=?,material_ref_json=?,state=?,gap_code=NULL,updated_at=? WHERE event_key=?',
-                (_json(next_cursor), _json(material) if material else event['material_ref_json'], 'complete' if complete else 'pending', utc_now(), key))
+                (canonical(next_cursor), canonical(material) if material else event['material_ref_json'], 'complete' if complete else 'pending', utc_now(), key))
             successor = next_cursor.get('superseded_by_id') if event['kind'] in ('signoff', 'workflow_signoff') else None
             if successor:
                 association_key = 'binding_id' if event['kind'] == 'signoff' else 'request_id'
@@ -125,7 +121,7 @@ class RetentionDrain:
                 uow.connection.execute('''INSERT OR IGNORE INTO overseer_retention_events
                     (event_key,kind,source_json,cursor_json,material_ref_json,state,updated_at)
                     VALUES (?, ?, ?, NULL, NULL, 'pending', ?)''',
-                    ('signoff-amendment:' + _digest(child), event['kind'], _json(child), utc_now()))
+                    ('signoff-amendment:' + _digest(child), event['kind'], canonical(child), utc_now()))
 
     def _native(self, gate, source, session, cursor):
         from qorqut.native_chat.projection import SPEAKER_NOTICE

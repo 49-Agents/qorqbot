@@ -16,15 +16,17 @@ There are several configuration homes (the service's own, the owner's ``~/.claud
 each with its own sign-in, so a conversation is always read, and later resumed, from the home it lives in. ``homes`` is an
 argument, never discovered here: a test gives its own temporary folders and no real home is ever read.
 
-The service scans every few seconds, so a file is cached by (size, mtime_ns): its head is read once, until ``cwd`` and the
-first message are known, and only the last 256 KB when it changed, for the title, the last activity and the model. A
-transcript reaches 80 MB and is never read whole. Any unreadable file or folder is skipped, never an error.
+The service scans every few seconds, so a file is cached by (size, mtime_ns): its head is read until ``cwd`` and the first
+message are known or its first 4 MB were searched, and then only the last 256 KB when it changed, for the title, the last
+activity and the model. A transcript reaches 80 MB and is never read whole. Any unreadable file or folder is skipped,
+never an error.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+import functools
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,7 @@ import re
 import time
 
 from qorqut.managed_runtime import state as layout
+from qorqut_system import processes
 
 CLAUDE, CODEX = "claude", "codex"
 CLIENTS = (CLAUDE, CODEX)
@@ -151,6 +154,10 @@ class FoundConversations:
         self._cache: dict = {}
         self._proc_at, self._proc = 0.0, {}
 
+    @staticmethod
+    def _codex_folders(sessions) -> list[Path]:
+        return _recent_day_folders(sessions)
+
     # -- the homes ----------------------------------------------------------------------------------------------------
 
     def homes(self) -> list[Home]:
@@ -166,7 +173,7 @@ class FoundConversations:
             if key in seen:
                 continue
             seen.add(key)
-            found.append(Home(home.client, home.path, home.default_home))
+            found.append(home)
         return found
 
     # -- the scan -----------------------------------------------------------------------------------------------------
@@ -174,9 +181,10 @@ class FoundConversations:
     def scan(self) -> list[Conversation]:
         """Every conversation in the root or below it that one of the homes holds, as its files say it is now."""
         found = []
+        below = functools.cache(lambda cwd: within(cwd, self.root))     # for this scan alone: many files name one folder
         for home in self.homes():
             for path in self._files(home):
-                conversation = self._conversation(home, path)
+                conversation = self._conversation(home, path, below)
                 if conversation is not None:
                     found.append(conversation)
         return found
@@ -212,16 +220,16 @@ class FoundConversations:
 
     def _codex_files(self, home) -> list[Path]:
         found = []
-        for folder in _recent_day_folders(Path(home.path) / CODEX_SESSIONS):
-            found.extend(path for path in _jsonl_files(folder) if path.name.startswith("rollout-"))
+        for folder in self._codex_folders(Path(home.path) / CODEX_SESSIONS):
+            found.extend(path for path in _jsonl_files(folder) if path.name.startswith(ROLLOUT_PREFIX))
         return found
 
-    def _conversation(self, home: Home, path: Path) -> Conversation | None:
+    def _conversation(self, home: Home, path: Path, below) -> Conversation | None:
         """One file as a conversation, when it belongs to the root and holds a message a person typed."""
         entry = self._entry(path, home.client)
         if entry is None or not entry["cwd"] or not entry["first_message"]:
             return None
-        if not within(entry["cwd"], self.root):
+        if not below(entry["cwd"]):
             return None
         return self._build(home, path, entry)
 
@@ -248,7 +256,9 @@ class FoundConversations:
         if entry is None or entry["client"] != client or info.st_size < entry["size"]:
             entry = {"client": client, "size": 0, "mtime_ns": None, "head": None, "title": None,
                      "last_active_at": None, "model": None}
-        if entry["head"] is None:
+        # A client writes a file before the owner's first message is in it: a head that misses a fact is read again when the
+        # file changed, until the last reading covered all of the window a head is searched in.
+        if entry["head"] is None or (entry["size"] < HEAD_LIMIT and not (entry["cwd"] and entry["first_message"])):
             head = self._head(path, client, info.st_size)
             if head is None:
                 self._cache.pop(key, None)
@@ -273,7 +283,7 @@ class FoundConversations:
         return entry
 
     def _head(self, path: Path, client: str, size: int) -> dict | None:
-        """``cwd``, the first typed message, the title and the model, read once from the head of the file.
+        """``cwd``, the first typed message, the title and the model, read from the head of the file.
 
         The window grows until both facts are known: a first message behind a long tool transcript is still found, while
         an ordinary file costs one small read."""
@@ -295,13 +305,12 @@ class FoundConversations:
 
     def _tail(self, path: Path, client: str, size: int) -> dict | None:
         """The title, the last activity and the model of the last ``TAIL_BYTES`` of the file, or None when unreadable."""
-        start = max(0, size - TAIL_BYTES)
         try:
-            data = _read_bytes(path, start, size - start)
+            records = _tail_records(path, size)
         except OSError:
             return None
         tail = {"title": None, "last_active_at": None, "model": None}
-        for record in _records(data, first_partial=start > 0, last_partial=True):
+        for record in records:
             _tail_record(record, client, tail)
         return tail
 
@@ -357,7 +366,7 @@ class FoundConversations:
         target = _real(path)
         if target is None:
             return None
-        for pid in self._open_pids(path, fresh=fresh):
+        for pid in self._open_pids(target, fresh=fresh):
             if pid == os.getpid() or _host_client(pid):
                 continue
             if not _codex_program(pid) or not _writes_file(pid, target):
@@ -369,12 +378,9 @@ class FoundConversations:
                     "multi": _serves_several(pid, target)}
         return None
 
-    def _open_pids(self, path: str, fresh=False) -> list[int]:
-        """The processes that have ``path`` open, from one reading of ``/proc`` shared by every caller for a moment, or
+    def _open_pids(self, target: str, fresh=False) -> list[int]:
+        """The processes that have the real path ``target`` open, from one reading of ``/proc`` shared by every caller for a moment, or
         from a fresh reading when a takeover asks for one."""
-        target = _real(path)
-        if target is None:
-            return []
         now = time.monotonic()
         if fresh or now - self._proc_at >= PROC_CACHE_SECONDS:
             self._proc, self._proc_at = _open_paths(), now
@@ -383,16 +389,11 @@ class FoundConversations:
     def _codex_busy(self, path: str) -> bool:
         """Whether the last turn in the rollout file has not ended: Codex writes no record of its own clients."""
         try:
-            size = os.stat(path).st_size
-        except OSError:
-            return False
-        start = max(0, size - TAIL_BYTES)
-        try:
-            data = _read_bytes(Path(path), start, size - start)
+            records = _tail_records(path, os.stat(path).st_size)
         except OSError:
             return False
         busy = False
-        for record in _records(data, first_partial=start > 0, last_partial=True):
+        for record in records:
             kind = _codex_event(record)
             if kind in CODEX_TURN_STARTED:
                 busy = True
@@ -601,48 +602,52 @@ def _real(path):
         return None
 
 
-def _jsonl_files(folder) -> list:
+def _entries(folder) -> list:
+    """The folder's entries by name, which know their own type without another look at the disk; none when unreadable."""
     try:
-        entries = sorted(folder.iterdir(), key=lambda item: item.name)
+        with os.scandir(folder) as entries:
+            return sorted(entries, key=lambda item: item.name)
     except (OSError, TypeError):
         return []
+
+
+def _jsonl_files(folder) -> list:
     found = []
-    for entry in entries:
+    for entry in _entries(folder):
         try:
-            if entry.name.endswith(JSONL) and entry.is_file() and not entry.is_symlink():
-                found.append(entry)
+            if entry.name.endswith(JSONL) and entry.is_file(follow_symlinks=False):
+                found.append(folder / entry.name)
         except OSError:
             continue
     return found
 
 
+def day_folders(sessions) -> list:
+    """Every Codex day folder ``sessions/YYYY/MM/DD``, oldest first."""
+    return [day for year in _numbered(sessions) for month in _numbered(year) for day in _numbered(month)]
+
+
 def _recent_day_folders(sessions) -> list:
-    """The day folders of the last ``RECENT_DAYS`` days, newest first: ``sessions/YYYY/MM/DD``."""
+    """The day folders of the last ``RECENT_DAYS`` days."""
     today = date.today()
     earliest = today.toordinal() - (RECENT_DAYS - 1)
     found = []
-    for year in _numbered(sessions):
-        for month in _numbered(year):
-            for day in _numbered(month):
-                try:
-                    value = date(int(year.name), int(month.name), int(day.name))
-                except ValueError:
-                    continue
-                if earliest <= value.toordinal() <= today.toordinal():
-                    found.append(day)
+    for day in day_folders(sessions):
+        try:
+            value = date(int(day.parent.parent.name), int(day.parent.name), int(day.name))
+        except ValueError:
+            continue
+        if earliest <= value.toordinal() <= today.toordinal():
+            found.append(day)
     return found
 
 
 def _numbered(folder) -> list:
-    try:
-        entries = sorted(folder.iterdir(), key=lambda item: item.name)
-    except (OSError, TypeError):
-        return []
     found = []
-    for entry in entries:
+    for entry in _entries(folder):
         try:
-            if entry.name.isdigit() and entry.is_dir() and not entry.is_symlink():
-                found.append(entry)
+            if entry.name.isdigit() and entry.is_dir(follow_symlinks=False):
+                found.append(folder / entry.name)
         except OSError:
             continue
     return found
@@ -661,6 +666,12 @@ def _read_bytes(path, start, length) -> bytes:
     with open(path, "rb") as stream:
         stream.seek(start)
         return stream.read(length)
+
+
+def _tail_records(path, size):
+    """The JSON objects of the last ``TAIL_BYTES`` of a transcript of ``size`` bytes."""
+    start = max(0, size - TAIL_BYTES)
+    return _records(_read_bytes(path, start, size - start), first_partial=start > 0, last_partial=True)
 
 
 def _records(data, *, first_partial, last_partial):
@@ -744,13 +755,12 @@ def _host_client(pid) -> bool:
 
 
 def _open_paths() -> dict:
-    """Every open file of every process, by its real path: one reading of each process's open files, or nothing on a system
-    that does not show them."""
+    """Every open file of every process, by its real path: one reading of every descriptor table, or nothing where
+    the system shows none."""
     found: dict = {}
     try:
-        from qorqut_system import processes
         pids = processes.pids()
-    except Exception:  # noqa: BLE001 - a process table that cannot be read holds nothing for us
+    except Exception:  # noqa: BLE001 - a process list that cannot be read names no open file
         return found
     for pid in pids:
         for link in _open_links(pid):
@@ -780,27 +790,21 @@ def _codex_name(name) -> bool:
 
 def _process_exe(pid) -> str:
     try:
-        from qorqut_system import processes
         return str(processes.exe(int(pid)))
     except Exception:  # noqa: BLE001 - a process that cannot be read has no program of its own
         return ""
 
 
 def _writes_file(pid, target) -> bool:
-    """Whether ``pid`` has the file at ``target`` open for writing."""
-    for opened in _open_files(pid):
-        if not _same_target(opened.path, target):
-            continue
-        if _writes_descriptor(pid, opened.name):
-            return True
-    return False
+    """Whether ``pid`` has the file at ``target`` open for writing: the descriptor table and its ``fdinfo`` flags."""
+    return any(_real(opened.path) == target and _writes_descriptor(pid, opened.name) for opened in _open_files(pid))
 
 
 def _serves_several(pid, target) -> bool:
     """Whether one Codex program has another conversation's rollout open for writing beside this one."""
     for opened in _open_files(pid):
         name = Path(str(opened.path)).name
-        if not name.startswith(ROLLOUT_PREFIX) or not name.endswith(JSONL) or _same_target(opened.path, target):
+        if not name.startswith(ROLLOUT_PREFIX) or not name.endswith(JSONL) or _real(opened.path) == target:
             continue
         if _writes_descriptor(pid, opened.name):
             return True
@@ -809,7 +813,6 @@ def _serves_several(pid, target) -> bool:
 
 def _open_files(pid) -> list:
     try:
-        from qorqut_system import processes
         return list(processes.open_files(int(pid)))
     except Exception:  # noqa: BLE001 - a process that cannot be read holds nothing for us
         return []
@@ -817,23 +820,14 @@ def _open_files(pid) -> list:
 
 def _writes_descriptor(pid, descriptor) -> bool:
     try:
-        from qorqut_system import processes
-        return processes.opened_for_writing(int(pid), descriptor)
-    except Exception:  # noqa: BLE001 - a descriptor that cannot be read writes nothing for us
-        return False
-
-
-def _same_target(path, target) -> bool:
-    try:
-        return _real(path) == target
-    except (TypeError, ValueError):
+        return bool(processes.open_flags(int(pid), descriptor) & (os.O_WRONLY | os.O_RDWR))
+    except Exception:  # noqa: BLE001 - a descriptor that cannot be read is not known to be written
         return False
 
 
 def _open_links(pid) -> list:
     """The targets of one process's open descriptors; a missing table is no links."""
     try:
-        from qorqut_system import processes
         return processes.open_links(pid)
     except Exception:  # noqa: BLE001 - a process that cannot be read has no links for us
         return []

@@ -1,9 +1,5 @@
 const sgAttention = { projects: [], urgent: [], deliveries: [], loading: false, error: null };
 const SG_BELL = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4"/></svg>';
-window.sgAttentionBadge = slug => {
-  const row = sgAttention.projects.find(b => b.slug === slug);
-  return row?.total ? `<span class="sg-attention-badge${row.urgent ? ' urgent' : ''}" aria-label="${row.total} waiting items${row.urgent ? ', urgent or blocking signoffs' : ''}">${row.total}</span>` : '';
-};
 // Mount the existing signoff renderer in the shared Focus surface.
 window.sgFocusOpen = (title, options, afterClose) => window.focusExpansion.open({title, mount(host, session) {
   let view, confirmation = null;

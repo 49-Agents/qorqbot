@@ -24,7 +24,6 @@ PROVIDER_RUNTIMES = {value: key for key, value in RUNTIME_PROVIDERS.items()}
 # ``host:<host pid>:<host start ticks>``); ``terminal`` is the verified composer of the agent's tmux pane (Terminals mode, Claude
 # Code only). ``codex_queue`` is never written now: it stays a valid value because rows of earlier installations carry it and the
 # stored CHECK and the nudge contract still list it.
-EXECUTION_TERMINAL, EXECUTION_MANAGED = "terminal", "managed"
 TRANSPORTS = ("terminal", "codex_queue", "managed")
 
 # Claude Code commands that open a menu or panel only a terminal can show. A managed session has no terminal, so Chat refuses
@@ -49,7 +48,6 @@ def managed_menu_command(text: str) -> str | None:
 # providers record every input as a user turn and give no origin, so a native user entry carries no origin of its own.
 ORIGIN_OWNER = "owner"
 ORIGIN_SYSTEM = "system"
-ORIGINS = (ORIGIN_OWNER, ORIGIN_SYSTEM)
 
 # Application type of an input. The owner types ``chat``; Telegram, broadcasts and terminal-control direct messages are
 # owner-origin relays; the system-origin types are ``inbox_nudge`` (pending inbox events, dispatched by the nudge backend) and
@@ -79,7 +77,6 @@ STATE_SUBMITTED = "submitted"
 STATE_UNCERTAIN = "uncertain"
 STATE_FAILED = "failed"
 STATE_UNDELIVERED = "undelivered"
-STATES = (STATE_WAITING, STATE_SUBMITTING, STATE_SUBMITTED, STATE_UNCERTAIN, STATE_FAILED, STATE_UNDELIVERED)
 # Final transport states; later transcript evidence can prove arrival without changing them.
 FINAL_STATES = (STATE_SUBMITTED, STATE_UNCERTAIN, STATE_FAILED, STATE_UNDELIVERED)
 # What a result reports when no durable row was created: nothing was admitted and nothing was typed.
@@ -190,7 +187,3 @@ class InputResult:
         return {"input_id": self.input_id, "state": self.state, "reason": self.reason, "origin": self.origin,
                 "input_type": self.input_type, "binding": self.binding.public() if self.binding else None,
                 "evidence": dict(self.evidence), "created": self.created}
-
-
-def provider_of(runtime: str | None) -> str | None:
-    return RUNTIME_PROVIDERS.get(runtime) if runtime else None

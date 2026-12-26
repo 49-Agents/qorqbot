@@ -369,7 +369,6 @@ def resolve_component(component: dict[str, Any]) -> dict[str, Any]:
         }
     )
     if "experience_binding" in resolved:
-        from .experience_binding import contract_bytes
         selection = resolved["experience_binding"]
         result = subprocess.run(["git", "-C", str(repo), "show", f"{source_commit}:experiences/contract.json"], capture_output=True, check=False)
         if result.returncode or hashlib.sha256(result.stdout).hexdigest() != selection["contract_sha256"]:

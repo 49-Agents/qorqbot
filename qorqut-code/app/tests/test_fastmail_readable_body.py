@@ -44,6 +44,12 @@ class ReadableBodyTests(unittest.TestCase):
             "",
             "- Arrive early"]))
 
+    def test_a_head_that_is_never_closed_does_not_hide_the_message(self):
+        for head in ("<head><title/></head>", "<head><title/>", "<head><style>p{color:red}</style>"):
+            with self.subTest(head=head):
+                self.assertEqual(text_of(f"<html>{head}<body><p>Your booking is confirmed</p></body></html>"),
+                                 "Your booking is confirmed")
+
     def test_a_message_read_returns_the_text_and_says_the_markup_was_removed(self):
         result = readable(self.message(HTML))
 

@@ -23,7 +23,7 @@ from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient,
                      load_registration, path_has_symlink, receipt_path, write_json_private)
 from .codex_session import owner_alive
 from qorqut.release_worker.lifetime import atomic_json
-from . import handoff as _handoff
+from . import handoff, recovery
 
 PERMANENT = {'forbidden','invalid_principal','inactive_agent','invalid_credential',
              'missing_credential','missing_registration','invalid_registration',
@@ -48,7 +48,6 @@ class HandoffWork:
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reference_future = None
         self.reference_check_at = 0
-        from . import handoff
         self.sweep = handoff.ContextSweep(self.root, alive)
         self.sweep_future = None
         self.sweep_at = 0  # the first pass runs at start: it clears the backlog of earlier versions
@@ -57,7 +56,6 @@ class HandoffWork:
 
     def recover(self,item):
         registration = load_registration(Path(item['registration_path']))
-        from . import handoff
         def matches():
             try:
                 native=handoff.observation(registration)
@@ -75,7 +73,6 @@ class HandoffWork:
                     retryable=error.get('retryable') is True)
         except DomainError as error:
             if item.get('request_id') and matches():
-                from . import recovery
                 warm = bool((item.get('bootstrap_body') or {}).get('last_effective_config_id'))
                 if not warm or error.code not in {'bootstrap_unavailable', 'busy'}:
                     recovery.record(registration,item['session_id'],item['runtime'],error.code,owner=item['owner'],details=error.details)
@@ -87,7 +84,6 @@ class HandoffWork:
         if not matches():raise DomainError('inbox_generation_stale','Native selection changed during background repair')
         def publish_context():
             if item.get('request_id'):
-                from . import handoff
                 # Publish only after the binding writes. The next hook may
                 # consume this immediately and then use its matching MCP binding.
                 handoff.publish(self.root,registration,item,response=response)
@@ -106,7 +102,6 @@ class HandoffWork:
 
     def followup(self,item):
         registration = load_registration(Path(item['registration_path']))
-        from . import handoff
         native = handoff.observation(registration)
         if not handoff.same(native,item) or not self.alive(item['owner']):
             return True
@@ -119,7 +114,6 @@ class HandoffWork:
         return result.get('state') != 'deferred'  # a wake that was not typed yet is retried; every other state is final
 
     def reconcile_followups(self):
-        from . import handoff, recovery
         # A prepared handoff may wake the existing session once. Its durable
         # notification ID survives supervisor restarts and uncertain submissions.
         now = time.monotonic()
@@ -193,7 +187,6 @@ class HandoffWork:
 
     def seed_context_recovery(self):
         """Continue a failed native hook even when the helper was replaced while it was idle."""
-        from . import handoff, recovery
         for path in self.root.joinpath('state/agent-supervisor').glob('*.json'):
             try:
                 binding = handoff.read(path)
@@ -231,13 +224,11 @@ class HandoffWork:
                 del self.recoveries[path];self.retry_at.pop(path,None)
         for path in sorted(self.root.joinpath('state/agent-recovery').glob('*.json'))[:1000]:
             try:
-                from .handoff import discard_pending
                 item = json.loads(path.read_text())
                 if item.get('host',socket.gethostname())!=socket.gethostname():continue
                 if not self.alive(item['owner']):
-                    discard_pending(path,item); continue
+                    handoff.discard_pending(path,item); continue
                 if not item.get('request_id'):
-                    from . import handoff
                     registration_path = Path(item['registration_path'])
                     registration = load_registration(registration_path)
                     if handoff.same(handoff.observation(registration), item):
@@ -247,11 +238,10 @@ class HandoffWork:
                         item = handoff.read(path)
                 future = self.recoveries.get(path)
                 if future is None and item.get('request_id'):
-                    from .handoff import read, result_path
                     # A crash after publishing, before reaping the future, must
                     # not refetch or reset the saved notification state.
-                    if read(result_path(self.root,item)).get('request_id') == item['request_id']:
-                        discard_pending(path,item)
+                    if handoff.read(handoff.result_path(self.root,item)).get('request_id') == item['request_id']:
+                        handoff.discard_pending(path,item)
                         continue
                 if future and future.done():
                     if item.get('request_id') != getattr(future,'request_id',None):
@@ -259,13 +249,13 @@ class HandoffWork:
                         self.retry_at.pop(path,None)
                         continue  # A later hook queued a new request in the same slot.
                     try:
-                        future.result(); discard_pending(path,item); self.retry_at.pop(path,None)
-                        self.recent_slots[_handoff.result_path(self.root,item)] = time.monotonic()+3600
+                        future.result(); handoff.discard_pending(path,item); self.retry_at.pop(path,None)
+                        self.recent_slots[handoff.result_path(self.root,item)] = time.monotonic()+3600
                     except Exception as error:
                         if isinstance(error,DomainError) and error.code in PERMANENT:
                             atomic_json(self.root/'state/agent-recovery-denied'/path.name,
                                 {**item,'denial':error.code})
-                            discard_pending(path,item);self.retry_at.pop(path,None)
+                            handoff.discard_pending(path,item);self.retry_at.pop(path,None)
                             del self.recoveries[path]
                             continue
                         failures = self.retry_at.get(path,(0,0))[1]+1

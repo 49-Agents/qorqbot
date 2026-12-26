@@ -125,14 +125,14 @@ class GitRunner:
         return self.run(args, **kwargs).stdout.decode("utf-8", "replace")
 
 
-def _check_paths(paths: Any, field: str = "paths") -> list[str]:
+def _check_paths(paths: Any) -> list[str]:
     if paths is None:
         return []
     if not isinstance(paths, list) or not paths:
-        raise InvalidRequestError(f"{field} must be a non-empty list of paths when given")
+        raise InvalidRequestError("paths must be a non-empty list of paths when given")
     cleaned = []
     for path in paths:
-        split_path(path, field=field)
+        split_path(path, field="paths")
         if path not in cleaned:
             cleaned.append(path)
     return cleaned

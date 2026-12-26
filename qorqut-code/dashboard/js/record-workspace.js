@@ -187,7 +187,7 @@ function recordWorkspaceMount(host, options = {}) {
   const chatWindow = (() => { try { return window.parent !== window && typeof window.parent.globalChatPairedSource === 'function' ? window.parent : window; } catch (_) { return window; } })();
   chatWindow.addEventListener?.('global-chat-paired', onPairedThread);
   const api = {
-    open, navigate, back, close, dispose, current, refresh, hasUnsaved, updateTitle, isOpen: () => stack.length > 0,
+    open, navigate, back, close, dispose, current, refresh, hasUnsaved, isOpen: () => stack.length > 0,
     entry, root: () => stack[0] || null, alive: () => !disposed, replace, invalidate, parentTable: () => {
       const item=entry();
       return item?.pairedParent || item?.crmTable || null;
@@ -789,13 +789,6 @@ function recordWorkspaceMount(host, options = {}) {
       if (item.tab === 'tasks') item.tasks?.refresh();
       if (item.tab === 'automation') item.automation?.refresh();
     }
-  }
-  function updateTitle(record) {
-    const item = stack.find(row => rwRecordKey(row.record) === rwRecordKey(record));
-    if (!item) return;
-    item.record = {...item.record, label: record.label, state: record.state ?? item.record.state, revision: record.revision ?? item.record.revision};
-    titlePaint(item);
-    options.onTitleChange?.(item.record);
   }
   async function close() {
     if (disposed) return;
@@ -2085,14 +2078,4 @@ async function rwProjectDashboard(host, record, ctx) {
     dirty: () => false, hasUnsaved: () => false, onShow: revalidate,
     dispose() { disposed = true; inventory.dispose(); host.replaceChildren(); },
   };
-}
-
-// ---------------------------------------------------------------- small shared helpers for entry points
-// A Focus item reports unread in the same shape the row already uses.
-function rwRecordFromFocusCard(item) {
-  const record = rwRecordFromItem(item, {can_thread: !item.unavailable && RW_THREAD_TYPES.has((item.resolved_source || item.source || item.conversation || {}).type)});
-  // Focus may carry a presentation-only name. A Project never uses it; other records keep their
-  // familiar card name while the dashboard shows the record's real content.
-  if (record && record.source.type !== 'project' && item.display_name?.trim()) record.label = item.display_name.trim();
-  return record;
 }

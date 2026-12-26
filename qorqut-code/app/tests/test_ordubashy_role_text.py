@@ -151,12 +151,12 @@ class OneCopy(unittest.TestCase):
         runtime = runtime_defaults()
         for provider, folder in (("codex", ".agents"), ("claude-code", ".claude")):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
-                directory = str(Path(directory).resolve())
-                skill = Path(directory) / folder / "skills/qorqut-role-session-management/SKILL.md"
+                workspace = Path(directory).resolve()  # the temporary folder is behind a symbolic link on macOS
+                skill = workspace / folder / "skills/qorqut-role-session-management/SKILL.md"
                 skill.parent.mkdir(parents=True)
                 skill.write_bytes(source.read_bytes())
-                discovery = instruction_policy.render_skill_discovery(runtime, directory, provider)
-                rendered = instruction_policy.render_skills(runtime, directory, provider,
+                discovery = instruction_policy.render_skill_discovery(runtime, workspace, provider)
+                rendered = instruction_policy.render_skills(runtime, workspace, provider,
                                                             names=("qorqut-role-session-management",))
                 self.assertIn("session-management", discovery)
                 self.assertNotIn("owner-brief", discovery)
@@ -210,8 +210,7 @@ class RetiredSkillVisibility(unittest.TestCase):
             for capabilities in ((), ("manage_delegated_assignments",)):
                 profile = SimpleNamespace(data={"role": {"id": role.id, "version": role.version}},
                                           scope=SimpleNamespace(global_capabilities=capabilities))
-                _, files = AgentConfigResolver.managed_skills(resolver, profile, selection={},
-                                                               available_operations=("delegated_assignments_list",))
+                _, files = AgentConfigResolver.managed_skills(resolver, profile, selection={})
                 self.assertEqual(sorted(files), ["cleanup"])
 
 

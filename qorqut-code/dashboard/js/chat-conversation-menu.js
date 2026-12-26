@@ -77,8 +77,8 @@ const chatConversationMenu = (() => {
       paint();
       if (restore) target?.focus?.();
     }
-    function openConfirm(origin = 'button') {
-      state = transition(state, {type: 'open', mode: 'confirm', origin}).state;
+    function openConfirm() {
+      state = transition(state, {type: 'open', mode: 'confirm', origin: 'composer'}).state;
       paint();
       menu.querySelector('[data-convo-action="cancel"]')?.focus();
     }
@@ -171,7 +171,7 @@ const chatConversationMenu = (() => {
         if (disposed) return Promise.resolve(false);
         finishConfirmation(false);
         const result = new Promise(resolve => { confirmationResolve = resolve; });
-        openConfirm('composer');
+        openConfirm();
         return result;
       },
       dispose() {

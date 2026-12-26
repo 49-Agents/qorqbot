@@ -93,19 +93,19 @@ async function pubRead(scope, operation, args, signal) {
 // One collection (Home nodes, search hits, expansion, object history, change events). `apply` checks one page against
 // everything already accepted and either appends it or records a visible, recoverable error that keeps the earlier pages.
 function pubCollection({read, items, pageOf, keyOf, limit, verify}) {
-  const c = {items: [], revision: null, status: 'idle', reason: null, cursor: null, hasMore: false, exhausted: false, error: null, loading: false,
+  const c = {items: [], revision: null, status: 'idle', cursor: null, hasMore: false, exhausted: false, error: null, loading: false,
     total: null, epoch: 0, seenKeys: new Set(), seenCursors: new Set(), pages: 0, first: null};
   const integrity = message => { const error = new Error(message); error.integrity = true; return error; };
   const options = {read, items, pageOf, keyOf, limit, verify};
   c.fresh = () => pubCollection(options);
   // Take over a fully validated candidate in one step; any older in-flight request of this collection is superseded.
-  const ADOPTED = ['items', 'revision', 'status', 'reason', 'cursor', 'hasMore', 'exhausted', 'total', 'seenKeys', 'seenCursors', 'pages', 'first', 'last'];
+  const ADOPTED = ['items', 'revision', 'status', 'cursor', 'hasMore', 'exhausted', 'total', 'seenKeys', 'seenCursors', 'pages', 'first', 'last'];
   // Supersede every outstanding request of this collection without touching what it shows (a pending result is dropped, and its
   // cleanup can no longer unlock newer work).
   c.invalidate = () => { c.epoch++; c.loading = false; };
   c.adopt = next => { for (const key of ADOPTED) c[key] = next[key]; c.error = null; c.loading = false; c.epoch++; };
   c.restart = () => {
-    Object.assign(c, {items: [], revision: null, status: 'idle', reason: null, cursor: null, hasMore: false, exhausted: false, error: null, total: null,
+    Object.assign(c, {items: [], revision: null, status: 'idle', cursor: null, hasMore: false, exhausted: false, error: null, total: null,
       seenKeys: new Set(), seenCursors: new Set(), pages: 0, first: null, loading: false});
     c.epoch++;   // a request issued before this restart is superseded: its result and its cleanup are ignored
   };
@@ -113,7 +113,7 @@ function pubCollection({read, items, pageOf, keyOf, limit, verify}) {
   c.apply = (data, used) => {
     if (data.status !== 'ready') {
       if (used) throw integrity('The published Context stopped being readable while paging; the pages already loaded are kept.');
-      c.status = data.status; c.reason = data.reason; return;
+      c.status = data.status; return;
     }
     if (used && data.revision !== c.revision) throw integrity('The Context was published again while paging. Earlier pages are kept; restart to read the new publication.');
     const rows = items(data), page = pageOf(data);
@@ -125,7 +125,7 @@ function pubCollection({read, items, pageOf, keyOf, limit, verify}) {
     if (new Set(keys).size !== keys.length || keys.some(key => c.seenKeys.has(key))) throw integrity('A page repeated records that were already loaded.');
     keys.forEach(key => c.seenKeys.add(key));
     if (used) c.seenCursors.add(used);
-    c.revision = data.revision; c.status = 'ready'; c.reason = null; c.pages++;
+    c.revision = data.revision; c.status = 'ready'; c.pages++;
     c.items = c.items.concat(rows);
     c.hasMore = page.has_more; c.cursor = page.next_cursor; c.exhausted = page.window_exhausted === true;
     if (!used) c.first = data;
@@ -234,11 +234,11 @@ function pubFindCard(item) {
     ${pubAttributes(item.attributes)}</article>`;
 }
 
-function pubUnavailableHtml(status, reason, retryLabel) {
+function pubUnavailableHtml(status) {
   if (status === 'not_initialized') return `<div class="empty pub-state" data-pub-state="not_initialized" role="status"><strong>Nothing has been added to Context yet.</strong>
-    <button type="button" class="bt pub-retry">${esc(retryLabel)}</button></div>`;
+    <button type="button" class="bt pub-retry">Retry</button></div>`;
   return `<div class="empty bad pub-state" data-pub-state="unavailable" role="alert"><strong>${PUB_COPY.loadFailed}</strong>
-    <button type="button" class="bt pub-retry">${esc(retryLabel)}</button></div>`;
+    <button type="button" class="bt pub-retry">Retry</button></div>`;
 }
 // An integrity error means the Context moved under the reader (or a page did not fit); a transient one is simply retried.
 // A failed refresh also offers a staged reload (never a continuation of the pages it was replacing).
@@ -267,7 +267,7 @@ function pubMountHome(host, scope, nav) {
     const crumbs = `<div class="crumbs"><span class="cur">${esc(nav.homeLabel)}</span></div>`;
     let body;
     if (collection.status === 'idle') body = collection.error ? pubErrorHtml(collection.error) : '<p class="empty pad" role="status">Loading…</p>';
-    else if (collection.status !== 'ready') body = pubUnavailableHtml(collection.status, collection.reason, 'Retry');
+    else if (collection.status !== 'ready') body = pubUnavailableHtml(collection.status);
     else {
       const first = collection.first || collection.last, totals = first.totals;
       body = `<div class="th"><h2>Shared Context</h2></div>
@@ -305,7 +305,7 @@ function pubMountSearch(host, scope, query, nav) {
     if (!live()) return;
     let body;
     if (collection.status === 'idle') body = collection.error ? pubErrorHtml(collection.error) : '<p class="empty pad" role="status">Searching…</p>';
-    else if (collection.status !== 'ready') body = pubUnavailableHtml(collection.status, collection.reason, 'Retry');
+    else if (collection.status !== 'ready') body = pubUnavailableHtml(collection.status);
     else body = `<div class="cards">${collection.items.map(pubFindCard).join('') ||
       '<div class="empty pub-state" data-pub-state="no-results">No results.</div>'}</div>
       ${pubContinues(collection) ? `<button type="button" class="bt pub-more">${PUB_COPY.loadMore}</button>` : ''}
@@ -352,7 +352,7 @@ function pubMountGraph(host, scope, nav, {storageKey, caption}) {
     }
     if (collection.status !== 'ready') {
       ctxClearGraph(); graphHost.replaceChildren(); graphSignature = null; refresh.hidden = true;
-      status.innerHTML = pubUnavailableHtml(collection.status, collection.reason, 'Retry');
+      status.innerHTML = pubUnavailableHtml(collection.status);
       status.querySelector('.pub-retry').onclick = reload;
       return;
     }
@@ -363,7 +363,7 @@ function pubMountGraph(host, scope, nav, {storageKey, caption}) {
       status.dataset.pubState = 'empty'; return;
     }
     delete status.dataset.pubState;
-    const model = contextPublishedGraphModel(collection.items, totals);
+    const model = contextPublishedGraphModel(collection.items);
     const truncatedNodes = collection.items.filter(node => node.relationships_truncated).length;
     model.countLabel = (objects, connections) => `${objects} item${objects === 1 ? '' : 's'} · ${connections} connection${connections === 1 ? '' : 's'}`;
     status.textContent = collection.hasMore || model.loadedNodes < totals.nodes ? `${model.loadedNodes} of ${totals.nodes} items shown · ${PUB_COPY.more}` : `${totals.nodes} item${totals.nodes === 1 ? '' : 's'}`;
@@ -485,7 +485,7 @@ function pubExpandHtml(view) {
   if (view.changedPublication) return `<div class="sec pub-neighbourhood"><div class="sh">Connected</div><div class="bad pub-error" data-pub-error="publication-changed" role="alert">
     ${PUB_COPY.changed} <button type="button" class="bt pub-reload">Reload</button></div></div>`;
   if (expand.status === 'idle') return '<div class="sec pub-neighbourhood"><div class="sh">Connected</div><p class="empty" role="status">Loading…</p></div>';
-  if (expand.status !== 'ready') return `<div class="sec pub-neighbourhood"><div class="sh">Connected</div>${pubUnavailableHtml(expand.status, expand.reason, 'Retry')}</div>`;
+  if (expand.status !== 'ready') return `<div class="sec pub-neighbourhood"><div class="sh">Connected</div>${pubUnavailableHtml(expand.status)}</div>`;
   return `<div class="sec pub-neighbourhood"><div class="sh">Connected</div>
     ${expand.items.length ? `<div class="cards">${expand.items.map(edge => pubEdgeLine(edge, view.ref)).join('')}</div>` : '<div class="empty">No relationships.</div>'}
     ${expand.hasMore && !expand.error ? `<button type="button" class="bt pub-expand-more">${PUB_COPY.loadMore}</button>` : ''}
@@ -555,7 +555,7 @@ function pubMountObject(host, scope, ref, nav) {
     on('.pub-text-restart', () => reload());
   };
   const history_ = () => ({items: history.items, total: history.total ?? history.items.length, hasMore: history.hasMore, error: history.error});
-  const expand_ = () => ({status: expand.status, reason: expand.reason, items: expand.items, total: expand.total ?? expand.items.length, hasMore: expand.hasMore, error: expand.error});
+  const expand_ = () => ({status: expand.status, items: expand.items, total: expand.total ?? expand.items.length, hasMore: expand.hasMore, error: expand.error});
   // Every continuation is bound to the load generation it started in: a reload (or a new load) makes its result a no-op.
   const generationLive = () => { const g = loadGeneration; return () => live() && g === loadGeneration; };
   async function run(collection, repaint) {
@@ -598,7 +598,7 @@ function pubMountObject(host, scope, ref, nav) {
   }
   function showUnavailable(data) {
     view.object = null; host._pubHtml = null;
-    host.innerHTML = `<section class="pub-view">${pubUnavailableHtml(data.status, data.reason, 'Retry')}</section>`;
+    host.innerHTML = `<section class="pub-view">${pubUnavailableHtml(data.status)}</section>`;
     host.querySelector('.pub-retry').onclick = start;
   }
   // First load of this identity (mount or an explicit new load): nothing is shown yet, so Loading is correct.

@@ -94,13 +94,7 @@ class RecordedConversations(found_module.FoundConversations):
     Everything else is the finder's own: its homes, its reading of one file's head and tail once per change, and its rule
     that only a conversation started in the folder or below it counts."""
 
-    def _codex_files(self, home) -> list:
-        """Every rollout file of that Codex home, in every day folder, oldest first."""
-        found = []
-        for day in _codex_day_folders(Path(home.path) / found_module.CODEX_SESSIONS):
-            found.extend(path for path in found_module._jsonl_files(day)
-                         if path.name.startswith(found_module.ROLLOUT_PREFIX))
-        return found
+    _codex_folders = staticmethod(found_module.day_folders)
 
 
 class Recorder:
@@ -444,15 +438,6 @@ def _reply(state: _Recorded, made_with: dict, stamp, reply_id: str | None = None
 
 
 # -- small helpers ------------------------------------------------------------------------------------------------------
-
-def _codex_day_folders(sessions) -> list:
-    """Every Codex day folder ``sessions/YYYY/MM/DD``, oldest first: the finder's window leaves older ones out."""
-    found = []
-    for year in found_module._numbered(sessions):
-        for month in found_module._numbered(year):
-            found.extend(found_module._numbered(month))
-    return found
-
 
 def _stamp(path) -> tuple | None:
     """The size, modification time and file number of one transcript right now; no content is read."""

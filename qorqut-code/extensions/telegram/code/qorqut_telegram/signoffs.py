@@ -37,7 +37,6 @@ THUMBS = (UP, DOWN)
 REFRESH_SECONDS = 24 * 3600
 REACTION_FEEDBACK = "Owner reacted 👎 in Telegram"
 BUTTON_FEEDBACK = "Owner rejected in Telegram"
-MAX_NOTES = 8000
 SUMMARY_LINES = 20
 TEXT_BUDGET = 3800
 PREVIEW_BUDGET = 1600
@@ -168,7 +167,6 @@ class SignoffBridge:
         self.bridge = bridge
         self._fingerprint = None
         self._swept_at = None
-        bridge.signoff_bridge = self
         bridge.admit_hooks["signoff"] = self.admit
         bridge.sent_hooks["signoff"] = self.sent
         bridge.steps.append(self.run)
@@ -211,13 +209,13 @@ class SignoffBridge:
 
     # ----- rendering ------------------------------------------------------------------------------------------
 
-    def _field_lines(self, mapping, budget, limit=10):
+    def _field_lines(self, mapping, budget):
         lines = []
-        for name, value in list(mapping.items())[:limit]:
+        for name, value in list(mapping.items())[:10]:
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False, sort_keys=True)
             lines.append(f"  {name}: {budget.clip(value, 240)}")
-        if len(mapping) > limit:
+        if len(mapping) > 10:
             budget.truncated = True
         return lines
 
@@ -229,7 +227,7 @@ class SignoffBridge:
             budget.truncated = True
         return [f"  {line[0]} {budget.clip(line[1:], 240)}" for line in marked[:limit]]
 
-    def _action_lines(self, dto, budget, share):
+    def _action_lines(self, dto, budget):
         preview = dto["preview"]
         lines = []
         if preview.get("not_before"):
@@ -296,7 +294,7 @@ class SignoffBridge:
         """
         for attempt in (PREVIEW_BUDGET, 800, 300, 0):
             budget = Budget()
-            body = self._input_lines(dto, budget) if dto["category"] == "input_request" else self._action_lines(dto, budget, attempt)
+            body = self._input_lines(dto, budget) if dto["category"] == "input_request" else self._action_lines(dto, budget)
             body = self._fit(body, attempt, budget)
             facts = [] if dto["category"] == "input_request" else self._fit(self._fact_lines(dto, budget), FACTS_BUDGET, budget)
             buttons = form in CARD_FORMS and not budget.truncated
@@ -416,7 +414,7 @@ class SignoffBridge:
                 if self._needs_post(uow, signoff_id, delivery, item):
                     changed = self._create_post(uow, ctx, delivery, item, state, now) or changed
             changed = self._send_failures(uow, now) or changed
-            changed = self._status_notices(uow, ctx, state, now) or changed
+            changed = self._status_notices(uow, state, now) or changed
             changed = self._release_held(uow, now) or changed
             changed = self.release_predecessors(uow, now) or changed
         self._fingerprint = fingerprint if fingerprint is not None else self._fingerprint
@@ -498,7 +496,7 @@ class SignoffBridge:
                                           (post["notification_id"],)).fetchone()
         return bool(delivery and delivery["owner_id"] != owner and delivery["dismissed_at"] is None
                     and post["signoff_id"] in json.loads(delivery["signoff_ids_json"])
-                    and binding(row) == (post["proposal_revision"], post["payload_hash"], post["expected_status_revision"]))
+                    and binding(row) == post_binding(post))
 
     def _needs_post(self, uow, signoff_id, delivery, item):
         if uow.connection.execute("SELECT 1 FROM telegram_signoff_posts WHERE signoff_id=? AND state IN ('queued','active') "
@@ -601,8 +599,7 @@ class SignoffBridge:
         if post["input_form"] == "status":
             return None
         row = self.signoff(uow, post["signoff_id"])
-        if row is None or row["state"] != "pending" or row["superseded_by_id"] or binding(row) != (
-                post["proposal_revision"], post["payload_hash"], post["expected_status_revision"]):
+        if row is None or row["state"] != "pending" or row["superseded_by_id"] or binding(row) != post_binding(post):
             self.retire(uow, post, "resolved", self.bridge.now(), cleanup=False, cancel_send=False)
             return "cancelled", "post_stale", "The Signoff changed before its post was sent"
         return None
@@ -628,7 +625,7 @@ class SignoffBridge:
                 changed = True
         return changed
 
-    def _status_notices(self, uow, ctx, state, now):
+    def _status_notices(self, uow, state, now):
         """A separate, non-actionable notice when a Signoff posted here became outdated, failed, or ended not confirmed.
 
         Approval counts as resolved; this only reports that it was not carried out, or not surely. Nothing is retried and
@@ -697,7 +694,7 @@ class SignoffBridge:
             return ignored("ambiguous_reaction")
         row = self.signoff(uow, post["signoff_id"])
         if (post["state"] != "active" or row is None or row["state"] != "pending" or row["superseded_by_id"]
-                or binding(row) != (post["proposal_revision"], post["payload_hash"], post["expected_status_revision"])):
+                or binding(row) != post_binding(post)):
             self._notice(uow, item["update_id"], "stale", self._stale_text(uow, row, "Your reaction decided nothing"))
             return ignored("stale_post")
         if post["decision_json"] is not None:
@@ -799,7 +796,7 @@ class SignoffBridge:
             return ignored("unknown_signoff")
         live = (post["state"] == "active" and row["state"] == "pending" and not row["superseded_by_id"]
                 and post["decision_json"] is None
-                and binding(row) == (post["proposal_revision"], post["payload_hash"], post["expected_status_revision"]))
+                and binding(row) == post_binding(post))
         if live and row["category"] == "input_request" and self.answers_alone(row, text):
             intent = {"kind": "reply", "decision": "respond", "message_id": message["id"], "update_id": update_id, "at": now,
                       "state": "pending", "attempts": 0, "binding": item["binding"]}
@@ -1056,7 +1053,7 @@ class SignoffBridge:
             intent = dict(current["decision_json"])
             row = self.signoff(uow, post["signoff_id"])
             reply = store.message(uow, intent["message_id"]) if intent.get("message_id") else None
-            intent.update(state="done" if outcome == "done" else outcome, code=code, finished_at=now)
+            intent.update(state=outcome, code=code, finished_at=now)
             note_id = None
             if outcome == "stale" and reply is not None and row is not None:
                 # A stale post cannot decide, but the owner's words are still recorded as a comment.

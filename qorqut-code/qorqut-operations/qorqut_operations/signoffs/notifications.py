@@ -5,6 +5,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
+from qorqut_operations.local_time import utc_text as stamp
 from qorqut_operations.storage.repositories import decode_row
 from .inputs import acknowledges, browser_action
 from .ports import ABSENT
@@ -22,10 +23,6 @@ ACTIVE_OWNERS_SQL = """SELECT DISTINCT p.id FROM principals p
 
 def instant(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
-
-
-def stamp(value):
-    return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
 def snoozed(attention, now):

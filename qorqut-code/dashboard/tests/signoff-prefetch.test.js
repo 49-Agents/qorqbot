@@ -292,7 +292,7 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Report r3');
     await page.waitForFunction(()=>rig.log.some(r=>r.path==='/root/signoffs/r3' && r.status===304));
 
-    // Deciding r3 opens r2, the most recent one older than it, automatically. Count from before the click so an extra read cannot escape.
+    // Deciding r3 opens r2, the most recent one older than it. Count from before the click so an extra read cannot escape.
     await hold(page,/^\/root\/signoffs\/r2$/);
     const from=await mark(page);
     await page.click(respond);
@@ -573,7 +573,7 @@ browserTest('queue cancellation leaves the shared first read to the opened card 
   assert.deepEqual(opened.wire,detailRequests(['r1']));
   assert.deepEqual(opened.cached,['r1']);
   assert.deepEqual(after.view,opened.view);
-  // Nothing is older than r1, so the card's own next report is the newest one, r5, and not the r2 that the closed list had queued.
+  // Nothing older than r1 is left, so the newest report is the one that opens next.
   assert.deepEqual(after.wire,detailRequests(['r1','r5']));
   assert.deepEqual(after.cached,['r1','r5']);
   assert.equal(await page.locator(respond).isVisible(),true);

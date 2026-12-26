@@ -328,7 +328,7 @@ class Setup:
                 if self.pairing is pair:
                     self._end_pairing(EXPIRED)
             return
-        offset, waiting = 0, 0.0
+        offset = 0
         while not self.stopping.is_set() and not pair["stop"].is_set():
             if self.clock() >= pair["expires_at"]:
                 with self.lock:
@@ -339,8 +339,7 @@ class Setup:
                 updates = client.get_updates(offset, POLL_TIMEOUT_SECONDS, allowed_updates=("message",))
             except Exception:  # noqa: BLE001 - a failed long poll is retried until the code runs out
                 LOG.info("Telegram pairing could not poll; it is retried")
-                waiting = RETRY_SECONDS
-                if self.stopping.wait(waiting):
+                if self.stopping.wait(RETRY_SECONDS):
                     return
                 continue
             if self.clock() >= pair["expires_at"] or pair["stop"].is_set():

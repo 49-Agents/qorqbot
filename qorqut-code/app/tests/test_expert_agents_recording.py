@@ -204,6 +204,17 @@ class Captured(Fixture):
         recorder.step()
         self.assertEqual((self.lineage("claude", BAD_CONV) / "payload.raw").read_bytes(), bad.read_bytes())
 
+    def test_a_conversation_first_seen_without_a_message_is_kept_once_it_has_one(self):
+        account, route, typed, answer = claude_records(self.root, CLAUDE_CONV)
+        source = claude_file(self.claude, self.root, CLAUDE_CONV, [account, route])
+        recorder = self.recorder()
+        recorder.step()
+        self.assertFalse(self.lineage("claude", CLAUDE_CONV).exists())
+        append(source, typed)
+        append(source, answer)
+        recorder.step()
+        self.assertEqual((self.lineage("claude", CLAUDE_CONV) / "payload.raw").read_bytes(), source.read_bytes())
+
     def test_an_unchanged_conversation_is_not_read(self):
         claude_file(self.claude, self.root, CLAUDE_CONV, claude_records(self.root, CLAUDE_CONV))
         Counted.calls = []

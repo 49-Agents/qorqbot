@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut_context.claude_runner import ClaudeRunner, runner_for
 from qorqut_context.runner import AppServerRunner, RunnerConfig, RunnerError
@@ -91,6 +92,12 @@ class ClaudeRunnerTests(unittest.TestCase):
                           usage[-1].total_tokens, usage[-1].cost_usd), (100, 90, 5, 105, 0.01))
         log = (root / "run" / "protocol.jsonl").read_text()
         self.assertIn('"tool_call"', log)
+
+    def test_a_cli_that_already_exited_keeps_its_result(self):
+        """macOS refuses the clean-up signal for a process that has exited but is not reaped."""
+        run, _, _ = self.run_fixture(tools=Tools())
+        with mock.patch("qorqut_system.processes.terminate_process_group", side_effect=PermissionError):
+            self.assertEqual(run().status, "completed")
 
     def test_usage_reaches_the_call_receipt_as_native_evidence(self):
         _, root, _ = self.run_fixture(tools=Tools(), schema={"type": "object"})

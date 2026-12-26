@@ -36,6 +36,7 @@ from qorqut.service.changes import ChangeFeed
 from qorqut.storage import full_recovery, installation_parts, recovery, start_check
 from qorqut.storage.full_recovery import FullRecoveryStore, ResticBinary
 from qorqut.storage.installation_parts import omissions_message
+from qorqut.storage.recovery_admin import stored_generations
 from qorqut.storage.versioning import NightlyMaintenance
 from qorqut.transport.auth import Authentication
 from qorqut.transport.expert_mcp import ExpertSessionCaller
@@ -535,6 +536,22 @@ class Capture(Case):
                     self.assertIn(name, error.message)
                 finally:
                     path.chmod(mode)
+
+    @OWNER_ONLY
+    def test_a_project_folder_that_cannot_be_read_is_refused(self):
+        write(self.paths.operations, "projects/alpha/reports/closed/plan.txt", b"made-up plan\n")
+        closed = self.paths.operations / "projects/alpha/reports/closed"
+        self.addCleanup(shutil.rmtree, closed.parent)
+        self.addCleanup(closed.chmod, 0o700)
+        for number, mode in ((19, 0), (20, 0o300)):
+            with self.subTest(oct(mode)):
+                closed.chmod(mode)
+                with self.assertRaises(DomainError) as raised:
+                    self.create(number)
+                self.assertEqual(raised.exception.code, "backup_incomplete")
+                self.assertEqual(raised.exception.details["parts"], (installation_parts.owner_name("documents"),))
+                self.assertEqual(raised.exception.details["path"], "projects/alpha/reports/closed")
+                self.assertFalse((self.box / "backups" / uid(number)).exists())
 
     def test_every_saved_part_that_changes_between_the_two_looks_is_refused_and_named(self):
         def append(name):
@@ -1879,7 +1896,82 @@ class LocalTransport:
         shutil.copytree(self.held, raw, dirs_exist_ok=True)
 
 
+class ResticProcess:
+    """Stands in for the restic program itself: ``subprocess.run`` of its commands, on a machine five hours behind UTC."""
+
+    def __init__(self):
+        self.stored, self.files, self.unreadable, self.taken = {}, {}, False, 0
+
+    def __call__(self, command, *, env, **_):
+        words = command[1:] if command[1] == "version" else command[5:]
+        output, code = getattr(self, words[words[0] == "--json"])(words[1:], env), 0
+        if isinstance(output, int):
+            output, code = "", output
+        return subprocess.CompletedProcess(command, code, stdout=output, stderr="")
+
+    def version(self, words, env):
+        return f"restic {full_recovery.RESTIC_VERSION} stand-in"
+
+    def check(self, words, env):
+        return ""
+
+    def snapshots(self, words, env):
+        wanted = [set(words[place + 1].split(",")) for place, word in enumerate(words) if word == "--tag"]
+        return json.dumps([row for row in self.stored.values() if any(tags <= set(row["tags"]) for tags in wanted)])
+
+    def backup(self, words, env):
+        """restic reads ``--time`` in the machine's own zone, and a file it cannot read still leaves a snapshot: exit code 3."""
+        self.taken += 1
+        zone = "+00:00" if env.get("TZ") == "UTC" else "-05:00"
+        self.stored[f"{self.taken:08x}"] = {
+            "short_id": f"{self.taken:08x}", "time": words[words.index("--time") + 1].replace(" ", "T") + zone,
+            "tags": [words[place + 1] for place, word in enumerate(words) if word == "--tag"], "paths": []}
+        self.files.update({str(path): path.read_text() for word in words for path in Path(word).glob("generation.json")
+                           if word.startswith("/")})
+        return 3 if self.unreadable else ""
+
+    def forget(self, words, env):
+        if not words[0].startswith("--"):
+            del self.stored[words[0]]
+        return ""
+
+    def dump(self, words, env):
+        return self.files[words[1]]
+
+
 class Full(Case):
+    def restic(self, store):
+        """``store`` with the real restic commands, which ``ResticProcess`` answers."""
+        process = ResticProcess()
+        store.restic = full_recovery._Restic(store.binary, store.repository, store.password_file, timeout_seconds=60,
+                                             installation_tag="installation", earlier_tag="earlier")
+        write(store.repository, "config", b"stand-in")
+        self.addCleanup(remove, store.repository)
+        patch = mock.patch.object(full_recovery, "subprocess", SimpleNamespace(**{**vars(subprocess), "run": process}))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return process
+
+    def test_a_snapshot_without_the_files_restic_could_not_read_never_becomes_a_complete_backup(self):
+        store = self.full()
+        process = self.restic(store)
+        process.unreadable = True
+        for attempt in ("first", "again"):
+            with self.subTest(attempt):
+                with self.assertRaises(DomainError):
+                    self.backup(store, 52)
+                self.assertEqual(self.row(52)["state"], "failed")
+                self.assertEqual(stored_generations(store), [])
+        process.unreadable = False
+        self.assertIs(self.backup(store, 52)["complete"], True)
+        self.assertEqual([row["generation_id"] for row in stored_generations(store)], [uid(52)])
+
+    def test_the_time_of_a_full_backup_does_not_move_with_the_zone_of_the_machine(self):
+        store = self.full()
+        self.restic(store)
+        store.clock = lambda: "2026-11-01T12:00:00Z"
+        self.assertEqual(self.backup(store, 53)["created_at"], "2026-11-01T12:00:00+00:00")
+
     def full(self):
         password = write(self.box, "password", b"fixture\n")
         password.chmod(0o600)
@@ -1890,7 +1982,7 @@ class Full(Case):
                                   password_file=password, authority_staging=self.box / "staging",
                                   restic=ResticBinary(binary, hashlib.sha256(binary.read_bytes()).hexdigest()),
                                   initialize_repository=True)
-        store.restic = LocalTransport(self.box / "held")
+        store.binary, store.restic = store.restic.binary, LocalTransport(self.box / "held")
         return store
 
     def test_a_full_backup_holds_every_part_and_the_project_code_is_not_left_out(self):

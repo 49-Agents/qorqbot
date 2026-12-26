@@ -79,7 +79,7 @@ function agfocusSurfacesMount(p, host) {
   const applyActive = () => {
     for (const chip of host.querySelectorAll('[data-focus-surface]')) chip.setAttribute('aria-pressed', String(strip.active.kind === chip.dataset.focusSurface));
   };
-  strip.setActive = (kind, id = null) => { strip.active = { kind, id }; applyActive(); };
+  strip.setActive = kind => { strip.active = { kind }; applyActive(); };
   strip.chip = kind => host.querySelector(`[data-focus-surface="${kind}"]`);
   strip.refresh = () => { if (strip.discovery === 'failed') discover(true); };
   strip.paint = paintLaunchers;

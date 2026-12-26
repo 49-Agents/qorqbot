@@ -13,7 +13,6 @@ const agentRuntime = (() => {
   const STARTING_REASONS = new Set(['binding_not_ready', 'capture_not_ready', 'registering']);
   const ACTIVITY_MAX = 160;
   const SUMMARY_MAX = 600;
-  const INPUT_MAX = 20000;            // what the server sends of a tool input at most; a card never shows less than all of it
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const clip = (value, max) => { const text = String(value ?? '').replace(/\s+/g, ' ').trim(); return text.length > max ? text.slice(0, max - 1) + '…' : text; };
 

@@ -113,15 +113,15 @@ class Calls:
 
 
 class Snapshot(unittest.TestCase):
-    def sections(self, calls, *, projects=PROJECTS, now=NOW):
-        return dict(snapshot.render(calls, projects, now))
+    def sections(self, calls, *, projects=PROJECTS):
+        return dict(snapshot.render(calls, projects))
 
     # -- section order and absence -------------------------------------------------------------------------------------
 
     def test_the_two_sections_come_in_order_with_their_titles(self):
         calls = Calls([page(signoff("s1", "2026-12-10T08:00:00Z"))],
                       {"alpha": timeline("alpha"), "beta": timeline("beta")})
-        self.assertEqual([title for title, _ in snapshot.render(calls, PROJECTS, NOW)],
+        self.assertEqual([title for title, _ in snapshot.render(calls, PROJECTS)],
                          ["Waiting on you", "Decisions that hold now"])
 
     def test_a_failed_signoff_read_leaves_the_section_out(self):

@@ -515,9 +515,7 @@ class AppServerRunner:
             if any(item.get("tools") or item.get("resources") or item.get("resourceTemplates") or
                    item.get("runtimeStatus") not in (None, "disabled", "notStarted") for item in mcp_state):
                 raise RunnerError("Unrelated MCP capabilities remain available in the model thread")
-            identity(thread_id=thread_id, cli_version=response["thread"]["cliVersion"],
-                     model_provider=response["modelProvider"], instruction_sources=instruction_sources,
-                     requested_service_tier=config.service_tier, observed_service_tier=response.get("serviceTier"),
+            identity(instruction_sources=instruction_sources,
                      verified_feature_state={name: feature_state[name]["enabled"] for name in expected},
                      mcp_inventory_count=len(mcp_state), mcp_tool_count=0)
             response = request("turn/start", {"threadId": thread_id, "model": config.model,
@@ -546,7 +544,7 @@ class AppServerRunner:
             stopped.set()
             try:
                 _processes.terminate_process_group(process.pid)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):   # macOS refuses to signal a group that exited but is not reaped
                 pass
             try:
                 process.wait(timeout=5)

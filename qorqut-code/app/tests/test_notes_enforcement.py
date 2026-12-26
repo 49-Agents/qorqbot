@@ -10,6 +10,7 @@ import json
 import os
 from datetime import timedelta
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -463,7 +464,7 @@ class FlarePostTests(unittest.TestCase):
                        "project_folder": "projects/alpha", "paths": ["notes/new.md"]}
 
     def test_a_failed_post_never_raises_and_never_slows_the_hook(self):
-        with mock.patch.object(hook.subprocess, 'Popen', side_effect=OSError('down')):
+        with mock.patch.object(subprocess, 'Popen', side_effect=OSError('down')):
             hook.notes_flare(self.registration, 'codex', [self.report])
         hook.notes_flare_main(self.registration, json.dumps(self.report), post=mock.Mock(side_effect=OSError('down')))
 
@@ -491,14 +492,16 @@ class FlarePostTests(unittest.TestCase):
         registration = json.loads(self.registration.read_text())
         registration['service_url'] = f'http://127.0.0.1:{server.server_port}/mcp'
         self.registration.write_text(json.dumps(registration))
-        original_popen, children = hook.subprocess.Popen, []
+        original_popen, children = subprocess.Popen, []
         def spawn(*args, **kwargs):
             child = original_popen(*args, **kwargs)
             children.append(child)
             return child
-        with mock.patch.object(hook.subprocess, 'Popen', side_effect=spawn) as popen:
+        with mock.patch.object(subprocess, 'Popen', side_effect=spawn) as popen:
             hook.notes_flare(self.registration, 'codex', [self.report])
-        self.assertIs(popen.call_args.kwargs['stdout'], hook.subprocess.DEVNULL)
+        self.assertIs(popen.call_args.kwargs['stdout'], subprocess.DEVNULL)
+        if hook.sys.platform != 'win32':     # a client that ends the hook's own session does not end the reporter
+            self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertTrue(received.wait(3))
         self.assertFalse(release.is_set())
         self.assertEqual(messages, [('/api/agent/attention-hook', self.report)])

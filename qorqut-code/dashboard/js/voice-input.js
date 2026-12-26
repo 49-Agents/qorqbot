@@ -201,6 +201,8 @@ const voiceInput = (() => {
         say(window.isSecureContext ? 'This browser cannot record audio.' : 'Voice input needs this page opened on this computer or over https.');
         return;
       }
+      // Turning the button off while the microphone starts drops its focus, and Escape is only heard from inside the composer.
+      const focused = document.activeElement === button;
       state = 'working'; paint();
       try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
       catch (failure) { state = 'idle'; paint(); say(voiceInputModel.microphoneProblem(failure)); return; }
@@ -217,6 +219,7 @@ const voiceInput = (() => {
       startWave();
       timer = setTimeout(() => stop(), voiceInputModel.MAX_SECONDS * 1000);
       state = 'recording'; paint();
+      if (focused && document.activeElement === document.body) button.focus({preventScroll: true});
     }
     function stop(discard = false) {
       if (state !== 'recording' || !recorder) return;

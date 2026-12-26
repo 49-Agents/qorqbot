@@ -62,10 +62,6 @@ _NO_SESSION = frozenset({REASON_NO_MARKER, REASON_PROCESS_GONE, REASON_SESSION_E
 LAUNCH_COMMANDS = ("claude",)
 
 
-def launch_commands(profile) -> list[str]:
-    return list(LAUNCH_COMMANDS)
-
-
 def _compaction_waiting(runtime, uow, agent_id: str) -> dict | None:
     """The exact context or owner compaction Chat presents as active, excluding attempts that only left a block."""
     handoff = getattr(runtime, "compaction_handoff", None)
@@ -364,7 +360,7 @@ class NativeChat:
                 "conversation_id": observation.conversation_id if live else None,
                 "transport": observation.transport if live else None, "binding": binding, "detail": detail,
                 "selection": chosen.public(terminal=True) if chosen is not None else None, "candidate": candidate,
-                "launch_commands": launch_commands(profile), "execution": mode.TERMINAL}
+                "launch_commands": list(LAUNCH_COMMANDS), "execution": mode.TERMINAL}
 
     def _codex_in_terminal(self, profile: dict) -> bool:
         """Whether a start of this agent would be refused because it runs on Codex. The owner's choice in Settings decides, read

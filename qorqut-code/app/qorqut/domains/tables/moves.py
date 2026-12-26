@@ -36,7 +36,6 @@ SELECTION = {"source_project_id": {**UUID, "description": instruction_text("move
              "destination_project_id": {**UUID, "description": instruction_text("moves-the-active-destination-project-never-inferred")},
              "table_ids": {"type": "array", "items": UUID, "minItems": 1, "maxItems": MAXIMUM_TABLES, "uniqueItems": True,
                            "description": instruction_text("moves-tables-to-move-with-their-rows-history")}}
-REQUIRED = ("source_project_id", "destination_project_id", "table_ids")
 
 
 def move_namespace(ctx, args):
@@ -56,6 +55,7 @@ class TableMoves:
     table was imported from moves with the table."""
 
     PREVIEW, MOVE, KEY, NOUN, COUNTS, VISIBILITY = PREVIEW, MOVE, "table_ids", "tables", COUNTS, VISIBILITY
+    TITLE = "Move tables to project"
     SOURCE_OPERATIONS, DESTINATION_OPERATIONS = ("tables_get", "tables_update"), ("tables_create", "tables_update")
     SELECTION, DESCRIPTIONS = SELECTION, ("moves-owner-and-configured-ordubashy-read-exactly-what-moving-tables",
                                           "moves-owner-and-configured-ordubashy-move-the-previewed-tables")
@@ -122,13 +122,13 @@ class TableMoves:
         counts = {name: inspection.counts.get(name, 0) for name in self.COUNTS}
         return {"preview": {
             "token": inspection.fingerprint(selected.principal_id),
-            "source": {"project_id": source, "name": uow.repository("projects").get(source)["name"]},
-            "destination": self.project(target), self.NOUN: self.listed(inspection), "counts": counts,
+            "source": {"project_id": source, "name": uow.repository("projects").get(source)["name"] if source else "Global"},
+            "destination": self.project(target), **self.listed(inspection), "counts": counts,
             "visibility": {"summary": self.VISIBILITY}, "blockers": inspection.blockers, "can_move": inspection.can_move}}
 
     @staticmethod
     def listed(inspection):
-        return inspection.tables
+        return {"tables": inspection.tables}
 
     # -- the move --------------------------------------------------------------------------------------------------
 
@@ -139,9 +139,10 @@ class TableMoves:
         if not inspection.can_move:
             raise DomainError("move_blocked", "The move is blocked", details={"blockers": inspection.blockers})
         source = args["source_project_id"]
-        builder = PlanBuilder(selected, self.MOVE, args, f"Move {self.NOUN} to project", namespace=namespace(source), clock=self.clock)
+        builder = PlanBuilder(selected, self.MOVE, args, self.TITLE, namespace=namespace(source), clock=self.clock)
         builder.expect(ref("projects", target["id"], None), target)
-        builder.expect(ref("projects", source, None), uow.repository("projects").get(source))
+        if source is not None:
+            builder.expect(ref("projects", source, None), uow.repository("projects").get(source))
         self.expect(builder, inspection, source, uow)
         return builder.build()
 

@@ -61,7 +61,3 @@ def availability(*, refresh=False, which=find_tmux, run=subprocess.run, clock=ti
     with _lock:
         _cached = (now, result)
     return dict(result)
-
-
-def available() -> bool:
-    return availability()["available"]

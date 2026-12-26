@@ -104,7 +104,7 @@ function agentWorkMount(p, embed = null) {
         }
         found.set(scope, rows);
         agentWorkSnapshot.tasks.set(scope, rows);
-        if (!background) paintBody();
+        if (!background) paintSoon();
       } catch (_) {
         if (!live() || generation !== s.generation) return;
         // A quiet re-read that fails keeps the rows already shown for that scope.
@@ -125,7 +125,7 @@ function agentWorkMount(p, embed = null) {
         if (!live() || generation !== s.generation) return;
         found.set(scope, (data?.routines || []).filter(routine => scope ? routine.scope !== 'global' : routine.scope === 'global'));
         agentWorkSnapshot.routines.set(scope, found.get(scope));
-        if (!background) paintBody();
+        if (!background) paintSoon();
       } catch (_) {
         // A routines read that fails is silent: the group is simply missing, or stays as it was on a quiet re-read.
         if (background && live() && generation === s.generation && s.routines.has(scope)) found.set(scope, s.routines.get(scope));
@@ -242,6 +242,9 @@ function agentWorkMount(p, embed = null) {
   }
 
   // ---- painting
+  // Answers that arrive together share one paint.
+  let frame = 0, painted = null;
+  const paintSoon = () => { frame ||= requestAnimationFrame(() => { frame = 0; paintBody(); }); };
   function paintBody() {
     if (!live()) return;
     const scroll = body.scrollTop;
@@ -273,7 +276,8 @@ function agentWorkMount(p, embed = null) {
       if (rows.length || routines.length) html += parkedGroup(parked);
       html += routinesGroup(routines);
     }
-    body.innerHTML = html;
+    if (html === painted) return;
+    body.innerHTML = painted = html;
     body.scrollTop = scroll;
     if (focus) {
       const again = [...body.querySelectorAll(`[${focus[0]}]`)].find(node => node.getAttribute(focus[0]) === focus[1]);

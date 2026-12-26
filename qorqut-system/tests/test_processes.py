@@ -461,16 +461,33 @@ class OpenFileTable(Started):
         self.assertEqual(len(found), 1)
         self.assertEqual((found[0].device, found[0].inode), (os.stat(root / "held").st_dev, os.stat(root / "held").st_ino))
 
-    def test_a_file_opened_for_writing_is_told_from_one_that_is_only_read(self):
+    def test_the_flags_tell_a_file_opened_for_writing_from_one_opened_for_reading(self):
         root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, root)
-        mac = sys.platform == "darwin"          # it shows no descriptor table, so nothing is found there
-        for mode, writes in (("w", True), ("r", False), ("a", True), ("r+", True)):
-            with self.subTest(mode), (root / "held").open(mode) as held:
-                self.assertIs(processes.opened_for_writing(os.getpid(), str(held.fileno())), writes and not mac)
-        if not mac:
-            with self.assertRaises(OSError):
-                processes.opened_for_writing(os.getpid(), "1000000")
+        with (root / "held").open("w") as written, (root / "held").open("rb") as read:
+            if sys.platform == "darwin":
+                with self.assertRaises(OSError):        # macOS shows no such table
+                    processes.open_flags(os.getpid(), str(written.fileno()))
+                return
+            self.assertEqual(processes.open_flags(os.getpid(), str(written.fileno())) & os.O_ACCMODE, os.O_WRONLY)
+            self.assertEqual(processes.open_flags(os.getpid(), str(read.fileno())) & os.O_ACCMODE, os.O_RDONLY)
+            closed = str(read.fileno())
+        with self.assertRaises(OSError):
+            processes.open_flags(os.getpid(), closed)
+
+    def test_the_flags_are_the_octal_number_of_the_kernels_own_table(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        table = root / "proc/42/fdinfo"
+        table.mkdir(parents=True)
+        (table / "3").write_text("pos:\t0\nflags:\t0102002\nmnt_id:\t29\n")
+        (table / "4").write_text("pos:\t0\n")
+        with mock.patch.object(processes_unix, "darwin", return_value=False), \
+                mock.patch.object(processes_unix, "Path", lambda value: root / str(value).lstrip("/")):
+            self.assertEqual(processes_unix.open_flags(42, "3"), 0o102002)
+            for missing in ("4", "5"):
+                with self.subTest(missing), self.assertRaises(OSError):
+                    processes_unix.open_flags(42, missing)
 
 
 

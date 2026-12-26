@@ -19,11 +19,7 @@ _LIFETIME_SECONDS = 15 * 60
 class InventoryCursors:
     """Bounded cache of positions and their scope directory; handles carry no authority and expire on restart."""
 
-    def __init__(self, *, clock=time.monotonic, max_handles=_MAX_HANDLES,
-                 lifetime_seconds=_LIFETIME_SECONDS):
-        self._clock = clock
-        self._max_handles = max_handles
-        self._lifetime_seconds = lifetime_seconds
+    def __init__(self):
         self._entries = OrderedDict()
         self._by_position = {}
         self._lock = threading.Lock()
@@ -34,13 +30,13 @@ class InventoryCursors:
                 self._entries.pop(token, None)
                 if self._by_position.get(position_key) == token:
                     self._by_position.pop(position_key, None)
-        while len(self._entries) > self._max_handles:
+        while len(self._entries) > _MAX_HANDLES:
             token, (_, _, position_key) = self._entries.popitem(last=False)
             if self._by_position.get(position_key) == token:
                 self._by_position.pop(position_key, None)
 
     def issue(self, binding, positions, scopes):
-        now = self._clock()
+        now = time.monotonic()
         position_key = (binding, json.dumps([positions, scopes], sort_keys=True, separators=(",", ":")))
         with self._lock:
             self._prune(now)
@@ -51,14 +47,14 @@ class InventoryCursors:
             token = "i" + secrets.token_urlsafe(12)[:15]
             while token in self._entries:
                 token = "i" + secrets.token_urlsafe(12)[:15]
-            self._entries[token] = ((binding, deepcopy(positions), deepcopy(scopes)), now + self._lifetime_seconds,
+            self._entries[token] = ((binding, deepcopy(positions), deepcopy(scopes)), now + _LIFETIME_SECONDS,
                                     position_key)
             self._by_position[position_key] = token
             self._prune(now)
         return token
 
     def resolve(self, token, binding):
-        now = self._clock()
+        now = time.monotonic()
         with self._lock:
             self._prune(now)
             entry = self._entries.get(token)

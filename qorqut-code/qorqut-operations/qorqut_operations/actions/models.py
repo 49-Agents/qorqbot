@@ -46,25 +46,25 @@ def one_line(text, limit=200) -> str:
     return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
 
 
-def concise(text, limit=AGENT_WORD_LIMIT) -> str:
-    """Generated automatic text: at most ``limit`` words, full detail stays in evidence."""
+def concise(text) -> str:
+    """Generated automatic text: at most ``AGENT_WORD_LIMIT`` words, full detail stays in evidence."""
     words = text.split()
-    return " ".join(words) if len(words) <= limit else " ".join(words[:limit - 1]) + " …"
+    return " ".join(words) if len(words) <= AGENT_WORD_LIMIT else " ".join(words[:AGENT_WORD_LIMIT - 1]) + " …"
 
 
 def origin_for(ctx) -> str:
     return {"agent": "agent", "human": "manual"}.get(ctx.principal_kind, "automatic")
 
 
-def validate_text(text, origin, field="text") -> str:
+def validate_text(text, origin) -> str:
     """The Action text: not blank, within the limit, and at most 20 words when an agent records it."""
     if not isinstance(text, str) or not text.strip():
-        invalid("Action text must not be blank", **{field: "blank"})
+        invalid("Action text must not be blank", text="blank")
     text = text.strip()
     if len(text) > TEXT_LIMIT:
-        invalid(f"Action text is limited to {TEXT_LIMIT} characters", **{field: "too long"})
+        invalid(f"Action text is limited to {TEXT_LIMIT} characters", text="too long")
     if origin == "agent" and word_count(text) > AGENT_WORD_LIMIT:
-        invalid(f"Agent actions are limited to {AGENT_WORD_LIMIT} words; state the result concisely", **{field: "more than 20 words"})
+        invalid(f"Agent actions are limited to {AGENT_WORD_LIMIT} words; state the result concisely", text="more than 20 words")
     return text
 
 

@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import secrets
 import subprocess
 
 from qorqut.bootstrap.client import path_has_symlink

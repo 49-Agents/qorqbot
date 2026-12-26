@@ -34,12 +34,14 @@ folder's file is not a found conversation's, so ``sync_session_file`` does nothi
 
 ``archive`` only sets the row's flag; the folder and everything in it is left as it is. A session is unread while
 ``last_reply_at`` is set and later than ``seen_at``. A ``found.json`` that cannot be read is written off in the log and
-the own rows are still listed: one damaged file never hides them.
+the own rows are still listed: one damaged file never hides them. No change to a found row is written while the file is in
+that state: it is left exactly as it is, because it holds the owner's names, states and archived marks.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import functools
 import json
 import logging
 import os
@@ -85,11 +87,6 @@ OPTION_FIELDS = ("model", "effort")
 RUNTIME_DIRECTORY = ".runtime"
 RUNTIME_ROOT = "expert-agents"
 HOST_FILE = "host.json"
-
-
-def unread(row) -> bool:
-    """True when the session wrote a reply the owner has not seen yet."""
-    return row["last_reply_at"] is not None and (row["seen_at"] is None or row["last_reply_at"] > row["seen_at"])
 
 
 def is_found(row) -> bool:
@@ -197,8 +194,8 @@ def _session_text(name, summary) -> str:
     return "---\nname: " + _scalar(name) + "\nsummary: " + _scalar(summary) + "\n---\n"
 
 
-def _named_text(text, name):
-    """The session file's text with only its front matter ``name`` line set; None when it has no front matter block."""
+def named_text(text, name):
+    """A Markdown file's text with only its front matter ``name`` line set; None when it has no front matter block."""
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].rstrip("\r\n") != "---":
         return None
@@ -262,7 +259,7 @@ class SessionStore:
 
     def get(self, session_id) -> dict:
         """One session's row, of either kind; an unknown id is ``not_found``."""
-        return dict(_find(self._read()["sessions"] + self._read_found()["conversations"], session_id))
+        return dict(_find(self._read()["sessions"] + self._found_rows(), session_id))
 
     def create(self, class_id, provider, name=None, model=None, effort=None) -> dict:
         """A new session of one class: its row, its work folder and a fresh ``SESSION.md``."""
@@ -289,7 +286,7 @@ class SessionStore:
         with self._locked():
             document = self._read()
             row["id"] = _new_id({stored["id"] for stored in document["sessions"]}
-                                | {stored["id"] for stored in self._read_found()["conversations"]})
+                                | {stored["id"] for stored in self._found_rows()})
             # The folder and its file come first: a failure leaves an unused folder, never a row without one.
             folder = self._work_path(row)
             for part in (self.root, self.root / WORK_DIRECTORY, folder.parent, folder):
@@ -409,7 +406,7 @@ class SessionStore:
             document = self._read()
             row = _lookup(document["sessions"], session_id)
             if row is None:
-                return dict(_find(self._read_found()["conversations"], session_id))
+                return dict(_find(self._found_rows(), session_id))
             path = self._work_path(row) / SESSION_FILE
             fields = _session_fields(path)
             if fields is None:
@@ -418,7 +415,7 @@ class SessionStore:
             changed = False
             if row["name_by"] == "owner":
                 if given != row["name"]:
-                    rewritten = _named_text(text, row["name"])
+                    rewritten = named_text(text, row["name"])
                     if rewritten is not None:
                         _write_session_file(path, rewritten)
             elif given and given != row["name"]:
@@ -435,7 +432,8 @@ class SessionStore:
     def work_folder(self, session_id) -> Path:
         """The session's work folder, the client's working directory; resolving it creates nothing. A found conversation's
         folder is the one the client ran in."""
-        return self._folder_of(_find(self._read()["sessions"] + self._read_found()["conversations"], session_id))
+        row = _find(self._read()["sessions"] + self._found_rows(), session_id)
+        return Path(row["cwd"]) if is_found(row) else self._work_path(row)
 
     # -- the conversations found on disk ---------------------------------------------------------------
 
@@ -443,6 +441,7 @@ class SessionStore:
         """A row for each conversation found on disk that has none and is not an own session's, and the fields the files
         say refreshed. Archived rows count, so nothing archived comes back, and nothing is written unless something
         changed. Answers how many rows were added."""
+        from . import found as found_module
         scanned = [item for item in conversations or () if _conversation_fields(item)]
         added = 0
         with self._locked():
@@ -450,18 +449,24 @@ class SessionStore:
             found = self._read_found()
             owned = self._owned_conversations(document["sessions"])
             taken = {row["id"] for row in document["sessions"]} | {row["id"] for row in found["conversations"]}
+            known = {}                           # a conversation keeps its own client and id, so that pair names its row
+            for row in found["conversations"]:
+                known.setdefault((row["client"], row["conversation_id"]), row)
+            # The class of each folder, looked for once in this call: many conversations share one.
+            class_of = functools.cache(lambda cwd: found_module.work_class(cwd, self.root))
             changed, now = False, utc_now()
             for item in scanned:
                 if item.conversation_id in owned:
                     continue
-                row = self._found_row(found["conversations"], item)
+                row = known.get((item.client, item.conversation_id))
                 if row is None:
-                    row = self._new_found_row(item, _new_id(taken), now)
+                    row = self._new_found_row(item, _new_id(taken), now, class_of(item.cwd))
                     taken.add(row["id"])
                     found["conversations"].append(row)
+                    known[item.client, item.conversation_id] = row
                     added += 1
                     changed = True
-                elif self._refreshed_found_row(row, item, now):
+                elif self._refreshed_found_row(row, item, now, class_of(item.cwd)):
                     changed = True
             if changed:
                 self._write_found(found)
@@ -487,15 +492,7 @@ class SessionStore:
         """Where the runtime keeps one open session's host, named by its own internal identity."""
         return self.root.parent / RUNTIME_DIRECTORY / RUNTIME_ROOT / str(identity or "")
 
-    def _found_row(self, rows, conversation):
-        """The stored row of one scanned conversation: a conversation keeps its own client and id, so that pair names it."""
-        for row in rows:
-            if (row["client"], row["conversation_id"]) == (conversation.client, conversation.conversation_id):
-                return row
-        return None
-
-    def _new_found_row(self, conversation, session_id, now) -> dict:
-        from . import found as found_module
+    def _new_found_row(self, conversation, session_id, now, class_id) -> dict:
         return {
             "id": session_id,
             "uuid": str(uuid4()),
@@ -505,7 +502,7 @@ class SessionStore:
             "default_home": bool(conversation.default_home),
             "path": conversation.path,
             "cwd": conversation.cwd,
-            "class": found_module.work_class(conversation.cwd, self.root),
+            "class": class_id,
             "group": None,
             "name": "",
             "title": conversation.title or "",
@@ -521,15 +518,14 @@ class SessionStore:
             "seen_at": None,
         }
 
-    def _refreshed_found_row(self, row, conversation, now) -> bool:
+    def _refreshed_found_row(self, row, conversation, now, class_id) -> bool:
         """What the files say about a stored conversation, into its row; True when anything changed."""
-        from . import found as found_module
         values = {
             "home": conversation.home,
             "default_home": bool(conversation.default_home),
             "path": conversation.path,
             "cwd": conversation.cwd,
-            "class": found_module.work_class(conversation.cwd, self.root),
+            "class": class_id,
             "title": conversation.title or "",
             "first_message": conversation.first_message,
             "last_active_at": conversation.last_active_at,
@@ -541,39 +537,38 @@ class SessionStore:
         return changed
 
     def _read_found(self) -> dict:
-        """The found conversations' file; one that cannot be read is logged once and read as empty, so the own rows are
-        still listed."""
-        document = self._damaged_found()
+        """The found conversations' file; one that was never written is the empty one, one that cannot be read is an error,
+        so nothing is ever written over rows that were not read."""
         try:
             data = (self.root / FOUND_FILE).read_bytes()
         except FileNotFoundError:
-            return document
+            return {"schema_version": FOUND_SCHEMA_VERSION, "conversations": []}
         except OSError:
-            return self._damaged("could not be read")
+            raise DomainError("operation_failed", "The file of the conversations found on disk could not be read") from None
         try:
             document = json.loads(data)
         except (ValueError, RecursionError):
-            return self._damaged("is not valid")
+            raise DomainError("operation_failed", "The file of the conversations found on disk is not valid") from None
         if (not isinstance(document, dict) or set(document) != {"schema_version", "conversations"}
                 or type(document["schema_version"]) is not int
                 or document["schema_version"] != FOUND_SCHEMA_VERSION
                 or not isinstance(document["conversations"], list)
                 or not all(_valid_found_row(row) for row in document["conversations"])):
-            return self._damaged("has an unrecognized shape")
-        self._warned = False
+            raise DomainError("operation_failed", "The file of the conversations found on disk has an unrecognized shape")
         return document
 
-    def _damaged(self, reason) -> dict:
-        """An empty found list, with one line in the log the first time it is read that way."""
-        if not self._warned:
-            self._warned = True
-            LOG.warning("The file of the conversations found on disk %s; the sessions Qorqbot created are listed without it",
-                        reason)
-        return self._damaged_found()
-
-    @staticmethod
-    def _damaged_found() -> dict:
-        return {"schema_version": FOUND_SCHEMA_VERSION, "conversations": []}
+    def _found_rows(self) -> list:
+        """The found rows for a caller that only reads them: a file that cannot be read is logged once and gives none, so
+        the own rows are still listed."""
+        try:
+            rows = self._read_found()["conversations"]
+        except DomainError as error:
+            if not self._warned:
+                self._warned = True
+                LOG.warning("%s; the sessions Qorqbot created are listed without it, and it is left as it is", error.message)
+            return []
+        self._warned = False
+        return rows
 
     def _write_found(self, document) -> None:
         payload = json.dumps(document, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -581,7 +576,6 @@ class SessionStore:
             atomic_write(self.root / FOUND_FILE, payload + b"\n", mode=0o600)
         except OSError:
             raise DomainError("operation_failed", "The conversations found on disk could not be saved") from None
-        self._warned = False
 
     def _write_found_row(self, document, row) -> None:
         row["updated_at"] = utc_now()
@@ -589,7 +583,7 @@ class SessionStore:
 
     def _listed_found(self) -> list:
         """The found rows whose conversation file is still there: one whose file is gone leaves the list."""
-        return [row for row in self._read_found()["conversations"] if _file_there(row["path"])]
+        return [row for row in self._found_rows() if _file_there(row["path"])]
 
     def _class_loaded(self, class_id) -> bool:
         from . import classes
@@ -632,12 +626,6 @@ class SessionStore:
         return [dict(row) for row in sorted(rows, key=lambda row: (row["updated_at"], row["created_at"], row["id"]),
                                             reverse=True)]
 
-    def _folder_of(self, row) -> Path:
-        """One row's work folder: a found conversation's is its own ``cwd``, and an own session's is its prepared folder."""
-        if is_found(row):
-            return Path(row["cwd"])
-        return self._work_path(row)
-
     # -- an own session's folder and file ---------------------------------------------------------------
 
     def _work_path(self, row) -> Path:
@@ -649,7 +637,7 @@ class SessionStore:
         fields = _session_fields(path)
         if fields is None or fields[1] == name:
             return
-        rewritten = _named_text(fields[0], name)
+        rewritten = named_text(fields[0], name)
         if rewritten is not None:
             _write_session_file(path, rewritten)
 

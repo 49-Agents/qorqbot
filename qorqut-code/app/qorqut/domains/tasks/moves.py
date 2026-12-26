@@ -16,15 +16,13 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
-from dataclasses import replace
-
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import IDENTITY, UUID, PlanBuilder, ref, schema, timestamp, utc_clock
-from qorqut_operations.contracts import DomainError, new_id
-from qorqut_operations.tasks.relocation import namespace
+from qorqut_operations.application.plans import IDENTITY, UUID, ref, schema, utc_clock
+from qorqut_operations.contracts import DomainError
 from qorqut_operations.tasks.scope import task_context
 
 from qorqut.domains.projects import access
+from qorqut.domains.tables.moves import COMMON, TableMoves
 
 from .relocation import HostRelocation
 
@@ -45,82 +43,32 @@ SELECTION = {**SOURCE, "destination_project_id": {**UUID, "description": instruc
                           "description": instruction_text('moves-root-tasks-to-move-with-all-of-their')}}
 
 
-def move_namespace(ctx, args):
-    """The source's own namespace; a project route must agree with ``source_project_id``."""
-    source = args.get("source_project_id")
-    if ctx.project_id is not None and ctx.project_id != source:
-        raise DomainError("validation_error", "source_project_id must match the selected project")
-    return namespace(source)
+class TaskMoves(TableMoves):
+    """The Move to project service of this host. The gate and the preview are the Table move's; the source may also be Global."""
 
-
-COMMON = dict(supports_signoff=False, scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context",
-              resolve_namespace=move_namespace)
-
-
-class TaskMoves:
-    """The Move to project service of this host."""
+    PREVIEW, MOVE, KEY, NOUN, COUNTS, VISIBILITY, SELECTION = PREVIEW, MOVE, "task_ids", "Task", COUNTS, VISIBILITY, SELECTION
+    TITLE, ATTRIBUTE = "Move to project", "task_moves"
+    SOURCE_OPERATIONS, DESTINATION_OPERATIONS = ("tasks_get", "tasks_update"), ("tasks_create", "tasks_update")
+    DESCRIPTIONS = ("moves-owner-and-configured-ordubashy-read-exactly-what-moving",
+                    "moves-owner-and-configured-ordubashy-move-the-previewed-tasks")
 
     def __init__(self, application, tasks, *, clock=utc_clock):
-        self.application, self.tasks, self.clock = application, tasks, clock
-        self.adapter = HostRelocation(application)
-        tasks.relocation.adapters = (*tasks.relocation.adapters, self.adapter)
-
-    # -- registration ----------------------------------------------------------------------------------------------
+        super().__init__(application, clock=clock, relocation=tasks.relocation)
+        tasks.relocation.adapters = (*tasks.relocation.adapters, HostRelocation(application))
 
     def register(self, registry=None):
-        registry = registry or self.application.registry
-        registry.register(OperationDescriptor(TARGETS, schema(SOURCE, ("source_project_id",)), **COMMON, effect_kind="read",
-            read=lambda ctx, args, options, uow: self.targets(ctx, args, uow),
+        (registry or self.application.registry).register(OperationDescriptor(TARGETS, schema(SOURCE, ("source_project_id",)), **COMMON,
+            effect_kind="read", read=lambda ctx, args, options, uow: self.targets(ctx, args, uow),
             description=instruction_text('moves-owner-and-configured-ordubashy-the-active-projects-tasks')))
-        registry.register(OperationDescriptor(PREVIEW, schema(SELECTION, ("source_project_id", "destination_project_id", "task_ids")),
-            **COMMON, effect_kind="read", read=lambda ctx, args, options, uow: self.preview(ctx, args, uow),
-            description=instruction_text('moves-owner-and-configured-ordubashy-read-exactly-what-moving')))
-        registry.register(OperationDescriptor(MOVE, schema({**SELECTION, "preview_token": {"type": "string", "minLength": 1,
-                                                                                            "maxLength": 200}},
-                                                           ("source_project_id", "destination_project_id", "task_ids", "preview_token")),
-            **COMMON, prepare=self.prepare, apply=self.apply, replay_validator=self.replay,
-            description=instruction_text('moves-owner-and-configured-ordubashy-move-the-previewed-tasks')))
-        self.application.task_moves = self
-        return self
-
-    # -- authority -------------------------------------------------------------------------------------------------
-
-    def scoped(self, ctx, project_id):
-        return replace(ctx, project_id=project_id, review_project_id=project_id)
-
-    def decide(self, ctx, uow, project_id, operations):
-        """Every named Task tool must currently be allowed in ``project_id``: policy, overrides and membership included."""
-        scoped = self.scoped(ctx, project_id)
-        for name in operations:
-            decision = self.application.authorize(scoped, self.application.registry.get(name), (), uow, namespace=namespace(project_id))
-            if decision.mode != "allow":
-                raise DomainError("policy_denied", "This move needs a Task permission that is not granted without approval")
-        return scoped
+        return super().register(registry)
 
     def source(self, ctx, args, uow):
-        """The caller refreshed, the identity gate passed and the source's read and update authority proven."""
+        if args["source_project_id"] is not None:
+            return super().source(ctx, args, uow)
         current = self.application.current_context(ctx, uow)
         access.role(current, uow)
-        source = args["source_project_id"]
-        if source is None:
-            current = task_context(current, {"scope": "global"}, uow)
-        elif not access.project_participant(current, source, uow):
-            raise DomainError("not_found", "Source project does not exist or is outside your current access")
-        elif uow.repository("projects").get(source)["archived_at"] is not None:
-            raise DomainError("project_archived", "The source project is archived")
-        return self.decide(current, uow, source, ("tasks_get", "tasks_update")), current
-
-    def destination(self, current, destination, uow, *, archived=False):
-        """The destination Project row, once its reach, state and create and update authority are proven."""
-        row = access.project_row(current, destination, uow, include_archived=archived)
-        self.decide(current, uow, destination, ("tasks_create", "tasks_update"))
-        return row
-
-    @staticmethod
-    def project(row):
-        return {"id": row["id"], "name": row["name"], "slug": row["slug"]}
-
-    # -- reads -----------------------------------------------------------------------------------------------------
+        current = task_context(current, {"scope": "global"}, uow)
+        return self.decide(current, uow, None, self.SOURCE_OPERATIONS), current
 
     def targets(self, ctx, args, uow):
         selected, current = self.source(ctx, args, uow)
@@ -131,7 +79,7 @@ class TaskMoves:
             if row["id"] == source or not access.project_participant(current, row["id"], uow):
                 continue
             try:
-                self.decide(current, uow, row["id"], ("tasks_create", "tasks_update"))
+                self.decide(current, uow, row["id"], self.DESTINATION_OPERATIONS)
             except DomainError:
                 continue
             found.append(self.project(row))
@@ -139,57 +87,15 @@ class TaskMoves:
                 raise DomainError("result_too_large", "Too many destination projects to list; none were returned")
         return {"projects": found, "next_cursor": None}
 
-    def inspect(self, ctx, args, uow):
-        selected, current = self.source(ctx, args, uow)
-        source, destination = args["source_project_id"], args["destination_project_id"]
-        target = self.destination(current, destination, uow)
-        inspection = self.tasks.relocation.inspect(selected, uow, source, destination, args["task_ids"])
-        return selected, target, inspection
+    @staticmethod
+    def listed(inspection):
+        return {"roots": inspection.roots, "tasks": inspection.tasks}
 
-    def preview(self, ctx, args, uow):
-        selected, target, inspection = self.inspect(ctx, args, uow)
-        source = args["source_project_id"]
-        origin = uow.repository("projects").get(source)["name"] if source else "Global"
-        counts = {name: inspection.counts.get(name, 0) for name in COUNTS}
-        return {"preview": {
-            "token": inspection.fingerprint(selected.principal_id),
-            "source": {"project_id": source, "name": origin}, "destination": self.project(target),
-            "roots": inspection.roots, "tasks": inspection.tasks, "counts": counts,
-            "visibility": {"summary": VISIBILITY}, "blockers": inspection.blockers, "can_move": inspection.can_move}}
-
-    # -- the move --------------------------------------------------------------------------------------------------
-
-    def prepare(self, ctx, args, options, uow):
-        selected, target, inspection = self.inspect(ctx, args, uow)
-        if inspection.fingerprint(selected.principal_id) != args["preview_token"]:
-            raise DomainError("revision_conflict", "The selection changed after the preview; preview it again")
-        if not inspection.can_move:
-            raise DomainError("move_blocked", "The move is blocked", details={"blockers": inspection.blockers})
-        source = args["source_project_id"]
-        builder = PlanBuilder(selected, MOVE, args, "Move to project", namespace=namespace(source), clock=self.clock)
-        builder.expect(ref("projects", target["id"], None), target)
-        if source is not None:
-            builder.expect(ref("projects", source, None), uow.repository("projects").get(source))
+    @staticmethod
+    def expect(builder, inspection, source, uow):
         for root in inspection.relocation.roots:
             row = uow.repository("tasks", project_id=source).get(root)
             builder.expect(ref("tasks", root, source, "global" if source is None else None), row)
-        return builder.build()
-
-    def apply(self, ctx, plan, uow):
-        args = plan.arguments
-        selected, current = self.source(ctx, args, uow)
-        target = self.destination(current, args["destination_project_id"], uow)
-        move_id = new_id()
-        result = self.tasks.relocation.apply(selected, uow, args["source_project_id"], args["destination_project_id"], args["task_ids"],
-                                             args["preview_token"], move_id=move_id, at=timestamp(self.clock))
-        counts = {name: result["counts"].get(name, 0) for name in COUNTS}
-        return {"move_id": move_id, "destination": self.project(target), "moved": result["moved"], "counts": counts}
-
-    def replay(self, ctx, args, saved, uow):
-        """A saved receipt never outlives the identity or destination authority that produced it."""
-        current = self.application.current_context(ctx, uow)
-        access.role(current, uow)
-        self.destination(current, args["destination_project_id"], uow)
 
 
-__all__ = ["COUNTS", "MOVE", "OPERATIONS", "PREVIEW", "TARGETS", "TaskMoves", "VISIBILITY", "move_namespace"]
+__all__ = ["COUNTS", "MOVE", "OPERATIONS", "PREVIEW", "TARGETS", "TaskMoves", "VISIBILITY"]

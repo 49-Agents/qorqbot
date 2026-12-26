@@ -250,7 +250,7 @@ class ExpertHttp:
     def _sessions(self) -> dict:
         """Every session that is not archived, newest change first, each with what the screen's row and dot read; and the
         groups the list is drawn in, in the order the classes were loaded."""
-        rows = [row for row in self.store.list(include_archived=False)]
+        rows = self.store.list(include_archived=False)
         rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
         return {"sessions": [self._present(row) for row in rows], "groups": self._groups()}
 
@@ -265,7 +265,7 @@ class ExpertHttp:
 
     def _seen(self, session_id) -> dict:
         """Mark the newest reply seen and answer the row the screen draws, so its unread dot goes from this answer."""
-        return self._present(self.store.mark_seen(session_id, _now()))
+        return self._present(self.store.mark_seen(session_id, now_iso()))
 
     def _default_provider(self) -> str:
         offered = self.providers()
@@ -588,11 +588,11 @@ def _classes_module():
     return classes
 
 
-def _integer(request, name, default=None, *, minimum=0):
+def _integer(request, name, default=None):
     raw = request.query_params.get(name)
     if raw is None:
         return default
-    if not re.fullmatch(r"[0-9]{1,12}", raw) or int(raw) < minimum:
+    if not re.fullmatch(r"[0-9]{1,12}", raw):
         raise DomainError("validation_error", f"{name} must be a non-negative integer")
     return int(raw)
 
@@ -675,11 +675,6 @@ def _unread(row) -> bool:
     """The attention dot: a reply arrived after the owner last saw the session."""
     last, seen = row.get("last_reply_at"), row.get("seen_at")
     return bool(last) and (not seen or str(last) > str(seen))
-
-
-def _now() -> str:
-    """The store's own timestamps, as the managed runtime writes them."""
-    return now_iso()
 
 
 __all__ = ["ExpertHttp"]

@@ -325,12 +325,4 @@ def _runtime(profile: dict) -> str | None:
     return runtime if runtime in RUNTIME_PROVIDERS else None
 
 
-def process_alive(pid: int, started: str) -> bool:
-    """Whether the recorded process still exists with its start ticks (a recycled PID does not count)."""
-    try:
-        return not _processes.is_zombie(pid) and _processes.start_token(pid) == started
-    except (OSError, ValueError):
-        return False
-
-
-__all__ = ["Observation", "ProbeResult", "SessionProbe", "process_alive", "transcript_matches"]
+__all__ = ["Observation", "ProbeResult", "SessionProbe", "transcript_matches"]

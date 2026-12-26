@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 from qorqut.expert_agents import store as store_module
-from qorqut.expert_agents.store import STATES, SessionStore, unread
+from qorqut.expert_agents.http import _unread as unread
+from qorqut.expert_agents.store import STATES, SessionStore
 from qorqut_operations.contracts import DomainError
 from qorqut_agentic.util import split_frontmatter
 

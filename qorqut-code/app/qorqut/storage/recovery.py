@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager, ExitStack
 from datetime import UTC, datetime
 import errno
+from functools import partial
 import hashlib
 from importlib.metadata import version as package_version
 import json
@@ -16,7 +17,7 @@ import tarfile
 from uuid import UUID
 
 from qorqut.catalog.packages import content_hash, files_digest
-from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, freeze, plain, utc_now
+from qorqut_operations.contracts import DomainError, canonical_bytes, freeze, plain, utc_now
 from qorqut_system import platform, private_files
 from qorqut_system.errors import PrivateFileError
 from qorqut.migration.authority import AuthorityError
@@ -89,7 +90,17 @@ def _session_link(child):
     return Path(os.path.realpath(child)).parent == Path(os.path.realpath(parent.parent.parent))
 
 
-def _walk(path, *, skip=SKIP_DIRECTORIES, top_skip=frozenset()):
+def _unreadable(root, error):
+    """``os.walk`` passes over a folder it cannot list; a backup without that folder's files is not complete."""
+    if isinstance(error, FileNotFoundError):
+        return  # removed since its parent was listed: it has no files to save
+    path = installation_parts.shown(Path(error.filename).relative_to(root).as_posix())
+    raise DomainError("backup_incomplete", f"Authored backup source folder cannot be read: {path}",
+                      details={"parts": [_DOCUMENTS], "path": path}) from error
+
+
+def _walk(path, root=None, *, skip=SKIP_DIRECTORIES, top_skip=frozenset()):
+    """The ordinary files below ``path``. An error names a folder as it lies below ``root``, or below ``path`` without one."""
     if path.is_symlink():
         raise DomainError("backup_incomplete", "Authored backup sources cannot be symbolic links",
                           details={"parts": [_DOCUMENTS]})
@@ -101,7 +112,7 @@ def _walk(path, *, skip=SKIP_DIRECTORIES, top_skip=frozenset()):
     if not path.is_dir():
         raise DomainError("backup_incomplete", "Authored backup source is not an ordinary file or directory",
                           details={"parts": [_DOCUMENTS]})
-    for parent, directories, names in os.walk(path, followlinks=False):
+    for parent, directories, names in os.walk(path, onerror=partial(_unreadable, root or path), followlinks=False):
         omitted = top_skip if Path(parent) == path else frozenset()
         directories[:] = sorted(name for name in directories if name not in skip and name not in omitted)
         for name in [*directories, *sorted(names)]:
@@ -187,12 +198,12 @@ def authored_inventory(snapshot, instance, *, skip_external_workers=False, origi
             # A project's subprojects sit in its subprojects folder and are walked as their own projects, with their
             # own private folders left out.
             skip = PRIVATE_PROJECT_DIRECTORIES | ({SUBPROJECTS} if project["id"] in parents else frozenset())
-            paths.update(_walk(folder, top_skip=skip))
+            paths.update(_walk(folder, root, top_skip=skip))
         graph = instance.context
         for name in (*ROOT_AUTHORED, "notes", *PRIVATE_RUNTIME_FILES):     # "notes": those of no project
             # The Context repository's authority is the generation's required Context component (Git objects, refs and
             # the separate runtime), never a walk of its checkout, wherever the instance places it.
-            paths.update(path for path in _walk(registered_path(root, name)) if not _inside(path, graph))
+            paths.update(path for path in _walk(registered_path(root, name), root) if not _inside(path, graph))
         differing = []
         for row in connection.execute("SELECT * FROM documents ORDER BY id"):
             project = None if row["project_id"] is None else projects[row["project_id"]]
@@ -215,7 +226,7 @@ def authored_inventory(snapshot, instance, *, skip_external_workers=False, origi
             if not directory.is_relative_to(instance.runtime / "artifacts") or not directory.is_dir():
                 raise DomainError("backup_incomplete", "Published artifact directory is missing or outside its store",
                                   details={"parts": [_DOCUMENTS]})
-            artifact_files = {path.relative_to(directory).as_posix(): path.read_bytes() for path in _walk(directory, skip=frozenset())}
+            artifact_files = {path.relative_to(directory).as_posix(): path.read_bytes() for path in _walk(directory, root, skip=frozenset())}
             if files_digest(artifact_files) != row["digest"]:
                 raise DomainError("backup_incomplete", "Published artifact bytes no longer match their pinned digest",
                                   details={"parts": [_DOCUMENTS]})

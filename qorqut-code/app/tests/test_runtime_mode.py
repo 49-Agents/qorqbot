@@ -31,7 +31,6 @@ class ModeTests(unittest.TestCase):
 
     def test_no_file_means_managed(self):
         self.assertEqual(mode.current(self.paths), mode.MANAGED)
-        self.assertTrue(mode.is_managed(self.paths))
         self.assertFalse(mode.is_terminal(self.paths))
         self.assertEqual(mode.mode_of(self.paths, "any-agent"), mode.MANAGED)
         self.assertEqual(mode.document(self.paths), {})

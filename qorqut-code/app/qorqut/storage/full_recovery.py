@@ -241,8 +241,9 @@ class _Restic:
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
-                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds,
-                                       **_private_child())
+                                       # restic reads ``--time`` in the zone of its process, and ``_restic_time`` writes UTC.
+                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache), "TZ": "UTC"},
+                                       timeout=self.timeout_seconds, **_private_child())
         except subprocess.TimeoutExpired:
             raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True,
                               details={"owner_message": installation_parts.RESTIC_DID_NOT_FINISH}) from None
@@ -293,9 +294,20 @@ class _Restic:
         return result
 
     def backup(self, paths: list[Path], generation: str, timestamp: str, *, excludes: tuple[str, ...]) -> None:
-        self._run(["backup", "--host", "qorqut-full-installation", "--tag", _FULL_TAG, "--tag", self.installation_tag,
-                   "--tag", _GENERATION_TAG + generation, "--time", timestamp,
-                   *[item for pattern in excludes for item in ("--exclude", pattern)], *[str(path) for path in paths]])
+        try:
+            self._run(["backup", "--host", "qorqut-full-installation", "--tag", _FULL_TAG, "--tag", self.installation_tag,
+                       "--tag", _GENERATION_TAG + generation, "--time", timestamp,
+                       *[item for pattern in excludes for item in ("--exclude", pattern)], *[str(path) for path in paths]])
+        except DomainError as error:
+            if error.code != "invalid_backup":
+                raise
+            # restic also stores a snapshot when it could not read some of the files. A retry would take it for a whole one.
+            try:
+                for snapshot in self.snapshots(generation):
+                    self._run(["forget", snapshot["short_id"]])
+            except DomainError:
+                error.add_note("What restic stored of this generation could not be removed.")
+            raise
 
     def verify(self) -> None:
         # This reads all data so a successful generation is a real encrypted-repository verification.

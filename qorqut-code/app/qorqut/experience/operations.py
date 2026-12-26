@@ -35,7 +35,7 @@ import logging
 import re
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PlanBuilder, apply_records, ref, schema, timestamp, utc_clock
+from qorqut_operations.application.plans import PlanBuilder, apply_records, schema, timestamp, utc_clock
 from qorqut_operations.contracts import (DomainError, InvocationOptions, new_id, plain)
 
 from qorqut.trace import instructions as trace_instructions

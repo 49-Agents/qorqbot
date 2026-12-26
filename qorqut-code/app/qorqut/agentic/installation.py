@@ -21,7 +21,7 @@ from qorqut.private_files import (fsync_directory, read_private_file, require_pr
                                     write_private_file)
 from qorqut_system import private_files
 from .inventory import inventory_sources
-from .plans import apply_import_plan, build_import_plan, _validate_manifest
+from .plans import build_import_plan, _validate_manifest
 from .support import ImportFailure, canonical, digest, relative
 from .view import HostAgenticView
 
@@ -97,10 +97,6 @@ def seed_files(package="agentic-management"):
     if "agentic.yaml" not in result or not set(required) <= result.keys():
         raise _failure(f"Missing packaged {package} manifest or required entries")
     return result
-
-
-def _seed_files():
-    return seed_files("agentic-management")
 
 
 def _seed_provenance(package, seed):

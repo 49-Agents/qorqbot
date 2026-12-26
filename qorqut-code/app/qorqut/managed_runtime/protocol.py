@@ -57,12 +57,10 @@ ERROR_TOO_LARGE, ERROR_INTERNAL = "too_large", "internal"
 ERROR_CODES = (ERROR_BAD_REQUEST, ERROR_UNAUTHORIZED, ERROR_UNKNOWN_OP, ERROR_TOO_LARGE, ERROR_INTERNAL)
 
 PHASES = ("starting", "idle", "working", "blocked", "closing")
-SEND_MODES = ("started", "queued")
 CLOSE_MODES = ("graceful", "now", "after_turn")
 
 # Event types a host records: the driver's (session_started, turn_started, activity, permission_request, question,
-# request_cancelled, prompt_blocked, turn_finished, error, exited) and the host's own.
-HOST_EVENTS = ("host_state",)
+# request_cancelled, prompt_blocked, turn_finished, error, exited) and the host's own ``host_state``.
 
 DECISION_KEYS = ("behavior", "message", "interrupt", "answers")
 

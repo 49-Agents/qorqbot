@@ -164,7 +164,6 @@ class TelegramOperations:
         args = plain(plan.arguments)
         ctx, chat, request, reply = self.validate_send(ctx, args, uow)
         bridge, now = self.bridge, self.bridge.now()
-        reused = False
         if request is not None:
             self.expire_stale(uow, chat, now)
             existing = store.pending_request(uow, chat, request["request_key"])
@@ -186,7 +185,7 @@ class TelegramOperations:
         message, outbox, _ = enqueue_text(bridge, uow, chat, text=text, purpose=args["purpose"], source_kind="agent",
                                           source_key=store.new_id(), agent_id=ctx.principal_id, reply_to=reply, request=request)
         bridge.wake()
-        return self.view(uow, message, reused=reused)
+        return self.view(uow, message)
 
     @staticmethod
     def expire_stale(uow, chat, now):
@@ -307,8 +306,7 @@ class TelegramOperations:
         ctx = self.app.current_context(ctx, uow)
         producer = self.notify_producer(ctx)
         outbox_producer = producer if producer.startswith("principal:") else None
-        result = urgent.notify(self.bridge, uow, producer, plain(plan.arguments), gateway_producer=outbox_producer)
-        return result
+        return urgent.notify(self.bridge, uow, producer, plain(plan.arguments), gateway_producer=outbox_producer)
 
     # ----- owner reconciliation ------------------------------------------------------------------------
 

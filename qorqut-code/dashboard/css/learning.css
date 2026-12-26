@@ -104,13 +104,9 @@
 }
 .global-library { min-width: 0; }
 .global-library .th { flex-wrap: wrap; gap: 8px; }
-.global-library-document h3 { font-size: 16px; overflow-wrap: anywhere; }
 
 .global-library-list .item { display:block; width:100%; text-align:left; white-space:normal; overflow-wrap:anywhere; height:auto; margin:8px 0; padding:16px 18px; border:1px solid var(--line-2); border-radius:12px; background:var(--wash); color:var(--fg); font:400 14px/1.5 var(--sans); transform:none; }
 .global-library-list .item:hover { background:var(--hover); color:var(--fg); transform:none; }
-.global-library-document { margin:0; padding:0; border:0; }
-.global-library-document .library-body { font-size:14px; line-height:1.6; overflow-wrap:anywhere; }
-.global-library .library-back { margin-bottom:16px; background:none; color:var(--fg-2); }
 
 .lnsaving { color:var(--fg-2); font-size:11px; }
 .lncard[aria-busy="true"] .mkacts { opacity:.5; }

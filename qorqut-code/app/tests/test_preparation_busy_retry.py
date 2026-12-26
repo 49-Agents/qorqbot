@@ -98,7 +98,7 @@ class PreparationBusyRetryTests(PreparationFixture):
                 ("qorqut_operations.application.Application.ensure_writes_open", lambda uow: None),
                 ("qorqut.bootstrap.preparation.seed_instance_guidance", lambda resolver, data: {}),
                 ("qorqut.bootstrap.preparation.runtime_compatibility", lambda runtime, version: {"supported": True}),
-                ("qorqut.bootstrap.preparation.checkpoint_protocols", lambda versions, reports: {}),
+                ("qorqut.bootstrap.preparation.checkpoint_protocols", lambda reports: {}),
                 ("qorqut.bootstrap.preparation.service_url", lambda endpoint: endpoint)):
             patch = mock.patch(target, replacement)
             patch.start()

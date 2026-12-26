@@ -28,7 +28,7 @@ would exceed the source limit, or ``PART_ENTRIES`` lines, is split into numbered
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 
 from qorqut_context.input_modes import ACTION_DIGEST_PREFIX
@@ -88,10 +88,6 @@ def driver_submitter(uow) -> str | None:
     identity = driver_principal_id(row[0])
     found = uow.connection.execute("SELECT 1 FROM principals WHERE id=? AND kind='system' AND active=1", (identity,)).fetchone()
     return identity if found else None
-
-
-def stamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def instant(text: str) -> datetime:
@@ -158,7 +154,7 @@ class ActionDigests:
             if not entries:
                 continue            # nothing to file; a later digested day moves the cursor past these revisions
             created += self.admit(connection, day, getattr(zone, "key", str(zone)), entries, rows[-1]["sequence"],
-                                  submitted_by, stamp(now))
+                                  submitted_by, local_time.utc_text(now))
             digested += 1
         return created
 

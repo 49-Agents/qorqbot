@@ -321,7 +321,6 @@ def apply(paths, plan, *, attribution):
             matches = [i for i in layout_intent.retained_intents(paths) if i['plan'] == plan]
             intent = matches[0]
             _project(paths, plan, intent)
-        rp = directory / ('relocation-' + pd + '.json')
         gp = directory / ('git-layout-' + pd + '.json')
         tp = directory / ('runtime-layout-' + pd + '.json')
         if not os.path.lexists(gp):

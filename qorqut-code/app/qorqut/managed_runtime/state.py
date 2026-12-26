@@ -230,14 +230,6 @@ def host_owner(pid, identity) -> str:
     return "host:%d:%s" % (int(pid), process_ticks(identity))
 
 
-def parse_host_owner(owner):
-    """``(pid, ticks)`` from a ``host:<pid>:<ticks>`` owner string, or ``None``."""
-    parts = str(owner or "").split(":")
-    if len(parts) == 3 and parts[0] == "host" and parts[1].isdecimal() and parts[2].isdecimal():
-        return int(parts[1]), parts[2]
-    return None
-
-
 def parent_of(pid):
     return processes.parent_pid(pid)
 

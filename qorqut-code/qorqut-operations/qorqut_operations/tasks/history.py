@@ -32,11 +32,6 @@ SCOPED = frozenset({"task", "topic", "material", "table"})
 ABSENT = object()
 
 
-def stored_namespace(row):
-    """The ``reference_namespace`` of a stored message (a dict or a row), or ``None`` when it has never needed one."""
-    return row["reference_namespace"] if "reference_namespace" in row.keys() else None
-
-
 class HistoricalReferences:
     """The display resolver of one ``TaskOperations``: its item resolver, host reference types and application."""
 
@@ -109,4 +104,4 @@ class HistoricalReferences:
                 "project_name": (project.get("name", project["slug"]) if project else "Global")}
 
 
-__all__ = ["ABSENT", "HIDDEN", "HistoricalReferences", "SCOPED", "stored_namespace"]
+__all__ = ["ABSENT", "HIDDEN", "HistoricalReferences", "SCOPED"]

@@ -95,13 +95,13 @@ class Row(NamedTuple):
     event: dict
 
 
-def older(position, time_column, id_column, prefix):
+def older(position, id_column, prefix):
     """SQL restricting a sub-query to rows strictly older than ``position``, an ``(instant, event id)`` pair, where the
     event id of a row is ``prefix`` followed by its ``id_column``. Returns the clause and its bound parameters."""
     if position is None:
         return "", ()
     when, event_id = position
-    return (f" AND ({time_column}<? OR ({time_column}=? AND (? || {id_column})<?))", (when, when, prefix, event_id))
+    return (f" AND (created_at<? OR (created_at=? AND (? || {id_column})<?))", (when, when, prefix, event_id))
 
 
 def keep(key, position):
@@ -222,7 +222,7 @@ class Sources:
         if not opened["discussion"]:
             return []
         prefix = f"{target.key}:thread:"
-        clause, params = older(position, "created_at", "id", prefix)
+        clause, params = older(position, "id", prefix)
         found = uow.connection.execute(
             "SELECT * FROM thread_messages WHERE project_id IS ? AND item_type=? AND item_id=? AND created_at<=?" + clause +
             " ORDER BY created_at DESC,id DESC LIMIT ?", (project_id, item_type, item_id, as_of, *params, limit)).fetchall()
@@ -254,7 +254,7 @@ class Sources:
         action = opened["row"]
         events = self.thread_rows(target, opened, uow, "action", action["project_id"], action["id"], as_of, position, limit)
         prefix = f"{target.key}:revision:"
-        clause, params = older(position, "created_at", "revision", prefix)
+        clause, params = older(position, "revision", prefix)
         revisions = uow.connection.execute(
             "SELECT * FROM action_revisions WHERE action_id=? AND operation<>'add' AND created_at<=?" + clause +
             " ORDER BY created_at DESC,(? || revision) DESC LIMIT ?", (target.id, as_of, *params, prefix, limit)).fetchall()
@@ -282,7 +282,7 @@ class Sources:
         signoff, label = opened["row"], opened["label"]
         sensitive = signoff["operation_name"] in SENSITIVE_SIGNOFF_OPERATIONS
         prefix = f"{target.key}:note:"
-        clause, params = older(position, "created_at", "id", prefix)
+        clause, params = older(position, "id", prefix)
         # The notes are the Signoff's discussion; its proposal, decision and application below are its own record.
         notes = uow.connection.execute(
             "SELECT * FROM signoff_notes WHERE signoff_id=? AND created_at<=?" + clause + " ORDER BY created_at DESC,id DESC LIMIT ?",

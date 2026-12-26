@@ -1,21 +1,4 @@
-// Shared agent navigation helpers: the nav toggle, the new-tab link and the right-click menu.
-const agentNavKey = scope => `agent-nav:${scope || state.project || 'global'}`;
-function agentNavButton() {
-  return '<button type="button" class="quiet agent-nav-toggle" data-agent-nav-toggle aria-expanded="true" aria-label="Hide agent navigation">' +
-    '<svg class="agent-nav-hide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 9l-3 3 3 3"/></svg>' +
-    '<svg class="agent-nav-show" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M12 9l3 3-3 3"/></svg></button>';
-}
-function wireAgentNavToggle(c, scope) {
-  const root = c.querySelector('.agsplit'), button = c.querySelector('[data-agent-nav-toggle]');
-  if (!root || !button) return;
-  const set = hidden => {
-    root.classList.toggle('nav-off', hidden);
-    button.setAttribute('aria-expanded', String(!hidden));
-    button.setAttribute('aria-label', hidden ? 'Show agent navigation' : 'Hide agent navigation');
-  };
-  set(ls(agentNavKey(scope)) === '1');
-  button.onclick = () => { const hidden = !root.classList.contains('nav-off'); set(hidden); root._agentPaneDividerRefresh?.(); ls(agentNavKey(scope), hidden ? '1' : '0'); };
-}
+// Shared agent navigation helpers: the new-tab link and the right-click menu.
 function agentOpenTab(identity) {
   const url=new URL(location.href);url.searchParams.delete('focus_item');
   url.searchParams.set('agent',identity);url.hash='/global/agents';

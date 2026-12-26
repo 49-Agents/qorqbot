@@ -152,10 +152,6 @@ FORBIDDEN_KINDS = {"source-control-metadata": "source-provenance", "private-arti
                    "source-only-report": "source-provenance", "provider-guidance": "optional-payload"}
 
 
-class AuditError(ValueError):
-    pass
-
-
 def load_snapshot(path=None):
     """The host's pure format-1 integrity helper, executed from the tooling checkout without writing bytecode."""
     path = Path(path) if path else Path(__file__).resolve().parents[2] / "app/qorqut/source_snapshot.py"
@@ -199,7 +195,6 @@ def select_components(components, allow=CORE_COMPONENTS, require_all=True):
     names = {c["name"] for c in components}
     if require_all and (missing := [n for n in allow if n not in names]):
         raise ValueError("The export lacks native-core component(s): " + ", ".join(missing))
-    kept = {c["destination"] for c in keep}
     for component, _ in drop:
         for other in keep:
             if other["destination"].startswith(component["destination"] + "/"):

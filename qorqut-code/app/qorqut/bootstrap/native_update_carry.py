@@ -15,7 +15,7 @@ import traceback
 
 from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_check
-from qorqut.bootstrap.initialize import InitializationError, load_prepared
+from qorqut.bootstrap.initialize import load_prepared
 from qorqut.bootstrap.legacy_selection import effective_entries
 from qorqut.extensions import installed_selection
 from qorqut.installation import extensions_configuration

@@ -266,7 +266,7 @@ class TregOperations:
     # -- one lookup ----------------------------------------------------------------------------------------------------
     def _dispatch(self, tool_id, params, max_cost_usd, *, attempted=None):
         """The one path a lookup takes: the catalog label check, the key, the ceiling and the call.
-        Answers ``(tool_id, ceiling, answer)``. ``attempted``, given by the paid-lookup door, is filled just before the
+        Answers ``(ceiling, answer)``. ``attempted``, given by the paid-lookup door, gets the ceiling just before the
         request so a call that was tried and not answered can be recorded."""
         params = plain({} if params is None else params)     # absent inputs are an empty object; frozen values become fresh
         if len(json.dumps(params, default=str)) > MAX_PARAMS_BYTES:
@@ -279,13 +279,12 @@ class TregOperations:
         body = _request_body(entry, params)
         ceiling = min(self.ceiling(), max_cost_usd or settings.MAX_CEILING_USD)
         if attempted is not None:
-            attempted.update(tool_id=tool_id, ceiling=ceiling, sent=True)
-        answer = self.extension.client.call(tool_id, entry["method"].upper(), body, key=key, ceiling_usd=ceiling)
-        return tool_id, ceiling, answer
+            attempted["ceiling"] = ceiling
+        return ceiling, self.extension.client.call(tool_id, entry["method"].upper(), body, key=key, ceiling_usd=ceiling)
 
     def lookup(self, args):
-        tool_id, ceiling, answer = self._dispatch(args["tool_id"], args.get("params"), args.get("max_cost_usd"))
-        return self.outcome(tool_id, answer, ceiling)
+        ceiling, answer = self._dispatch(args["tool_id"], args.get("params"), args.get("max_cost_usd"))
+        return self.outcome(args["tool_id"], answer, ceiling)
 
     @staticmethod
     def outcome(tool_id, answer, ceiling):
@@ -357,22 +356,21 @@ class TregOperations:
         ``max_cost_usd`` a number above 0 or absent (``None`` means treg's ceiling). Anything else is refused and nothing
         is sent or recorded."""
         _door_input(tool_id, params, max_cost_usd)
-        attempted = {}
+        agent_id, attempted = getattr(context, "agent_id", None), {}
         try:
-            tool_id, ceiling, answer = self._dispatch(tool_id, params, max_cost_usd, attempted=attempted)
+            ceiling, answer = self._dispatch(tool_id, params, max_cost_usd, attempted=attempted)
         except DomainError:
-            if attempted.get("sent"):
-                self._record(extension, getattr(context, "agent_id", None), attempted["tool_id"],
-                             attempted["ceiling"])
+            if attempted:
+                self._record(extension, agent_id, tool_id, attempted["ceiling"])
             raise
-        self._record(extension, getattr(context, "agent_id", None), tool_id, ceiling, answer)
+        self._record(extension, agent_id, tool_id, ceiling, answer)
         refused = refusal(answer)
         if refused == "bad_key":
             raise DomainError("operation_unavailable", BAD_KEY)
         return {"tool_id": tool_id, "ok": answer.ok, "status": answer.status, "cost_usd": _cost_usd(answer),
                 "call_id": answer.headers.get("x-treg-call-id"), "served_by": answer.headers.get("x-treg-served-by"),
                 "upstream_failed": answer.headers.get("x-treg-upstream-failed"),
-                "refused": None if refused is None else refused,
+                "refused": refused,
                 "error": None if refused is None else _error_code(answer.body),
                 "body": None if answer.truncated else answer.body, "truncated": answer.truncated}
 

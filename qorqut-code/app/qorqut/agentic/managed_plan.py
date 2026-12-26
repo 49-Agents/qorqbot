@@ -8,7 +8,6 @@ import hashlib
 import stat
 from copy import deepcopy
 import os
-from pathlib import Path
 import re
 import sqlite3
 

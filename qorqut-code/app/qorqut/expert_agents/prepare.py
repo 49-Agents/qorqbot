@@ -48,6 +48,8 @@ from qorqut_operations.storage import safe_io
 from qorqut_system import programs as _programs
 from qorqut_system import private_files
 
+from .store import named_text
+
 WORK_FOLDER = "{work folder}"
 # Every class gets this line: a link written this way is the one the Expert chat opens in the work-folder viewer beside it.
 FILE_LINKS = ("When a reply is about a file in your work folder that the owner should look at (a document, page or sheet you "
@@ -146,7 +148,7 @@ def _replace_block(text: str, prefix: str, replacement: str):
     lines = text.splitlines(keepends=True)
     for index, line in enumerate(lines):
         body = line.strip()
-        if body in (WORK_FOLDER,) or not BLOCK.match(body) or prefix not in body:
+        if body == WORK_FOLDER or not BLOCK.match(body) or prefix not in body:
             continue
         if replacement:
             lines[index] = line.replace(body, replacement)
@@ -201,8 +203,9 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
     skill name, which reaches the client beside the class's own ``skills/`` folder; ``UNREAD`` when it could not be read.
     The general preferences come with it (``service.build``); without a read of them the folder keeps those it holds.
     """
+    from qorqut.bootstrap.client import service_url
     folder = Path(work_folder)
-    base = _service_url(endpoint)
+    base = service_url(str(endpoint))
     bearer = str(credential) if credential is not None else _stored_credential(folder)
     headers = {"Authorization": "Bearer " + bearer} if bearer else None
     written = []
@@ -214,7 +217,7 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
         CLAUDE_SETTINGS: _json(_claude_settings(class_def, hook_command("claude-code", session_id, instance_root))),
         CODEX_CONFIG: _codex_config(base, headers),
         CODEX_HOOKS: _json({"hooks": _hooks(hook_command("codex", session_id, instance_root))}),
-        LAUNCH_SETTINGS: _json({"permissions": {"defaultMode": "bypassPermissions", "deny": list(DENIED_TOOLS)}}),
+        LAUNCH_SETTINGS: launch_settings(),
     }
     for name, body in files.items():
         safe_io.atomic_write(folder / name, body, mode=PRIVATE_FILE_MODE)
@@ -224,6 +227,11 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
         written.append(CREDENTIAL)
     written.extend(session_skills(folder, class_def, extension_skills))
     return written
+
+
+def launch_settings() -> bytes:
+    """The launch settings a start reads: the permission mode and the tools no session may use."""
+    return _json({"permissions": {"defaultMode": "bypassPermissions", "deny": list(DENIED_TOOLS)}})
 
 
 # -- the skills --------------------------------------------------------------------------------------------------------
@@ -336,17 +344,7 @@ def _named_skill(text: str, name: str):
         return None
     if fields.get("name") == name:
         return text
-    lines = text.splitlines(keepends=True)
-    closing = next((index for index in range(1, len(lines)) if lines[index].rstrip("\r\n") in ("---", "...")), None)
-    if closing is None:
-        return None
-    value = "name: " + json.dumps(name, ensure_ascii=False)
-    for index in range(1, closing):
-        if lines[index].startswith("name:"):
-            lines[index] = value + ("\n" if lines[index].endswith("\n") else "")
-            return "".join(lines)
-    lines.insert(closing, value + "\n")
-    return "".join(lines)
+    return named_text(text, name)
 
 
 def _skill_folders(root: Path) -> list:
@@ -443,9 +441,3 @@ def _codex_config(base: str, headers) -> bytes:
 
 def _json(value) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8")
-
-
-def _service_url(endpoint) -> str:
-    """The service's own base URL: the endpoint without its ``/mcp`` route when one is given."""
-    from qorqut.bootstrap.client import service_url
-    return service_url(str(endpoint))

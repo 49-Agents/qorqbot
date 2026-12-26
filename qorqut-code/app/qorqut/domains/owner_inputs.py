@@ -78,7 +78,7 @@ SELECT m.agent_id AS actor, m.occurred_at AS at, m.id AS id, NULL AS replaced, C
        (SELECT CASE WHEN sum(o.state='sent')=count(*) THEN 'sent' WHEN sum(o.state IN ('failed','cancelled'))>0 THEN 'failed'
         WHEN sum(o.state='uncertain')>0 THEN 'uncertain' ELSE 'queued' END FROM telegram_outbox o WHERE o.message_id=m.id) AS result
 FROM telegram_messages m WHERE m.direction='outbound' AND m.purpose IN ('reply','blocking_input','update')"""
-FIRST, LAST = "", "9999"
+FIRST = ""
 SEARCH_DAYS = 4
 MAX_DAYS = MAX_HOURS // 24
 SEARCH_LIMIT = 10
@@ -594,7 +594,7 @@ class _Reading:
     def __init__(self, service, ctx, uow, owner, coordinator):
         self.service, self.ctx, self.uow, self.owner, self.coordinator = service, ctx, uow, owner, coordinator
         self.connection = uow.connection
-        self.sources, self.agents, self.archives, self.gaps, self.texts, self.senders = {}, {}, {}, {}, {}, {}
+        self.sources, self.agents, self.archives, self.gaps, self.memo, self.texts, self.senders = {}, {}, {}, {}, {}, {}, {}
         self.others = {}        # the chat messages ``rows`` left out because the owner did not write them, by item
 
     # ----- rows ------------------------------------------------------------------------------------------------------
@@ -731,7 +731,7 @@ class _Reading:
                 return {"type": "focus_card", "id": identity, "project_id": None, "title": title}
             source = {"type": kind, "id": identity, "project_id": project_id}
             from qorqut.inbox.thread_views import project
-            _, source = threads.resolve(self.ctx, {"source": source}, self.uow)
+            _, source = threads.resolve(self.ctx, {"source": source}, self.uow, self.memo)
             shown = project(threads, self.ctx, source, self.uow)
             return {"type": kind, "id": identity, "project_id": project_id, "title": shown.get("label"),
                     **({"project": shown["project_slug"]} if shown.get("project_slug") else {})}

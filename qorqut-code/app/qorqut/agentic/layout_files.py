@@ -20,7 +20,7 @@ from qorqut_system import private_files
 from .layout_inspection import inspect_git, inspect_runtime, read_legacy_tree, validate_catalog
 from .layout_intent import _conflict, _read_index, _safe_ancestors, incomplete_intents
 from .support import canonical, digest, relative
-from .upgrade import _unique, _write_private_temp, history_directory, prepare_upgrade, read_binding_bytes
+from .upgrade import _unique, _write_private_temp, history_directory, read_binding_bytes
 
 _AREAS = ('packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences')
 _LIMIT = 512 * 1024 * 1024

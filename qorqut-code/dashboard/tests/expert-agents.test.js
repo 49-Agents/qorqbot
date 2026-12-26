@@ -476,6 +476,45 @@ test('a group folds its rows away, keeps the unread dot, and stays folded when t
   } finally { await browser.close(); }
 });
 
+test('the rows come back after one failed read, though nothing in them changed', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.locator('.xa-row').first().waitFor();
+    await page.evaluate(async () => {
+      const read = window.api;
+      window.api = async () => { throw new Error('Could not read the sessions.'); };
+      await p.expertAgentsState.poll();
+      window.api = read;
+    });
+    assert.match(await page.locator('#xa-list').textContent(), /Could not read the sessions\./);
+    await page.evaluate(() => p.expertAgentsState.poll());
+    assert.equal(await page.locator('.xa-row').count(), 2);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('answers slower than the poll still reach the rows, and an older one never replaces a newer one', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.locator('.xa-row').first().waitFor();
+    await page.evaluate(() => {
+      window.answers = [];
+      const read = window.api;
+      window.api = async url => { const answer = await read(url); await new Promise(resolve => answers.push(resolve)); return answer; };
+      window.call = value => { sessions[0].name = sessions[0].display_name = value; };
+      window.polls = ['First', 'Second', 'Third'].map(value => { call(value); return p.expertAgentsState.poll(); });
+    });
+    await page.waitForFunction(() => answers.length === 3);
+    const shown = index => page.evaluate(async index => { answers[index](); await polls[index]; return document.querySelector('.xa-row[data-id="s1"] .ntrttl').textContent; }, index);
+    assert.equal(await shown(0), 'First');
+    assert.equal(await shown(2), 'Third');
+    assert.equal(await shown(1), 'Third');
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('a double-click renames in the row; a poll while typing keeps the text and Escape restores the name', {skip: !available}, async () => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {

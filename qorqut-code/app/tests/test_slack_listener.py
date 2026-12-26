@@ -194,6 +194,32 @@ class Receiving(unittest.TestCase):
         self.assertEqual(seen, ["Ev1", "Ev2"])
         self.assertNotIn("SECRET", json.dumps(rig.listener.state()))
 
+    def test_a_message_the_host_was_too_busy_to_store_is_handed_over_again(self):
+        rig = Rig(self, [FakeSocket([hello(), message("Ev1", "a"), message("Ev2", "b"), TimeoutError()])])
+        busy, tried = [True, True], []
+
+        def store_note(event):
+            tried.append(event["event_id"])
+            if busy:
+                busy.pop()
+                raise DomainError("busy", "Operational storage is busy", retryable=True)
+            rig.events.append(event)
+        rig.listener.on_message = store_note
+        rig.run()
+        self.assertEqual(tried, ["Ev1", "Ev1", "Ev1", "Ev2"])
+        self.assertEqual([event["event_id"] for event in rig.events], ["Ev1", "Ev2"])
+
+    def test_a_refused_message_is_not_handed_over_again(self):
+        rig = Rig(self, [FakeSocket([hello(), message("Ev1", "a"), TimeoutError()])])
+        tried = []
+
+        def refuse(event):
+            tried.append(event["event_id"])
+            raise DomainError("validation_error", "No")
+        rig.listener.on_message = refuse
+        rig.run()
+        self.assertEqual(tried, ["Ev1"])
+
     def test_garbage_frames_are_skipped(self):
         rig = Rig(self, [FakeSocket(["not json", "[1]", "null", hello(), message("Ev1", "a")])]).run()
         self.assertEqual(len(rig.events), 1)

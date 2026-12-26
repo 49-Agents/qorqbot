@@ -3,14 +3,15 @@
 Guarantees: dormant (contacts nobody) while no connection record exists; every envelope that has an ``envelope_id`` is
 acknowledged at once, before it is processed; an event Slack redelivers (same ``event_id``) reaches ``on_message`` once; an
 event that names another workspace than the connected one is acknowledged and dropped; an exception in ``on_message`` is
-caught and never ends the loop; a dropped socket or a ``disconnect`` envelope reconnects with a fresh address, backing off
-1 s doubling to 60 s; a keys-no-longer-valid answer (``slack_reconnect_required``) stops the loop until the next ``start()``
+caught and never ends the loop, and a message the host could not store just then (a retryable ``DomainError``) is handed
+over again, as Slack will not repeat it; a dropped socket or a ``disconnect`` envelope reconnects with a fresh address,
+backing off 1 s doubling to 60 s; a keys-no-longer-valid answer (``slack_reconnect_required``) stops the loop until the next ``start()``
 and is told once to ``on_reconnect_required``, which is how the host shows Slack as needing attention. ``last_error`` is
 always one fixed word, never an exception text. Messages that arrive while the service is not running are not replayed."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 import json
 import logging
@@ -69,6 +70,7 @@ class Listener:
         self._connected, self._error, self._since = False, None, None
         self._team = None                   # the workspace of the record this connection was made from
         self._seen = OrderedDict()
+        self._waiting = deque(maxlen=SEEN_LIMIT)   # acknowledged messages ``on_message`` has not taken yet, oldest first
 
     def start(self) -> None:
         """Start the thread unless it is already running. Does nothing, and contacts nobody, with no connection record."""
@@ -144,6 +146,8 @@ class Listener:
             if record is None:
                 self._set(connected=False)
                 return
+            if self._team != record["team_id"]:
+                self._waiting.clear()
             self._team = record["team_id"]
             retry = 0
             try:
@@ -187,6 +191,7 @@ class Listener:
             try:
                 raw = socket.recv(timeout=POLL)
             except TimeoutError:
+                self._hand_over()
                 continue
             except Exception:
                 return greeted, "dropped"
@@ -230,7 +235,16 @@ class Listener:
         self._seen[event["event_id"]] = None
         while len(self._seen) > SEEN_LIMIT:
             self._seen.popitem(last=False)
-        try:
-            self.on_message(event)
-        except Exception:
-            pass   # one bad message never ends the loop; nothing about it is logged (it may hold message text)
+        self._waiting.append(event)
+        self._hand_over()
+
+    def _hand_over(self):
+        while self._waiting:
+            try:
+                self.on_message(self._waiting[0])
+            except DomainError as problem:
+                if problem.retryable:
+                    return
+            except Exception:
+                pass   # one bad message never ends the loop; nothing about it is logged (it may hold message text)
+            self._waiting.popleft()

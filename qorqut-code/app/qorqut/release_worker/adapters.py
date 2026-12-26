@@ -789,7 +789,7 @@ class ImmutablePackageAdapter(Adapter):
         if not isinstance(recipe, dict):
             return {"safe_to_retry": False, "observed": before, "reason": "adoption has no inspectable receipt recipe"}
         try:
-            artifact = _verify_staged_artifact(component, context)
+            _verify_staged_artifact(component, context)
             release_root = recipe["release_root"]
             target = Path(str(release_root)) / context.plan["release_id"] / component["id"]
             expected_digest = _stage_record(context, component["id"])["tree_digest"]
@@ -926,7 +926,7 @@ class IndependentEngineAdapter(Adapter):
                 return {"safe_to_retry": False, "observed": before, "reason": "recovery has no receipt-backed postcondition"}
             release = str(Path(component["deployment_recipe"]["release_root"]) / context.plan["release_id"])
             try:
-                artifact = _verify_staged_artifact(component, context)
+                _verify_staged_artifact(component, context)
                 expected_digest = _stage_record(context, component["id"])["tree_digest"]
                 if context.executor.tree_digest(Path(release)) != expected_digest:
                     raise ReleaseError("engine release artifact does not match recorded stage evidence")
@@ -949,7 +949,7 @@ class IndependentEngineAdapter(Adapter):
         recipe = component["deployment_recipe"]
         release = str(Path(recipe["release_root"]) / context.plan["release_id"])
         try:
-            artifact = _verify_staged_artifact(component, context)
+            _verify_staged_artifact(component, context)
             expected_digest = _stage_record(context, component["id"])["tree_digest"]
             if context.executor.tree_digest(Path(release)) != expected_digest:
                 raise ReleaseError("engine release artifact does not match recorded stage evidence")

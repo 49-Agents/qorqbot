@@ -20,7 +20,6 @@ REF_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}$"
 _REF_RE = re.compile(REF_PATTERN)
 OPERATION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
 _OPERATION_ID_RE = re.compile(OPERATION_ID_PATTERN)
-SHA256_PATTERN = r"^[0-9a-f]{64}$"
 
 Clock = Callable[[], datetime]
 
@@ -74,13 +73,6 @@ def is_id(value: Any) -> bool:
 
 def is_ref(value: Any) -> bool:
     return isinstance(value, str) and _REF_RE.match(value) is not None
-
-
-def split_ref(ref: str) -> tuple[str, str]:
-    if not is_ref(ref):
-        raise InvalidRequestError(f"Not an entry reference (package-id/entry-id): {ref!r}")
-    package_id, entry_id = ref.split("/", 1)
-    return package_id, entry_id
 
 
 def check_operation_id(value: Any, field: str = "operation_id") -> str:

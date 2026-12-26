@@ -20,7 +20,7 @@ class PrivateSignoffDeliveryTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.path = Path(temp.name).resolve() / 'operations.sqlite'
+        self.path = Path(temp.name).resolve() / 'operations.sqlite'  # the temporary folder is behind a symbolic link on macOS
         self.runtime = build_runtime(self.path.parent)
         self.addCleanup(self.runtime.database.close)
         self.inbox = InboxService(self.runtime.application, self.runtime.inbox.domains).register()

@@ -38,7 +38,7 @@ from .lookup import LOCATED, SignoffLookup
 from .prefix import SIGNOFF_ID, complete_signoff_id
 from . import questions
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
-from .notes import SignoffNotes, eligible, note_required
+from .notes import SignoffNotes, note_required
 from .notifications import SignoffNotifications
 from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection

@@ -10,12 +10,14 @@ from qorqut_operations.background.schedule import zone
 from .common import (
     HISTORY_LIMIT,
     json_loads_safe,
+    last_firing,
     make_history,
     make_item,
     parse_utc,
     principal_name,
     principal_ref,
     project_ref,
+    restamp,
     stamp_utc,
     table_exists,
 )
@@ -68,12 +70,7 @@ def _last_wakes(connection) -> dict[tuple[str | None, str], dict[str, Any]]:
         key = (row["project_id"], row["task_id"])
         if key in latest:
             continue
-        latest[key] = {
-            "at": stamp_utc(parse_utc(row["created_at"])),
-            "outcome": "woken",
-            "summary": f"Generation {row['snooze_generation']}",
-            "cost_usd": None,
-        }
+        latest[key] = last_firing(restamp(row["created_at"]), "woken", f"Generation {row['snooze_generation']}")
     return latest
 
 
@@ -125,16 +122,12 @@ def read_tasks(
                             "snooze_generation": row["snooze_generation"],
                         },
                         timezone=operational_tz,
-                        next_at=snooze_iso,
                         next_times=[snooze_iso] if snooze_iso else [],
                         status="snoozed",
                         status_reason=row["status"],
                         created_by=created_by,
                         created_by_id=row["created_by"],
-                        approved_by=None,
-                        approval=None,
                         last_firing=wakes.get((row["project_id"], row["id"])),
-                        archived_project=bool(proj and proj.get("archived")),
                     )
                 )
 
@@ -157,10 +150,7 @@ def read_tasks(
                         status=row["status"],
                         created_by=created_by,
                         created_by_id=row["created_by"],
-                        approved_by=None,
-                        approval=None,
                         last_firing=None,
-                        archived_project=bool(proj and proj.get("archived")),
                     )
                 )
 
@@ -179,7 +169,6 @@ def read_tasks(
                 who = _task_who(row, assigned, principals)
             else:
                 who = []
-            fired_dt = parse_utc(row["created_at"])
             history.append(
                 make_history(
                     id=f"{row['project_id'] or 'global'}:{row['id']}:{row['snooze_generation']}",
@@ -189,8 +178,8 @@ def read_tasks(
                     who=who,
                     scope="project" if row["project_id"] else "global",
                     project=proj,
-                    fired_at=stamp_utc(fired_dt) or row["created_at"],
-                    slot=stamp_utc(parse_utc(row["snoozed_until"])),
+                    fired_at=restamp(row["created_at"]) or row["created_at"],
+                    slot=restamp(row["snoozed_until"]),
                     outcome="woken",
                     summary=f"Generation {row['snooze_generation']}",
                 )

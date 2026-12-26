@@ -254,6 +254,9 @@ class BackgroundService:
     def _defer(self, job_id, seconds, *, state="queued"):
         with self.database.transaction() as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+            if row["state"] == "cancel_requested":
+                # The owner stopped it while it ran: the next pass ends it instead of running it again.
+                return self._update(row, {"claimed_by": None, "lease_until": None, "next_retry_at": None}, uow)
             return self._update(row, {"state": state, "claimed_by": None, "lease_until": None,
                 "next_retry_at": (self.clock() + timedelta(seconds=max(1, min(seconds, 3600)))).isoformat().replace('+00:00','Z')}, uow)
 

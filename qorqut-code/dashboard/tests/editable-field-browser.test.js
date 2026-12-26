@@ -10,6 +10,15 @@ try { ({chromium} = require('playwright')); } catch (_) { /* Optional local brow
 const executable = process.env.CHROME_PATH || chromium?.executablePath();
 const available = !!chromium && fs.existsSync(executable);
 const root = path.join(__dirname, '..');
+// The --sans font list as a computed style gives it back: Chrome on macOS rewrites BlinkMacSystemFont there.
+async function sansFont(page) {
+  const family = await page.evaluate(() => {
+    const probe = document.createElement('i'); probe.style.fontFamily = 'var(--sans)'; document.body.append(probe);
+    const {fontFamily} = getComputedStyle(probe); probe.remove(); return fontFamily;
+  });
+  assert.match(family, /^Inter,/);
+  return family;
+}
 // The Customer field helpers of tasks.js, which cannot load whole outside the dashboard.
 const tasksSource = fs.readFileSync(path.join(root, 'js/tasks.js'), 'utf8');
 const customerSource = tasksSource.slice(tasksSource.indexOf('const CUSTOMER_PROFILE_FIELDS'), tasksSource.indexOf('// `overviewOwned`'));
@@ -123,15 +132,14 @@ test('Customer panel fields share the field and one Save / Discard pair', {skip:
       const button = host.querySelector('[data-customer-save-state]'), state = host.querySelector('[data-customer-state]');
       const heading = host.querySelector('h4.ef-section-title'), nameLabel = host.querySelector('[data-customer-name]').closest('label');
       const fam = [...host.querySelectorAll('.editable-field, .ef-control')].map(e => getComputedStyle(e).fontFamily);
-      const sansValue = getComputedStyle(document.documentElement).getPropertyValue('--sans').trim();
       return {count: labels.length, styles: [...new Set(labels.map(style))], kindLabelTop: b(kind.closest('label')).top, companyLabelTop: b(company.closest('label')).top, kindTop: b(kind).top, companyTop: b(company).top,
         notesToSummary: b(summaryLabel).top - b(notes).bottom, buttonGap: b(button).top - b(state).bottom, buttonRight: b(button).right, stateRight: b(state).right, headingGap: b(nameLabel).top - b(heading).bottom,
-        fonts: [...new Set(fam)], sansValue};
+        fonts: [...new Set(fam)]};
     });
     assert.ok(customer.count >= 9); assert.equal(customer.styles.length, 1, customer.styles.join(' / '));
     assert.equal(customer.kindLabelTop, customer.companyLabelTop); assert.equal(customer.kindTop, customer.companyTop);
     assert.equal(customer.notesToSummary, 12); assert.equal(customer.buttonGap, 8); assert.equal(customer.buttonRight, customer.stateRight); assert.equal(customer.headingGap, 12);
-    assert.deepEqual(customer.fonts, [customer.sansValue]);
+    assert.deepEqual(customer.fonts, [await sansFont(page)]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -196,12 +204,88 @@ test('Task detail: every field shares the look and the approved gaps hold at res
     const fonts = await page.evaluate(() => ['[data-task-type]', '#td-due', '.tag-picker-input', '.task-child-add input', '[data-task-overview]', '.dtitle'].map(sel => {
       const c = getComputedStyle(document.querySelector(sel)); return {sel, family: c.fontFamily, spacing: c.letterSpacing, transform: c.textTransform};
     }));
-    const sans = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--sans').trim());
+    const sans = await sansFont(page);
     for (const f of fonts) { assert.equal(f.family, sans, f.sel); assert.ok(!/mono/i.test(f.family), f.sel); assert.equal(f.spacing, 'normal', f.sel); assert.equal(f.transform, 'none', f.sel); }
     const rows = await page.evaluate(() => ['#td-due', '.tag-picker-input', '.task-child-add input'].map(sel => { const r = document.querySelector(sel).getBoundingClientRect(); return {sel, left: r.left, height: r.height}; }));
     assert.equal(new Set(rows.map(r => r.left)).size, 1, JSON.stringify(rows)); assert.equal(new Set(rows.map(r => r.height)).size, 1, JSON.stringify(rows));
     const labels = await page.evaluate(() => [document.querySelector('[data-task-overview]').closest('label'), document.querySelector('.tdetail .k')].map(e => { const c = getComputedStyle(e); return [c.textTransform, c.fontSize, c.letterSpacing, c.fontWeight]; }));
     assert.deepEqual(labels[0], labels[1]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+// The Task dashboard as the record workspace mounts it, with a server that answers every write with the next revision.
+async function openTaskDetail(browser) {
+  const page = await browser.newPage({viewport: {width: 900, height: 1400}});
+  const errors = []; page.on('pageerror', e => errors.push(String(e)));
+  await page.setContent('<main id="host" style="width:620px;padding:20px"></main>');
+  await page.evaluate(() => {
+    window.esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+    window.uiFailure = e => String((e && e.message) || e); window.newRequestId = () => 'k'; window.toast = () => {};
+    window.uiReads = {read: (key, loader) => loader(), invalidate() {}};
+    window.saves = []; window.created = []; window.creating = [];
+    window.served = {id: 't1', title: 'Old title', status: 'open', revision: 1, project_id: 'p1', task_type: 'task', overview: 'Old overview', tags: ['one'], following: false,
+      created: '2026-01-01T00:00', updated: '2026-01-01T00:00', by: 'x', children: [], blocked_by: [], blocks: []};
+    window.post = async (url, body) => { window.saves.push(body.set); Object.assign(window.served, body.set, {revision: window.served.revision + 1}); return {task: {...window.served}}; };
+    window.workCall = async (project, name, args) => {
+      if (name === 'tasks_create') { window.created.push(args.title); await new Promise(resolve => window.creating.push(resolve)); return {task: {id: 'c1'}}; }
+      if (name === 'tasks_get') return {task: {...window.served}};
+      return {items: [], tags: []};
+    };
+    window.state = {project: 'p', projects: [{slug: 'p', id: 'p1', name: 'P'}], tasks: [], myTasks: []};
+    window.TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
+    for (const name of ['NAV_PROGRESS_ICON', 'AICONS', 'ICO_UPLOAD', 'ls']) window[name] = name === name.toUpperCase() ? '' : () => '';
+  });
+  for (const file of ['js/task-snooze.js', 'js/task-state.js', 'js/tags.js', 'js/editable-field.js', 'js/tasks.js']) await page.addScriptTag({path: path.join(root, file)});
+  await page.evaluate(() => {
+    window.taskProgressMount = () => ({dispose() {}}); window.workRelatedChips = () => {}; window.refreshTasks = () => {}; window.taskLinksMount = () => ({refresh() {}, dispose() {}});
+    window.tRefreshInBackground = () => {}; window.tFetchTask = async () => ({...window.served, project: {slug: 'p', id: 'p1', name: 'P'}});
+    tDetail({...window.served, project: {slug: 'p', id: 'p1', name: 'P'}}, {host: document.querySelector('#host'), embedded: true, onMount: next => { window.detail = next; }});
+  });
+  return {page, errors};
+}
+const noBrowser = !available && 'Local Playwright Chromium is unavailable';
+
+test('saving one Task field keeps what is typed and not saved in the others', {skip: noBrowser}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await openTaskDetail(browser);
+    const view = () => page.evaluate(() => ({title: document.querySelector('.dtitle').value, overview: document.querySelector('[data-task-overview]').value,
+      tags: [...document.querySelectorAll('.tag-chip > span')].map(n => n.textContent), dirty: window.detail.dirty(),
+      titleSave: !document.querySelector('.dtitle-wrap .ef-actions').hidden, typeSave: !document.querySelector('.task-type-detail .ef-actions').hidden, tagSave: !document.querySelector('[data-tags-save]').hidden}));
+    await page.locator('.dtitle').click(); await page.locator('.dtitle').fill('New title');
+    await page.locator('[data-task-overview]').click(); await page.locator('[data-task-overview]').fill('New overview');
+    await page.locator('.tag-picker-input').fill('two'); await page.locator('.tag-picker-input').press('Enter');
+    const typed = {title: 'New title', overview: 'New overview', tags: ['one', 'two'], dirty: true, titleSave: true, typeSave: true, tagSave: true};
+    assert.deepEqual(await view(), typed);
+    // The due date saves at once and draws the detail again.
+    await page.evaluate(() => { const due = document.querySelector('#td-due'); due.value = '2027-01-15'; due.dispatchEvent(new Event('change')); });
+    await page.waitForFunction(() => window.detail.el.querySelector('#td-due').defaultValue === '2027-01-15');
+    assert.deepEqual(await page.evaluate(() => window.saves), [{due: '2027-01-15'}]);
+    assert.deepEqual(await view(), typed);
+    // Saving one of them leaves the other two; what was saved is no longer an unsaved edit.
+    await page.locator('.dtitle-wrap .ef-save').click();
+    await page.waitForFunction(() => window.saves.length === 2 && document.querySelector('.dtitle').defaultValue === 'New title');
+    assert.deepEqual(await view(), {...typed, titleSave: false});
+    await page.locator('[data-save-type]').click();
+    await page.waitForFunction(() => window.saves.length === 3 && document.querySelector('[data-task-overview]').defaultValue === 'New overview');
+    assert.deepEqual(await view(), {...typed, titleSave: false, typeSave: false});
+    await page.locator('[data-tags-save]').click();
+    await page.waitForFunction(() => window.saves.length === 4 && !window.detail.dirty());
+    assert.deepEqual(await page.evaluate(() => window.saves.slice(1)), [{title: 'New title'}, {overview: 'New overview'}, {tags: ['one', 'two']}]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('a double click on Add child creates one child task', {skip: noBrowser}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await openTaskDetail(browser);
+    await page.locator('.task-child-add input').fill('Call the bank');
+    await page.evaluate(() => { const add = document.querySelector('[data-child-add]'); add.click(); add.click(); });
+    assert.deepEqual(await page.evaluate(() => window.created), ['Call the bank']);
+    await page.evaluate(() => window.creating.forEach(done => done()));
+    await page.waitForFunction(() => !document.querySelector('.task-child-add input').value && !document.querySelector('[data-child-add]').disabled);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

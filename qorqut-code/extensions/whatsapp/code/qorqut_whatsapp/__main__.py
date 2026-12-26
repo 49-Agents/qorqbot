@@ -15,7 +15,7 @@ from . import binding, privacy
 PRIVACY_OPTION = b"privacy-file"      # the option's name is in the bytes of every helper that knows it
 
 
-def install_reader(instance, agent_id, *, binary=None):
+def install_reader(instance, agent_id):
     """Copy the bundled helper and create one new private read-only binding, refusing replacement."""
     instance = Path(instance).absolute()
     if str(UUID(agent_id)) != agent_id or not instance.is_dir() or not binding.regular_path(instance):
@@ -25,8 +25,7 @@ def install_reader(instance, agent_id, *, binary=None):
         raise ValueError("A WhatsApp binding already exists; preserve it and use the documented offline update procedure")
     if not binding.socket_fits(binding.send_socket_path(instance)):
         raise ValueError("Use a shorter Qorqbot folder path for Unix socket support")
-    binary = Path(binary) if binary else binding.bundled_helper()
-    payload = binary.read_bytes()
+    payload = binding.bundled_helper().read_bytes()
     sha = hashlib.sha256(payload).hexdigest()
     installed = _place_helper(instance, payload, sha)
     binding.make_private(instance)

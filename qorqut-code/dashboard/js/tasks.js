@@ -12,7 +12,6 @@ const T_DONE_HOLD = 550;
 const T_DAY = 86400000;
 
 const SVG_TPLUS = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg>`;
-const SVG_TSEARCH = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`;
 const SVG_TINBOX = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`;
 
 const tShort = o => String(o || "").replace(/^(agent|human|system):/, "") || "unassigned";
@@ -43,10 +42,8 @@ let tPersonalLoaded = false, tPersonalError = null, tFetch = 0;
 let tPrincipal = null;              // principal_id of the last applied /me/tasks response; personal membership is only patched when known
 
 // ---------------------------------------------------------------- view (tabs)
-// Retired drawer views are no longer offered by shared task headers.
-const T_OVERVIEW_VIEWS = [];
-const T_VIEWS = ["tasks", "notes", "globalNotes", "projectNotes", "signoffs", "uploads", "routines", ...T_OVERVIEW_VIEWS];
-const T_GLOBAL_VIEWS = ["notes", "tasks", "signoffs", "uploads", "routines", ...T_OVERVIEW_VIEWS];
+const T_VIEWS = ["tasks", "notes", "globalNotes", "projectNotes", "signoffs", "uploads", "routines"];
+const T_GLOBAL_VIEWS = ["notes", "tasks", "signoffs", "uploads", "routines"];
 const T_VIEW_LABEL = { status: "Agent status", tasks: "Tasks", globalTasks: "Global tasks", notes: "Notes", globalNotes: "Global Notes", projectNotes: "Project notes", signoffs: "Signoffs", uploads: "Uploads", routines: "Routines", charts: "Charts", costs: "Costs", tables: "Tables", inbox: "Agent inbox", focus: "Focus", calendar: "Calendar", browser: "Browser", desktop: "Desktop", memory: "Working memory" };
 const T_VIEW_ICON = {
   workflow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12h-8M21 6H8M21 18h-8M3 6v4a2 2 0 0 0 2 2h3M3 10v6a2 2 0 0 0 2 2h3"/></svg>',
@@ -372,7 +369,6 @@ function tSection(key, rows, { label = key, canAdd = true, detailsOnly = false }
 const tTabId = (view, bodyId = "tbody") => `${bodyId === "tbody" ? "ttab" : `${bodyId}-tab`}-${view}`;
 function tTabs(views = T_VIEWS, active = tView, bodyId = "tbody") {
   if (bodyId === 'tbody' && state.scope !== 'global') views = views.filter(v => v !== 'notes');
-  if (bodyId !== 'tbody' || embeddedTaskPane) views = views.filter(v => !T_OVERVIEW_VIEWS.includes(v));
   return `<div class="ttabs" role="tablist" aria-label="${bodyId === "tbody" ? "Project panel" : "Agent pane"}"><div class="tind" hidden></div>${views.map(v => {
     const agentTasks = bodyId !== 'tbody' && v === 'globalTasks';
     // An undeclared workspace type still gets a labeled, icon-free tab.
@@ -449,14 +445,12 @@ function paintTasks() {
 // intervals below only ever touch the view that's currently active.
 function tSetView(v) {
   if (v === 'notes' && state.scope !== 'global' && state.project) v = 'tasks';
-  if (embeddedTaskPane && T_OVERVIEW_VIEWS.includes(v)) v = 'tasks';
   if (T_VIEWS.indexOf(v) < 0 || state.scope === "global" && !T_GLOBAL_VIEWS.includes(v) || state.scope !== "global" && ["globalNotes", "projectNotes"].includes(v) && !state.project) v = "tasks";
   if (["notes", "globalNotes", "projectNotes"].includes(tView) && v !== tView && ntEditState) { ntFlush().then(saved=>{if(saved)tSetView(v);}); return; }
   const from = tView;
   const tabFocused = document.activeElement && document.activeElement.closest(".ttabs");
   tView = v; ls("tview", v);
   const p = $("#taskspanel"); if (!p) return;
-  globalThis.ovDispose?.();
   p.innerHTML = tHead(); tWireHead(p, from);
   if (from === "signoffs" && v !== "signoffs" && typeof tPaintSignoffs === "function") tPaintSignoffs();
   if (v === "tasks") { tPaintSig = null; paintTasks(); }
@@ -464,8 +458,6 @@ function tSetView(v) {
   else if (v === "signoffs") { tPaintSignoffs(); }
   else if (v === "uploads") { tPaintUploads(); }
   else if (v === "routines") { tPaintRoutines(); }
-  else if (T_OVERVIEW_VIEWS.includes(v)) { globalThis.ovPaint?.(v); }
-  globalThis.ovViewChanged?.(v);
   if (tabFocused) p.querySelector(`.ttab[data-v="${v}"]`).focus({ preventScroll: true });
   if (typeof sgAttentionPaint === "function") sgAttentionPaint();
 }
@@ -599,7 +591,7 @@ function taskOpenReference(task, scopeSlug = undefined) {
   return agentOpenRecordReference(reference);
 }
 
-function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,navigate=null,relatedMount=null,onMount=null,onCanonical=null}={}) {
+function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,navigate=null,relatedMount=null,onMount=null,onCanonical=null,drafts=null}={}) {
   if (!host) return taskOpenReference(t, t.project || Object.hasOwn(t, 'project_id') ? undefined : state.project);
   if (!host && typeof modal !== "function") return toast("details need core modal()");
   const project = tSlug(t);
@@ -645,7 +637,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
   };
   const body = renderBody();
   // a write repaints the detail with the fresh task; not if the user closed it while the write was in flight
-  let m, surface = null, progress = null, typeEditor = null, related = null, outcomes = null;
+  let m, surface = null, progress = null, typeEditor = null, tagPicker = null, related = null, outcomes = null;
   const goTask = async (id, label) => {
     if (embedded && typeof navigate === 'function') return navigate({type:'task', id, project_id:t.project_id ?? null, project_slug:project,
       label:label || (t.children || []).find(child => child.id === id)?.title || t.parent?.title || id});
@@ -712,16 +704,27 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
       // The workspace owns subtype adoption. A handled result means it replaced (or deliberately
       // kept) this dashboard; an unhandled result continues with the ordinary same-type repaint.
       if (onCanonical && await onCanonical(fresh, {reload: false, body})) return;
-      await repaint(fresh);
+      await repaint(fresh, body.set);
     }
   };
-  const repaint = async fresh => {
+  // What is typed and not saved, other than what was just `sent`: a repaint for one field puts the others back.
+  const typeControls = el => [...el.querySelectorAll('.task-type-detail :is(input, select, textarea)')];
+  const unsaved = (sent = {}) => {
+    const title = m.el.querySelector('.dtitle'), tags = tagPicker.labels(), typed = typeEditor.dirty() ? taskTypeChanges(t, typeEditor.values()) : null;
+    return {
+      title: title._ef.dirty() && title.value.trim() !== sent.title ? title.value : null,
+      tags: !m.el.querySelector('[data-tags-save]').hidden && !taskSameValue(tags, sent.tags) ? tags : null,
+      type: typed && !taskSameValue(typed, sent) ? typeControls(m.el).map(input => input.type === 'checkbox' ? input.checked : input.value) : null,
+    };
+  };
+  const repaint = async (fresh, sent) => {
     if (!m.el.isConnected) return;
+    drafts = unsaved(sent);
     if (special && surface && String(fresh.id) === String(t.id) && fresh.task_type === t.task_type) { patchDetail(fresh); return; }
     const panelOpen = !!surface?.isOpen();
     leave();
     tDetail(fresh, {...(host ? {host, onClose} : {}), recordPanelOpen: panelOpen,
-      ...(embedded ? {embedded: true, navigate, relatedMount} : {}), onMount, onCanonical});
+      ...(embedded ? {embedded: true, navigate, relatedMount} : {}), onMount, onCanonical, drafts});
   };
   const wire = el => {
       typeEditor?.dispose();
@@ -823,6 +826,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
       const saveTags = el.querySelector('[data-tags-save]');
       const picker = tagPickerMount(el.querySelector('[data-tag-picker]'), {project, labels: t.tags || [], label: 'Tags', onChange: labels => { saveTags.hidden = JSON.stringify(labels) === JSON.stringify(tagNormalize(t.tags || [])); }});
       saveTags.onclick = () => again(t.id, { set: { tags: picker.labels() } });
+      tagPicker = picker;
       el.querySelectorAll('[data-open-task]').forEach(button => button.onclick = async () => {
         try { await goTask(button.dataset.openTask, button.title); }
         catch (error) { toast(uiFailure(error)); }
@@ -836,12 +840,26 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
         if (parent) again(t.id, { set: { parent_id: parent.id } });
       });
       el.querySelector('[data-parent-clear]')?.addEventListener('click', () => again(t.id, { set: { parent_id: null } }));
-      el.querySelector('[data-child-add]').onclick = async () => {
+      const childAdd = el.querySelector('[data-child-add]');
+      childAdd.onclick = async () => {
         const input = el.querySelector('.task-child-add input'), title = input.value.trim(); if (!title) return;
-        try { await workCall(project, 'tasks_create', { title, parent_id: t.id }); await repaint(await tFetchTask(project, t.id)); }
+        childAdd.disabled = true;
+        try { await workCall(project, 'tasks_create', { title, parent_id: t.id }); input.value = ''; await repaint(await tFetchTask(project, t.id)); }
         catch (error) { const box = el.querySelector('#td-error'); box.textContent = uiFailure(error); box.hidden = false; }
+        finally { childAdd.disabled = false; }
       };
-
+      if (drafts) {
+        const typed = drafts; drafts = null;
+        if (typed.title != null) { title.value = typed.title; titleField.edit(); title.dispatchEvent(new Event('input')); }
+        if (typed.tags) { picker.set(typed.tags); saveTags.hidden = taskSameValue(picker.labels(), tagNormalize(t.tags || [])); }
+        const controls = typeControls(el);
+        if (typed.type?.length === controls.length) controls.forEach((input, index) => {
+          const key = input.type === 'checkbox' ? 'checked' : 'value';
+          if (input[key] === typed.type[index]) return;
+          input[key] = typed.type[index]; input._ef?.edit();
+          for (const name of ['input', 'change']) input.dispatchEvent(new Event(name, {bubbles: true}));
+        });
+      }
   };
   if(host){
     m={el:host,close:()=>{teardown();if(host.isConnected){host.replaceChildren();onClose?.();}}};

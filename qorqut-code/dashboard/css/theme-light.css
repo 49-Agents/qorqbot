@@ -27,7 +27,7 @@
 :root[data-theme="light"] button.quiet:hover, :root[data-theme="light"] .btn.quiet:hover {
   background: var(--hover); color: var(--fg); border-color: var(--fg-3); }
 :root[data-theme="light"] .ttab:hover { background: var(--hover); color: var(--fg); }
-:root[data-theme="light"] .st-nav button:hover, :root[data-theme="light"] .st-choice button:hover { background: var(--hover); color: var(--fg); }
+:root[data-theme="light"] .st-choice button:hover { background: var(--hover); color: var(--fg); }
 :root[data-theme="light"] button.cx-link:hover { background: none; color: var(--fg); }
 
 /* Selected tab fill (hard-coded for dark in tasks.css, agent-workspace.css). */
@@ -39,17 +39,15 @@
 :root[data-theme="light"] .focus-group-chip[data-unread="true"] .focus-group-count,:root[data-theme="light"] .focus-filings-chip[data-unread="true"] .focus-filings-count{background:var(--fg);color:#fff;box-shadow:none}
 /* Unread markers on signoff chips, conversations and Focus rows are drawn white for the dark page. */
 :root[data-theme="light"] .focus-signoff-chip[data-unread="true"]::after,
-:root[data-theme="light"] .conversation-unread,
-:root[data-theme="light"] .agfocus-unread { background: var(--fg); border-color: transparent; box-shadow: none; }
+:root[data-theme="light"] .conversation-unread { background: var(--fg); border-color: transparent; box-shadow: none; }
 
 /* The agents' artwork is drawn in white for a dark page: a hairline keeps its shape on a light one. */
 :root[data-theme="light"] svg.qorqbot-agent { filter: drop-shadow(0 0 .6px rgba(0,0,0,.55)) drop-shadow(0 0 .6px rgba(0,0,0,.35)); }
 
 /* Settings and connectors */
 :root[data-theme="light"] .st-choice button[aria-checked="true"] { box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-:root[data-theme="light"] .st-switch i { background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
 :root[data-theme="light"] .envadd:hover { border-color: rgba(0,0,0,.25); }
-:root[data-theme="light"] .agents-menu, :root[data-theme="light"] .cmenu { border-color: var(--line-2); }
+:root[data-theme="light"] .cmenu { border-color: var(--line-2); }
 
 /* Floating surfaces drawn dark on purpose (the walkthrough card hard-codes its dark fills): keep them dark in light
    mode by giving them the dark tokens back, so their text and buttons stay legible. */

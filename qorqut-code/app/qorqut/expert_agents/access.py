@@ -72,12 +72,7 @@ def catalog_for(class_def, application, resolver, *, grant=None) -> Catalog:
         readable = frozenset(name for name, mode in modes.items() if mode == "allow")
         eligible = frozenset(descriptor.name for descriptor in registry.installed()
                              if _agent_read(descriptor) and descriptor.name in readable) - SESSION_EXCLUDED
-        context_names = frozenset(name for name in eligible if _is_context(name))
-        operational_names = eligible - context_names
-        if operational:
-            granted |= operational_names
-        if context:
-            granted |= context_names
+        granted |= {name for name in eligible if (context if _is_context(name) else operational)}
     missing = []
     for name in getattr(tools, "add", ()) or ():
         descriptor = _installed(registry, name)
@@ -272,7 +267,7 @@ def _group_of(registry, extensions, name):
 
 def _agent_read(descriptor) -> bool:
     """A read the coordinator can be offered over MCP: not owner-only, and exposed to the agent route."""
-    return descriptor.effect_kind == "read" and "mcp" in descriptor.exposure and not descriptor.owner_only
+    return descriptor.effect_kind == "read" and _offered(descriptor)
 
 
 def _offered(descriptor) -> bool:
@@ -309,12 +304,10 @@ def _coordinator(uow):
     return Principal(row["id"], row["kind"], row["display_name"])
 
 
-def _coordinator_modes(database, registry, resolver, *, uow=None) -> dict[str, str]:
+def _coordinator_modes(database, registry, resolver) -> dict[str, str]:
     """The names of the coordinator's effective tool list with the mode he holds each in (allow or Signoff); the role's
     policy otherwise. A caller with no store of its own reads the same registry through the role's policy."""
-    if uow is not None:
-        principal = _coordinator(uow)
-    elif database is not None:
+    if database is not None:
         with database.read() as read:
             principal = _coordinator(read)
     else:

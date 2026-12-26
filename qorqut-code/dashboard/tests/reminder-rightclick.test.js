@@ -110,7 +110,7 @@ test('a due reminder note offers In 1 hour, Tomorrow and Done wired to snooze an
   assert.deepEqual(Array.from(notes[0].actions,a=>a.label),['In 1 hour','Tomorrow','Done']);
   await notes[0].actions[0].run();assert.match(writes[0].url,/schedules_message_snooze$/);assert.equal(writes[0].args.occurrence_id,'one');assert.equal(writes[0].args.at,undefined);assert.equal(writes[0].args.revision,undefined);
   const hour=Date.parse(writes[0].args.until)-Date.now();assert.ok(hour>3500000&&hour<3700000);
-  await notes[0].actions[1].run();assert.equal(new Date(writes[1].args.until).getHours(),9);
+  await notes[0].actions[1].run();assert.equal(new Date(writes[1].args.until).getUTCHours(),9);
   await notes[0].actions[2].run();assert.match(writes[2].url,/schedules_message_dismiss$/);assert.equal(writes[2].args.occurrence_id,'one');assert.equal(writes[2].args.revision,undefined);
   // The due list is one schedules_list call for the owner's due reminders.
   assert.ok(ctx.listCalls.length>=1);assert.deepEqual(ctx.listCalls[0],{shape:'reminder',due:true,limit:100,recipient_id:'owner'});

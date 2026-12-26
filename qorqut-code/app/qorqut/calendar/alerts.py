@@ -10,8 +10,9 @@ calendar that Fastmail also shows) makes one reminder. The reminders are deliver
 transport (Telegram), the Focus bell and the dashboard's alert sound.
 
 A reminder whose event was cancelled, declined, moved or deleted is cancelled, and so is one whose event has started
-(its due card has done its work). The ids made here are kept in a small private file, so those are found again after a
-restart. All-day events get no reminder."""
+(its due card has done its work). When the event comes back to that start, a reminder cancelled here is scheduled again
+unless it has already fired; one the owner cancelled stays cancelled. The ids made here are kept in a small private file, so
+those are found again after a restart. All-day events get no reminder."""
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -165,6 +166,13 @@ class CalendarAlerts:
             # Best effort: a lost id is kept again on the next read that still lists its event.
             LOG.debug("Calendar alert ids not saved", exc_info=True)
 
+    @staticmethod
+    def withdrawn(uow, identity):
+        """Whether ``apply`` cancelled this reminder (it names no actor; a person or agent is named) before it ever fired."""
+        return uow.connection.execute(
+            "SELECT 1 FROM schedules WHERE id=? AND status='ended' AND updated_by IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM reminder_occurrences WHERE reminder_id=schedules.id)", (identity,)).fetchone() is not None
+
     def apply(self, uow):
         """Make the reminders the latest read asks for and cancel the ones it no longer does; start the next read."""
         self.kick()
@@ -185,10 +193,14 @@ class CalendarAlerts:
         before = dict(tracked)
         for identity, alert in wanted.items():
             row = service.load(uow, identity)
-            if row is None and alert["at"] > now:
+            if alert["at"] > now and (row is None or self.withdrawn(uow, identity)):
+                when = {"kind": "once", "at": timing.stamp(alert["at"])}
                 try:
-                    service.create(uow, ctx, {"id": identity, "text": alert["text"], "time_critical": True},
-                                   {"kind": "once", "at": timing.stamp(alert["at"])}, now=now)
+                    if row is None:
+                        service.create(uow, ctx, {"id": identity, "text": alert["text"], "time_critical": True}, when, now=now)
+                    else:
+                        service.schedule_update(uow, row, {"when_json": service.normalize_when(when, now), "status": "active",
+                                                           "paused_reason": None, "paused_by": None}, owner, now)
                 except DomainError as error:
                     # One alert that cannot be made must never roll back the whole pass (it writes nothing before it raises).
                     if error.code != "validation_error":
@@ -210,7 +222,7 @@ class CalendarAlerts:
                 continue
             row = service.load(uow, identity)
             if row is not None and row["sched_status"] != "ended":
-                service.cancel(uow, ctx, identity)
+                service.cancel_row(uow, row, None, now)
             del tracked[identity]
         if tracked != before:
             self.remember(tracked)

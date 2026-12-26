@@ -9,7 +9,6 @@ from qorqut_operations.contracts import DomainError
 
 
 _PRIVATE = {"turn_id", "lease_id", "turn_token"}
-_SELECTORS = {"consumer_id", "browser_key"}
 
 
 class BrowserHandles:
@@ -20,11 +19,8 @@ class BrowserHandles:
     def call(self, actor, action, body):
         if any(body.get(key) is not None for key in _PRIVATE):
             raise DomainError("validation_error", "Use a browser handle; lease credentials are managed by the server")
-        return self._native(actor, action, body)
-
-    def _native(self, actor, action, body):
-        """A native handle only names a lease-free configured browser session: the caller's own, or the managed desktop the
-        configured Ordubashy selected (the handle itself carries that choice)."""
+        # A native handle only names a lease-free configured browser session: the caller's own, or the managed desktop the
+        # configured Ordubashy selected (the handle itself carries that choice).
         handle = body.get("handle")
         if handle is None or action == "acquire":
             if handle is not None:

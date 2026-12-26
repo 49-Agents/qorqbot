@@ -13,10 +13,8 @@ FIRINGS = 'schedule_firings'
 TABLES = (SCHEDULES, FIRINGS)
 INDEXES = ('schedules_status_next', 'schedule_firings_schedule')
 
-SCOPES = ('global', 'project')
 ACTION_KINDS = ('session', 'message', 'script')
 STATUSES = ('active', 'paused', 'ended')
-CLAIM_OUTCOMES = ('claimed', 'skipped_overlap', 'skipped_invalid', 'claim_failed')
 
 TABLE_SPECS = {
     SCHEDULES: TableSpec(('id',), 'project_id'),

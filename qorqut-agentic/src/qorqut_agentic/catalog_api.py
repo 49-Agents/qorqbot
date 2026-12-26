@@ -25,7 +25,6 @@ MAX_ISSUES = 100
 class CatalogReader:
     def __init__(self, ctx: LayerContext) -> None:
         self.ctx = ctx
-        self._reads = threading.local()
         self._snapshot = threading.local()
         # One last parsed catalogue container, published only by a snapshot that
         # passed its exit verification. It is never an authorization or a
@@ -45,9 +44,6 @@ class CatalogReader:
 
     def _load(self):
         catalog = self._active_catalog()
-        if catalog is not None:
-            return catalog
-        catalog = getattr(self._reads, "catalog", None)
         if catalog is not None:
             return catalog
         source = DiskSource(self.ctx.tree)
@@ -153,27 +149,6 @@ class CatalogReader:
                     self._remember_catalog(source, catalog)
             except (StateConflictError, UnsafePathError, OSError) as exc:
                 raise RevisionConflictError("Authored catalogue changed during read snapshot") from exc
-
-    @contextmanager
-    def read_session(self):
-        """Reuse one parsed catalog within a synchronous read projection.
-
-        Nested sessions on this thread share it; other threads and later calls
-        do not. The caller checks fresh revisions outside its outermost session
-        to detect edits during the projection. Each read retains its existing
-        lock and recovery checks; no authoring lock is held across the caller.
-        """
-        if getattr(self._reads, "catalog", None) is not None:
-            yield
-            return
-        with self.ctx.store.lock(exclusive=False):
-            self.ctx.require_no_recovery(publications_only=True)
-            catalog = self._load()
-        self._reads.catalog = catalog
-        try:
-            yield
-        finally:
-            del self._reads.catalog
 
     def list(
         self,

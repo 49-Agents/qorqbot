@@ -32,12 +32,6 @@ function recordListsMounted(p, s) {
   return !!s && !s.dead && p.recordLists === s && p.view === s.key;
 }
 
-// A poll reads only while the pane is the one on screen (the tick runs for every mounted renderer).
-function recordListsLive(p, s) {
-  if (!recordListsMounted(p, s)) return false;
-  return typeof agpadActive === 'function' ? agpadActive(p) : true;
-}
-
 // A record whose parent in this project's group is a Story is nested under it; every other record is a top-level row.
 function recordListsGroup(group) {
   const section = document.createElement('section');

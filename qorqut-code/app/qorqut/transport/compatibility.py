@@ -369,7 +369,7 @@ class DashboardCompatibility:
             return response(self.invoke(context, "learnings_intake_status", {"learning_id": tail[1]}))
         if len(tail) == 2 and tail[0] == "jobs":
             return response(self.invoke(context, "jobs_get", {"job_id": tail[1]}))
-        return self.document_get(request, context, project, tail)
+        return self.document_get(request, context, tail)
 
     def project_post(self, request, context, project, tail, body):
         if tail == ["env"]:
@@ -433,7 +433,7 @@ class DashboardCompatibility:
                 raise DomainError("not_found", "Task endpoint is not registered")
             result = self.invoke(context, operation, args, self.options(body, revision=current["revision"]))
             return response(result) if result.status != "ok" else JSONResponse({"task": self.task_view(context, plain(result.data["task"]))})
-        return self.document_post(request, context, project, tail, body)
+        return self.document_post(context, tail, body)
 
     @staticmethod
     def journal_uploads(documents, uow):
@@ -700,7 +700,7 @@ class DashboardCompatibility:
         result["graph"] = self.data(context, "context_graph_get", {})
         return result
 
-    def document_get(self, request, context, project, tail):
+    def document_get(self, request, context, tail):
         if tail == ["notes"]:
             def produce():
                 tag = request.query_params.get("tag")
@@ -819,7 +819,7 @@ class DashboardCompatibility:
         return JSONResponse({**result.to_dict(), "ok": True, "id": PurePosixPath(document["path"]).stem,
             "document_id": document["id"], "path": document["path"].removeprefix("context/")}, status_code=202)
 
-    def document_post(self, request, context, project, tail, body):
+    def document_post(self, context, tail, body):
         if tail[:1] == ["notes"]:
             domain = tail[0]
             checked_fields(body, {"title", "content", "pinned", "date", "statuses", "ordubashy_visible", "expected_content_hash", "task_ids", "tags",

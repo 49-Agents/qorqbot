@@ -109,6 +109,6 @@ class ExtensionRestarts:
             profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
         if profile is None:
             return "not_open"
-        restarted = restart_session(self.chat, profile, None, f"extensions:{uuid.uuid4().hex}",
+        restarted = restart_session(self.chat, profile, f"extensions:{uuid.uuid4().hex}",
                                     "an extension change")
         return "restarted" if restarted else "failed"
