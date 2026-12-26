@@ -1,6 +1,7 @@
 """Durable delegation is retired: the capability grants nothing but a stored profile that holds it still reads, the tools, the
 role skill, the dispatcher routes and the host process are gone, adoption takes the capability out of stored profiles, and a role
 published before the retirement still loads."""
+from importlib.util import find_spec
 import inspect
 from pathlib import Path
 import re
@@ -13,7 +14,6 @@ from qorqut.agents.models import AgentProfile
 from qorqut.bootstrap import binding, client, handoff_worker, preparation
 from qorqut.catalog.packages import validate_policy
 from qorqut.migration import package_adoption
-from qorqut.release_worker import plugin_adoption
 from qorqut_agentic.behavior import workspace
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError
@@ -103,7 +103,9 @@ class RemovedPartsTest(unittest.TestCase):
         from qorqut.service import web
         self.assertNotIn("/api/agent/delegation", inspect.getsource(web))
 
+    @unittest.skipUnless(find_spec("qorqut.release_worker.plugin_adoption"), "the packages leave the release worker out")
     def test_plugin_adoption_keeps_its_cli_version_check(self):
+        from qorqut.release_worker import plugin_adoption
         self.assertTrue(plugin_adoption.supported_cli_version("codex-cli 0.155.1"))
         self.assertFalse(plugin_adoption.supported_cli_version("codex-cli 0.155"))
         self.assertFalse(plugin_adoption.supported_cli_version(None))
