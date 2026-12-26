@@ -132,9 +132,9 @@ const fill=id=>{enter(id,'location','Use the garden.');enter(id,'materials','Bri
     done('stale').click();await wait(100);const stale=posts.filter(p=>p.id==='stale');
     out.staleDeliberateRetry=stale.length===2 && stale[0].body.idempotency_key!==stale[1].body.idempotency_key && stale[1].body.expected_status_revision===2;
     out.unknown=!done('unknown') && /could not be loaded/.test(q('unknown','.sg-detailnotice').textContent);
-    const legacyAction=done('draft').textContent;
+    const draftActions=[...hosts.draft.querySelectorAll('[data-sg="respond"]')].map(b=>b.dataset.answer+':'+b.textContent.trim()).join();
     const draft=q('draft','.sg-draft-editor');draft.value='Edited draft';draft.dispatchEvent(new Event('input',{bubbles:true}));await views.draft.refresh();
-    out.legacyDraft=draft===q('draft','.sg-draft-editor') && draft.value==='Edited draft' && legacyAction==='Return draft' && !!q('draft','[data-sg="save-draft"]');
+    out.legacyDraft=draft===q('draft','.sg-draft-editor') && draft.value==='Edited draft' && draftActions==='reject:Reject,approve:Approve' && !!q('draft','[data-sg="save-draft"]');
     enter('notnow','location','Erase me');button('notnow','location','yes').click();
     const notNow=(id,qid)=>q(id,`[data-question-id="${qid}"] [data-question-not-now]`);
     notNow('notnow','location').click();

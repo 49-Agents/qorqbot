@@ -71,7 +71,8 @@ function sgSendTimeHtml(s) {
 function sgItemStatus(s, labels) {
   if (s.held_until) return `Approved · Goes out ${sgSendTime(s.held_until)}`;
   if (s.state === 'answered' && s.decision?.talk_first) return 'Talk first';
-  if (s.input?.kind === 'draft_review' && s.state === 'answered') return 'Draft returned';
+  // A draft answered before it had Approve and Reject was only returned.
+  if (s.input?.kind === 'draft_review' && s.state === 'answered') return {approve: 'Approved', reject: 'Rejected'}[s.decision?.draft_answer] || 'Draft returned';
   if (sgIsAcknowledge(s) && s.state === 'answered') return 'Acknowledged';
   if (sgIsBrowserAction(s) && s.state === 'answered') return s.decision?.selected_choices?.[0] === 'done' ? 'Done' : s.decision?.selected_choices?.[0] === 'not_done' ? 'Could not do it' : labels[s.state];
   if (sgIsApproveReject(s) && s.state === 'answered') { const id = s.decision?.selected_choices?.[0]; if (id === 'approve') return 'Approved'; if (id === 'reject') return 'Rejected'; }
@@ -309,7 +310,7 @@ function sgDraftProblem(s, values, final = false) {
     const value = values[field.id];
     if (typeof value !== 'string' || value.length > 16000) return `${field.label} must contain at most 16000 characters.`;
     if (field.multiline === false && /[\r\n]/.test(value)) return `${field.label} must be a single line.`;
-    if (final && field.required && !value.trim()) return `${field.label} is required before returning the draft.`;
+    if (final && field.required && !value.trim()) return `${field.label} is required before approving the draft.`;
   }
   return Object.values(values).reduce((n, value) => n + value.length, 0) > 32000 ? 'Draft content must contain at most 32000 characters.' : '';
 }
@@ -1356,7 +1357,7 @@ function sgCreateView(options) {
   };
   // The decision carries on from module-level state (`sg.busy`, `sg.receipts`): `resolvedNotified` stops the answer from resolving it twice.
   function leaveAtOnce(receipt, s) {
-    receipt.instant = true; receipt.resolvedNotified = true; receipt.noun = sgDecisionNoun(receipt.action, s);
+    receipt.instant = true; receipt.resolvedNotified = true; receipt.noun = sgDecisionNoun(receipt.body.draft_answer || receipt.action, s);
     receipt.keepalive = sgKeepalive(receipt.body);
     sg.notSaved.delete(s.id); sg.changed.delete(s.id); sgDetails.delete(s.id);
     const edit = receipt.body.draft_values && reviewEdits.get(s.id);
@@ -1484,7 +1485,7 @@ function sgCreateView(options) {
         // Inline action cards drop the visible label: the one-line field is named by aria-label and placeholder. Questions keep "Answer".
         const unlabeled = !s.input || sgIsDraftReview(s) || sgIsAsk(s) || sgIsBrowserAction(s) || sgIsAcknowledge(s) || sgIsQuestionnaire(s);
         const offered = Array.isArray(s.input?.choices) && s.input.choices.length && s.input.selection_mode !== "none";
-        const placeholder = sgIsBrowserAction(s) || sgIsApproveReject(s) ? "Add a note (optional)" : sgIsAsk(s) && !sgIsQuestionnaire(s) ? (offered ? "Something else…" : "Your answer") : sgIsDraftReview(s) ? "Add feedback…" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Add a comment…" : rejectionNeedsMessage(s) ? "Add a reason to reject…" : "Add a note…";
+        const placeholder = sgIsBrowserAction(s) || sgIsApproveReject(s) || sgIsDraftReview(s) && !s.input.notes_required ? "Add a note (optional)" : sgIsAsk(s) && !sgIsQuestionnaire(s) ? (offered ? "Something else…" : "Your answer") : sgIsDraftReview(s) ? "Add a note…" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Add a comment…" : rejectionNeedsMessage(s) ? "Add a reason to reject…" : "Add a note…";
         feedback.innerHTML = `${unlabeled ? "" : `<label class="sg-label" for="${fieldId}">${sgIsDraftReview(s) ? "Feedback" : s.input ? "Answer" : "Message to send with decision"} ${requirement}</label>`}<textarea id="${fieldId}" class="sg-feedback${!s.input ? " sg-decision-feedback" : ""}" rows="${!s.input || options.inline || sgIsDraftReview(s) || sgIsAsk(s) || sgIsBrowserAction(s) || sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? 1 : 3}"${!s.input ? ' wrap="off"' : ""} spellcheck="true"${unlabeled ? ` aria-label="${sgIsDraftReview(s) ? "Feedback" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Comment" : sgIsBrowserAction(s) ? "Note" : sgIsAsk(s) ? "Answer" : "Message to send with decision"} ${requirement}" placeholder="${placeholder}"` : ""}></textarea>`;
         feedback.querySelector("textarea").value = draft(s);
       }
@@ -1502,7 +1503,10 @@ function sgCreateView(options) {
       controls = answers.shown ? `<div class="sg-actions">${laterButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
     else if (sgIsApproveReject(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
       controls = answers.shown ? `<div class="sg-actions">${laterButton(s, locked)}<button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
-    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${laterButton(s, disabled)}<button type="button" class="sg-approve sg-primary-action" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
+    else if (sgIsDraftReview(s)) { const answers = browserAnswerState(s), edit = reviewEdits.get(s.id);
+      const locked = answers.disabled || edit && (edit.saving || edit.receipt || edit.revision !== s.status_revision) ? " disabled" : "";
+      controls = answers.shown ? `<div class="sg-actions">${laterButton(s, disabled)}<button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
+    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${laterButton(s, disabled)}<button type="button" class="sg-approve sg-primary-action" data-sg="respond"${disabled}>${sgIsAsk(s) ? 'Send' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
     if (busy?.unknown) controls += `<p class="sg-notice" role="status">The response was lost. Checking the saved decision...</p><button type="button" class="btn-line btn-sm sg-command" data-sg="reconcile"${busy.checking ? " disabled" : ""}>Check decision</button>`;
@@ -1808,7 +1812,7 @@ function sgCreateView(options) {
     }
     if (receipt.action === 'respond' && receipt.body.draft_values) {
       const returned = s.decision?.draft_values, submitted = receipt.body.draft_values;
-      const matches = s.state === 'answered' && returned && Object.keys(returned).length === Object.keys(submitted).length
+      const matches = s.state === 'answered' && returned && s.decision.draft_answer === receipt.body.draft_answer && Object.keys(returned).length === Object.keys(submitted).length
         && Object.entries(submitted).every(([key, value]) => returned[key] === value)
         && (s.decision.notes || '') === (receipt.body.notes?.trim() ? receipt.body.notes : '')
         && JSON.stringify([...(s.decision.selected_choices || [])].sort()) === JSON.stringify([...(receipt.body.selected_choices || [])].sort());
@@ -1959,18 +1963,22 @@ function sgCreateView(options) {
           return;
         }
       } else {
-        if (sgIsDraftReview(s)) {
+        const reviewing = sgIsDraftReview(s), rejecting = reviewing && answer === 'reject';
+        if (reviewing) {
+          if (!['approve', 'reject'].includes(answer)) return;
           const edit = reviewEdits.get(s.id);
           if (edit && (edit.saving || edit.receipt || edit.revision !== s.status_revision)) return;
           body.draft_values = {...(edit?.values || sgDraftValues(s))};
-          const problem = sgDraftProblem(s, body.draft_values, true);
+          // Rejecting may leave a required field empty; the edits go along either way.
+          body.draft_answer = answer;
+          const problem = sgDraftProblem(s, body.draft_values, !rejecting);
           if (problem) { html(sg.mount.querySelector('.sg-detail:not([hidden]) .sg-detailnotice'), errorHtml(problem)); return; }
         }
         body.notes = draft(s);
         const byButton = sgIsBrowserAction(s) || sgIsApproveReject(s);
         body.selected_choices = byButton ? [answer] : sg.choices.get(draftKey(s)) || [];
         if (byButton && !(s.input.choices || []).some(c => c.id === answer)) return;
-        if ((s.input.selection_required && !body.selected_choices.length && !body.notes.trim()) || (s.input.notes_required && !body.notes.trim())) {
+        if ((s.input.selection_required && !rejecting && !body.selected_choices.length && !body.notes.trim()) || (s.input.notes_required && !body.notes.trim())) {
           const notice = sg.mount.querySelector('.sg-detail:not([hidden]) .sg-detailnotice');
           html(notice, errorHtml('Complete the required answer before submitting.')); return;
         }

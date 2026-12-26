@@ -27,7 +27,7 @@ from .ports import Tool
 
 LOG = logging.getLogger(__name__)
 DECISIONS = ("approve", "reject", "retry", "respond", "amend")
-RESPONSE_FIELDS = ("selected_choices", "answers", "draft_values", "talk_first")
+RESPONSE_FIELDS = ("selected_choices", "answers", "draft_values", "draft_answer", "talk_first")
 NEXT_STEP = ("Say read_back to the owner. Call signoff_confirm with this token only after they answer it with a clear yes.")
 READ_FIRST = ("read_back does not say what this approves: it names no person, words or thing. Read the card with "
               "signoff_get and tell the owner what it does before asking for the yes. ")
@@ -128,25 +128,27 @@ def planned(signoff, decision, given) -> tuple[dict, str]:
         raise DomainError("validation_error", "answers is for a form with several questions")
     selected = given.get("selected_choices") or []
     values = {"notes": note or "", "selected_choices": selected}
-    validate_response(form, values["notes"], selected)
+    draft, answer = signoff.get("draft_review"), given.get("draft_answer")
+    if draft is None and {"draft_values", "draft_answer"} & given.keys():
+        raise DomainError("validation_error", "This is not a draft review")
+    if draft is not None and answer not in ("approve", "reject"):
+        raise DomainError("validation_error", "A draft review needs draft_answer: approve or reject")
+    validate_response({**form, "selection_required": False} if answer == "reject" else form, values["notes"], selected)
     labels = [choice["label"] for choice in form["choices"] if choice["id"] in selected]
     said = ([f"the choice {', '.join(map(_quoted, labels))}"] if labels else []) + (
         [f"the words {_quoted(note)}"] if note else [])
-    draft = signoff.get("draft_review")
     if draft is None:
-        if "draft_values" in given:
-            raise DomainError("validation_error", "This is not a draft review")
         if acknowledges(form) and not said:
             return values, f"Mark {title} as read?"
         return values, f"Answer {title}" + (f" with {' and '.join(said)}" if said else "") + "?"
     current, changes = draft["values"], given.get("draft_values") or {}
     if not isinstance(changes, dict) or set(changes) - set(current):
         raise DomainError("validation_error", f"The draft's fields are: {', '.join(current)}")
-    values["draft_values"] = {**current, **changes}
+    values |= {"draft_values": {**current, **changes}, "draft_answer": answer}
     labelled = {field["id"]: field["label"] for field in form["draft_fields"]}
     changed = [f"{labelled[name]} changed to {_quoted(value)}" for name, value in changes.items() if value != current[name]]
     said = (changed or ["the text unchanged"]) + said
-    return values, f"Send back the draft {title} with {' and '.join(said)}?"
+    return values, f"{answer.capitalize()} the draft {title} with {' and '.join(said)}?"
 
 
 def _edit(signoff, decision, named, note, changes) -> tuple[dict, str]:
@@ -166,7 +168,7 @@ def _edit(signoff, decision, named, note, changes) -> tuple[dict, str]:
 
 
 def _answers(form, title, note, given) -> tuple[dict, str]:
-    if "selected_choices" in given or "draft_values" in given:
+    if {"selected_choices", "draft_values", "draft_answer"} & given.keys():
         raise DomainError("validation_error", "This form has several questions: pass answers")
     answers = given.get("answers")
     if isinstance(answers, list):
@@ -388,7 +390,7 @@ def tools(parts, gate) -> list:
         Tool("signoff_prepare",
              "Step 1 of deciding a Signoff; changes nothing. Returns a sentence to read back to the owner and a token. "
              "approve or reject an action; amend to save an edit without approving; retry a failed one; respond to a "
-             "question or report.",
+             "question, report or draft review.",
              {"type": "object", "required": ["signoff_id", "decision"], "properties": {
                  "signoff_id": text,
                  "decision": {"type": "string", "enum": list(DECISIONS)},
@@ -398,6 +400,7 @@ def tools(parts, gate) -> list:
                  "selected_choices": {"type": "array", "items": text, "description": "respond: chosen choice ids"},
                  "answers": {"type": "array", "items": {"type": "object"},
                              "description": "respond to several questions: [{question_id, selected_choices, notes, not_now}]"},
+                 "draft_answer": {"enum": ["approve", "reject"], "description": "respond to a draft review: required"},
                  "draft_values": {"type": "object", "description": "respond to a draft review: only the fields to change"},
                  "talk_first": {"type": "boolean", "description": "respond: the owner wants to talk before answering"}}},
              signoffs.prepare),

@@ -288,7 +288,8 @@ class SignoffService(ApprovedWork):
         if attention.get("priority_updated_by"):
             attention["priority_updated_by_name"] = name_of(attention["priority_updated_by"])
         mail = row["category"] == "input_request" and ports.email is not ABSENT
-        decided = {"approve": "approved", "reject": "rejected", "respond": "acknowledged" if to_read else "answered"}
+        decided = {"approve": "approved", "reject": "rejected"}
+        decided["respond"] = "acknowledged" if to_read else decided.get((decision or {}).get("draft_answer"), "answered")
         value = {
             **{name: row[name] for name in SHOWN}, "title": preview["title"], "input": form, "attention": attention, "decision": decision,
             "decision_state": decided.get(kind, "unknown" if historical else "pending"), "actionable": waiting,
@@ -817,11 +818,12 @@ class SignoffService(ApprovedWork):
 
     @_answered
     def respond(self, context, signoff_id, *, proposal_revision, payload_hash, expected_status_revision, idempotency_key, notes=UNSET,
-                selected_choices=UNSET, draft_values=UNSET, answers=UNSET, talk_first=UNSET):
-        """The owner's answer to a request. ``talk_first`` sends it back with nothing filled in, to talk about it."""
+                selected_choices=UNSET, draft_values=UNSET, draft_answer=UNSET, answers=UNSET, talk_first=UNSET):
+        """The owner's answer to a request. ``talk_first`` sends it back with nothing filled in, to talk about it; a draft is
+        approved or rejected (``draft_answer``), and either keeps the fields as the owner edited them."""
         given = {name: value for name, value in (
-            ("notes", notes), ("selected_choices", selected_choices), ("draft_values", draft_values), ("answers", answers),
-            ("talk_first", talk_first)) if value is not UNSET}
+            ("notes", notes), ("selected_choices", selected_choices), ("draft_values", draft_values),
+            ("draft_answer", draft_answer), ("answers", answers), ("talk_first", talk_first)) if value is not UNSET}
         submitted = plain(given)
         _require_binding("Response requires the current binding and an idempotency key", proposal_revision, expected_status_revision, idempotency_key)
         with self.database.transaction() as uow:
@@ -846,7 +848,8 @@ class SignoffService(ApprovedWork):
             else:
                 decision |= {"message_id": say(text), "selected_choices": selected}
             if draft is not None:
-                decision |= {"draft_values": draft, "draft_revision": self.drafts.save(context, row, draft, uow)["revision"]}
+                decision |= {"draft_answer": covered["draft_answer"], "draft_values": draft,
+                             "draft_revision": self.drafts.save(context, row, draft, uow)["revision"]}
             if talk_first is True:
                 decision["talk_first"] = True
             row = self._update(row, {"state": "answered", "decision_json": self.submissions.capture(context, row, submitted, decision, uow)}, uow)
@@ -879,11 +882,17 @@ class SignoffService(ApprovedWork):
         else:
             require("answers" not in given, "Answers require a version-2 question form")
             chosen, draft = given.get("selected_choices"), given.get("draft_values")
-            text, selected = validate_response(form, text, [] if chosen is None else chosen)
+            answer = given.get("draft_answer")
+            require(answer in ("approve", "reject") if is_draft(row) else "draft_answer" not in given,
+                    "A draft review, and only that, is answered with draft_answer approve or reject")
+            # A rejected draft may leave open what an approved one must have.
+            text, selected = validate_response({**form, "selection_required": False} if answer == "reject" else form,
+                                               text, [] if chosen is None else chosen)
             covered = {"notes": text, "selected": selected}
             if is_draft(row):
-                require(draft is not None, "Returning a draft requires its complete edited fields")
-                draft = covered["draft_values"] = validate_values(row, draft, final=True)
+                require(draft is not None, "Answering a draft requires its complete edited fields")
+                draft = validate_values(row, draft, final=answer == "approve")
+                covered |= {"draft_values": draft, "draft_answer": answer}
             require(draft is None or is_draft(row), "Draft values are only accepted for draft reviews")
         if answers is None:
             return covered, None, text, selected, draft

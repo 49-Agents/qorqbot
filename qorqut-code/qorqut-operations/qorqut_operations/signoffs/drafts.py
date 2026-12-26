@@ -1,4 +1,4 @@
-"""The versions of a draft that the owner edits. Saving one, or returning it, sends nothing."""
+"""The versions of a draft that the owner edits. Saving one, or answering the draft, sends nothing."""
 
 import json
 
@@ -33,7 +33,7 @@ def validate_values(row, values, *, final=False):
         text = values[field["id"]]
         require(isinstance(text, str) and len(text) <= 16000, "Draft fields must be text of at most 16000 characters")
         require(field.get("multiline", True) or not {*"\r\n"} & {*text}, "Single-line draft fields cannot contain line breaks")
-        require(not (final and field.get("required")) or text.strip(), f"{field['label']} is required before returning the draft")
+        require(not (final and field.get("required")) or text.strip(), f"{field['label']} is required before approving the draft")
     require(sum(map(len, values.values())) <= 32000, "Draft content must contain at most 32000 characters")
     return dict(values)
 

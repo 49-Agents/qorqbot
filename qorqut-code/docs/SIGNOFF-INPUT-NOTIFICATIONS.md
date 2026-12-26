@@ -6,8 +6,8 @@ approval or execution bindings. The shared application, SQLite, existing MCP,
 and dashboard HTTP transports remain authoritative.
 
 For editable content, use [Draft reviews](DRAFT-REVIEWS.md): the same input
-request lifecycle with owner-edited fields, saved versions and a returned draft.
-Returning a draft is separate from approval to execute an action.
+request lifecycle with owner-edited fields, saved versions, and Approve or Reject.
+Approving a draft is the owner's yes to its text; an action with its own approval card still needs that card.
 
 ## Agent operations
 

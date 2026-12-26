@@ -57,8 +57,8 @@ CHOICE_HELP = {
 KINDS = {"input_request": "Question"}
 # The forms that only the dashboard answers: the title's kind, the help line and what a reaction is told.
 IN_APP = {
-    "draft_review": ("Draft review", "Edit and return the draft in the dashboard. Replies add comments; reactions do not return the draft.",
-                     "Edit and return this draft in the dashboard; a reaction does not return it. "),
+    "draft_review": ("Draft review", "Edit, approve or reject the draft in the dashboard. Replies add comments; reactions do not answer the draft.",
+                     "Edit, approve or reject this draft in the dashboard; a reaction does not answer it. "),
     "acknowledge": ("For your attention", "Acknowledge it in the dashboard. Replies add comments; reactions do not acknowledge.",
                     "Acknowledge this in the dashboard; a reaction does not acknowledge it. "),
 }
