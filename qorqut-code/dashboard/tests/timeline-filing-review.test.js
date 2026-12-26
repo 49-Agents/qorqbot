@@ -82,13 +82,13 @@ const pending = (id, operation = 'timeline_file') => ({id, operation_name: opera
 const detail = (id, extra = {}) => ({...pending(id), preview: filing([{action: 'add', kind: 'fact', text: 'Fact ' + id}]), ...extra});
 const settle = async (times = 6) => { for (let i = 0; i < times; i++) await new Promise(resolve => setImmediate(resolve)); };
 
-test('two or more filings collapse into one group chip; one filing and other approvals stay as they are', async () => {
+test('two or more filings collapse into one group chip, apart from the other approvals; one filing keeps its own', async () => {
   const many = queue([pending('a'), pending('b'), pending('c', 'tasks_update')]);
   const dispose = many.context.queue.mountSignoffs(many.host);
   await settle();
   assert.match(many.host.innerHTML, /data-filings-group/);
   assert.match(many.host.innerHTML, /Filings to review · 2/);
-  assert.match(many.host.innerHTML, /data-signoff-key="c"/);
+  assert.match(many.host.innerHTML, /data-signoff-group="approval"[^>]*aria-label="Signoffs · 1/);
   assert.doesNotMatch(many.host.innerHTML, /data-signoff-key="a"/);
   dispose();
   const one = queue([pending('a')]);

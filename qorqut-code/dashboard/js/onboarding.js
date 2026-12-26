@@ -425,16 +425,19 @@ const onboarding = (() => {
   // The first Signoff after a first walkthrough: the tour's card and dimming, pointing at that Signoff's icon in Focus. The server
   // arms it when a first walkthrough ends (installations that finished one earlier never see it); the attention queue calls this
   // whenever it paints Signoffs. Shown once: clicking the Signoff, the close button or Esc ends it.
-  const hintChip = () => hintKey ? [...document.querySelectorAll(`.focus-signoff-chip[data-signoff-key="${CSS.escape(hintKey)}"]`)].find(visible) || null : null;
-  function hintClick(event) { if (!card?.contains(event.target) && event.target.closest?.('.focus-signoff-chip[data-signoff-key]')) dispose(); }
+  // hintKey is the icon's own selector: a kind's stack, or a Signoff that has an icon of its own.
+  const HINT_CHIPS = '.focus-signoff-chip:is([data-signoff-key],[data-signoff-group])';
+  const hintChip = () => hintKey ? [...document.querySelectorAll(hintKey)].find(visible) || null : null;
+  function hintClick(event) { if (!card?.contains(event.target) && event.target.closest?.(HINT_CHIPS)) dispose(); }
   function signoffHint() {
     if (hint !== 'armed' || root || _modal || document.hidden || agentWorkspaceEmbedded()) return;
-    const chip = [...document.querySelectorAll('.focus-signoff-chip[data-signoff-key]')].find(visible);
+    const chip = [...document.querySelectorAll(HINT_CHIPS)].find(visible);
     if (!chip) return;
     hint = 'shown';
     post('/root/onboarding', {signoff_hint: 'shown'}).catch(() => {});
     create(); setWelcome(false); stepTargetReady = false; card.classList.remove('is-wide');
-    hintKey = chip.dataset.signoffKey;
+    hintKey = chip.dataset.signoffGroup ? `.focus-signoff-chip[data-signoff-group="${CSS.escape(chip.dataset.signoffGroup)}"]`
+      : `.focus-signoff-chip[data-signoff-key="${CSS.escape(chip.dataset.signoffKey)}"]`;
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
       <h2 id="onboarding-title" class="onboarding-signoff-title">your first signoff</h2>
       <p id="onboarding-description">${SIGNOFF_HINT}</p>`;

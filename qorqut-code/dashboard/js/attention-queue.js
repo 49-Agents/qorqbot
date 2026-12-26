@@ -164,7 +164,7 @@ const attentionQueue=(()=>{
     }
   }
   // The list behind a queue chip: a Focus surface with one row per pending Signoff of the kind, oldest first, repainted by paintSignoffs.
-  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
+  const groupOne={approval:'Signoff',request:'Request',rule:'Rule',browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
   // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
   const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
   // Message and email rows show who the Signoff is to. The recipient comes from one read of each Signoff (its preview), cached by revision, at most four reads at once.
@@ -463,9 +463,9 @@ const attentionQueue=(()=>{
   const isFiling=s=>s.operation_name==='timeline_file';
   // A pending Signoff that work is waiting on: its chip and its row carry a red frame.
   const signoffBlocking=s=>s?.state==='pending' && !!s.attention?.blocking;
-  // Seven kinds collapse into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
-  const groupKinds=['browser','message','email','learning','read','question','session'];
-  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',session:'Sessions',reminders:'Reminders'};
+  // Every kind but a filing (which has its own chip above) collapses into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
+  const groupKinds=['approval','request','rule','browser','message','email','learning','read','question','session'];
+  const groupLabels={approval:'Signoffs',request:'Requests',rule:'Rules',browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',session:'Sessions',reminders:'Reminders'};
   // After one is closed, the next to open is the most recent one older than it (walking down from newest), else the newest left.
   const createdTime=s=>Date.parse(s?.created_at)||0;
   const newestNext=(list,closed,time)=>{
@@ -474,9 +474,10 @@ const attentionQueue=(()=>{
   };
   const groupList=(kind,host)=>{const at=s=>Date.parse(s.created_at);return shownSignoffs(host).filter(s=>signoffKind(s)===kind).sort((a,b)=>at(a)-at(b)||0);};
   const unconfirmed=()=>signoffsRemembered?' disabled data-unconfirmed="true"':'';
+  // The plain approvals' chip always wears the clipboard; a message to an Expert agent among them keeps its bolt on its own row.
   const groupChip=(kind,list)=>{
     const unread=!signoffsRemembered && list.some(s=>signoffUnread(s.id)),blocking=list.some(signoffBlocking),unsaved=list.some(s=>notSaved.has(s.id)),label=groupLabels[kind];
-    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-signoff-group="${kind}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${label} · ${list.length}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${label} (${list.length})${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(list[0])}<span class="focus-group-count">${list.length}</span></button>`;
+    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-signoff-group="${kind}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${label} · ${list.length}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${label} (${list.length})${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(kind==='approval'?{}:list[0])}${unsaved?'<span class="focus-signoff-notsaved">Not saved</span>':''}<span class="focus-group-count">${list.length}</span></button>`;
   };
   // Every due reminder is one bell chip with a count; its list opens on click.
   const remindersChip=list=>{

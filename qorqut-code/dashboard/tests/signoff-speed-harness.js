@@ -29,4 +29,10 @@ async function open(setup=()=>{}, {viewport={width:900,height:800},before}={}) {
   return {page,errors,context,close:()=>context.close()};
 }
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-module.exports={browserTest,open,sleep};
+// Approvals share one icon on the strip, so a Signoff is looked up behind it: `openSignoff` opens one card with no list in between
+// (a list would read its first rows ahead), and `waitingIs` waits until the icon counts that many (no icon is 0).
+const STACK='[data-signoff-group="approval"]';
+const openSignoff=async(page,id)=>{await page.waitForSelector(STACK+':not([data-unconfirmed])');await page.evaluate(id=>attentionQueue.openSignoff(id),id);};
+const waiting=page=>page.evaluate(stack=>Number(document.querySelector(stack+' .focus-group-count')?.textContent||0),STACK);
+const waitingIs=(page,count)=>page.waitForFunction(([stack,count])=>Number(document.querySelector(stack+' .focus-group-count')?.textContent||0)===count,[STACK,count]);
+module.exports={browserTest,open,sleep,STACK,openSignoff,waiting,waitingIs};

@@ -3,11 +3,11 @@
 // The next Signoff is already loaded: once a card has painted and the browser is idle, the Signoff that would open next (or the first
 // rows of an open queue list) is read into a cache, and opening one from the cache paints it at once and checks it in the background.
 const assert=require('node:assert/strict');
-const {browserTest,open,sleep}=require('./signoff-speed-harness');
+const {browserTest,open,sleep,STACK,openSignoff}=require('./signoff-speed-harness');
 
 const APPROVE='.sg-detail-footer [data-sg="approve"]:not([disabled])';
-const chip=id=>`[data-signoff-key="${id}"]`;
-const three=rig=>{rig.add(rig.make.approval('s1'));rig.add(rig.make.approval('s2'));rig.add(rig.make.approval('s3'));};
+// Newest first, so s2 is the one that opens after s1 (the next most recent of the stack).
+const three=rig=>{['s1','s2','s3'].forEach((id,i)=>rig.add(rig.make.approval(id,{created_at:new Date(Date.now()-(10+i)*60000).toISOString()})));};
 const gets=(page,pattern,from=0)=>page.evaluate(([source,from])=>rig.log.slice(from).filter(r=>r.method==='GET' && new RegExp(source).test(r.path)),[pattern.source,from]);
 const mark=page=>page.evaluate(()=>rig.log.length);
 const hold=(page,pattern)=>page.evaluate(source=>{window.gate=rig.hold((method,path)=>method==='GET' && new RegExp(source).test(path));},pattern.source);
@@ -15,8 +15,7 @@ const hold=(page,pattern)=>page.evaluate(source=>{window.gate=rig.hold((method,p
 browserTest('after the first card paints, exactly one read goes ahead, for the Signoff that would open next',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(500);
@@ -30,8 +29,7 @@ browserTest('after the first card paints, exactly one read goes ahead, for the S
 browserTest('reading ahead marks nothing as viewed',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(500);
@@ -45,14 +43,13 @@ browserTest('reading ahead marks nothing as viewed',async()=>{
 browserTest('opening a Signoff that was read ahead paints it with no read before the paint, then checks it once in the background',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(300);
     await hold(page,/^\/root\/signoffs\/s2$/);
     const from=await mark(page);
-    await page.click(chip('s2'));
+    await openSignoff(page,'s2');
     await page.waitForSelector(APPROVE);   // painted and ready while the background read is still held
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Change s2');
     const during=await gets(page,/^\/root\/signoffs\/s2$/,from);
@@ -70,14 +67,13 @@ browserTest('opening a Signoff that was read ahead paints it with no read before
 browserTest('a background read that finds a change merges it and says so',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(300);
     // The server changes s2 without a change event reaching this page.
     await page.evaluate(()=>{rig.signoffs.s2={...rig.signoffs.s2,status_revision:2,title:'Change s2 (edited)',attention:{blocking:false,urgent:false,reason:'Edited reason'}};});
-    await page.click(chip('s2'));
+    await openSignoff(page,'s2');
     await page.waitForSelector('.sg-changed');
     assert.equal((await page.locator('.sg-changed').textContent()).trim(),'This Signoff changed while you were reading it.');
     assert.match(await page.locator('.sg-attention-meta').textContent(),/Edited reason/);
@@ -88,15 +84,14 @@ browserTest('a background read that finds a change merges it and says so',async(
 browserTest('a list row with another revision than the read-ahead copy does not use the copy',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(300);
     // The server moves s2 on and the chips read the list again (no change event, so the copy is not dropped).
     await page.evaluate(()=>{rig.signoffs.s2={...rig.signoffs.s2,status_revision:2};return attentionQueue.refreshSignoffs(false,['signoffs']);});
     await hold(page,/^\/root\/signoffs\/s2$/);
-    await page.click(chip('s2'));
+    await openSignoff(page,'s2');
     await sleep(400);
     assert.equal(await page.locator(APPROVE).count(),0,'not painted from the stale copy');
     assert.equal(await page.evaluate(()=>sgDetails.has('s2')),false,'and the stale copy is dropped');
@@ -212,10 +207,9 @@ browserTest('a read acknowledgement queue reads its first three rows ahead, one 
 browserTest('the owner session is read once for two opens',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
-    await page.click(chip('s2'));
+    await openSignoff(page,'s2');
     await page.waitForFunction(()=>document.querySelector('.agfocus-surface-title').textContent==='Change s2');
     await page.waitForSelector(APPROVE);
     await sleep(300);
@@ -227,15 +221,14 @@ browserTest('the owner session is read once for two opens',async()=>{
 browserTest('a change event does not empty the read-ahead copies: the next open still paints from the copy',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(300);
     await page.evaluate(()=>storeNotify('signoffs',null));
     await sleep(600);
     await hold(page,/^\/root\/signoffs\/s2$/);
-    await page.click(chip('s2'));
+    await openSignoff(page,'s2');
     await page.waitForSelector(APPROVE);   // painted from the copy while the background read is still held
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Change s2');
     await page.evaluate(()=>gate.release());
@@ -355,8 +348,7 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
 browserTest('a copy is dropped when a list read no longer lists the Signoff as pending, and kept while it does',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector(APPROVE);
     await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/s2'));
     await sleep(300);
@@ -375,9 +367,9 @@ browserTest('a copy is dropped when a list read no longer lists the Signoff as p
 browserTest('with the detail still being read, the card shows the title and reason and its Approve is off; it turns on when the detail arrives',async()=>{
   const {page,errors,close}=await open(three);
   try {
-    await page.waitForSelector(chip('s1'));
+    await page.waitForSelector(STACK);
     await hold(page,/^\/root\/signoffs\/s1$/);
-    await page.click(chip('s1'));
+    await openSignoff(page,'s1');
     await page.waitForSelector('.sg-detail-footer [data-sg="approve"]');
     assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Change s1');
     assert.equal(await page.locator('.sg-detail-footer [data-sg="approve"]').isDisabled(),true);
