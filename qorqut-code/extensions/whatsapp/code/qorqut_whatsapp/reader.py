@@ -12,6 +12,7 @@ quotes the query.
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from datetime import datetime
 import http.client
 import hashlib
@@ -228,6 +229,48 @@ def search_messages(client, args, rules):
                 left_out.append({"why": name, "matches": len(page["messages"]),
                                  **({"more": True} if page.get("next_before") else {}), "with": wider})
     return {**answer, "left_out": left_out} if left_out else answer
+
+
+SHARED_FIELDS = ("chat_id", "state", "edited", "source")     # said once for a page: what most of its messages hold
+SPEAKER_FIELDS = ("sender", "sender_name", "from_me")        # said once for each speaker of a page
+ROW_FIELDS = ("sent_at", "kind", "text", "id")               # in every row, around the speaker's label
+COLUMNS = ("sent_at", "who", "kind", "text", "id", "more")
+
+
+def speaker_page(page, limit):
+    """A page of one chat's messages with its repeated facts said once: ``shared`` holds what every message has unless its row
+    says otherwise, ``speakers`` each sender under a short label, and each message is a row of ``columns``; ``more`` holds its
+    other fields. Every field of every message can be read back exactly: the row's value where it has one, else the shared one.
+
+    ``page`` stays as it is when it holds several chats, when this form is not shorter, or when it is over ``limit``
+    characters: the transport shortens a long result, and must not cut the columns off a row."""
+    messages = page.get("messages")
+    needed = ("chat_id", *SPEAKER_FIELDS, *ROW_FIELDS)
+    if (not messages or any(field not in message for message in messages for field in needed)
+            or len({message["chat_id"] for message in messages}) != 1):
+        return page
+    shared = {}
+    for key in SHARED_FIELDS:
+        if all(key in message for message in messages):     # a row could not say that it lacks a shared field
+            most, *next_most = Counter(message[key] for message in messages).most_common(2)
+            # A tie goes to the first message's value.
+            shared[key] = messages[0][key] if next_most and next_most[0][1] == most[1] else most[0]
+    labels, speakers, rows = {}, {}, []
+    for message in messages:
+        speaker = {key: message[key] for key in SPEAKER_FIELDS}
+        who = json.dumps(speaker)       # one label for each exact sender, never merged by name
+        if who not in labels:
+            side = "Me" if speaker["from_me"] else "Other"
+            labels[who] = side + str(1 + sum(label.startswith(side) for label in labels.values()))
+            speakers[labels[who]] = speaker
+        row = [message["sent_at"], labels[who], message["kind"], message["text"], message["id"]]
+        more = {key: value for key, value in message.items()
+                if key not in needed and (key not in shared or value != shared[key])}
+        rows.append([*row, more] if more else row)
+    compact = {"shared": shared, "speakers": speakers, "columns": list(COLUMNS), "messages": rows,
+               **{key: value for key, value in page.items() if key != "messages"}}
+    size = len(json.dumps(compact, separators=(",", ":")))
+    return compact if size <= limit and size < len(json.dumps(page, separators=(",", ":"))) else page
 
 
 _FOLD = str.maketrans({"ı": "i", "ə": "e", "æ": "ae", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ŋ": "n", "ħ": "h"})

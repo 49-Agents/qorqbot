@@ -35,7 +35,7 @@ from .applying import CONFLICTS, NO_EXECUTOR, ApprovedWork, file_changes
 from .dependencies import note_write
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
 from .inputs import ACKNOWLEDGE_SQL, InputRequests, acknowledges, browser_action, validate_response
-from .listing import STATES, Condition, list_signoffs, make_cursor, read_cursor
+from .listing import STATES, Condition, list_pending, list_signoffs, make_cursor, read_cursor
 from .lookup import LOCATED, SignoffLookup
 from .notes import SignoffNotes, note_required
 from .notifications import SignoffNotifications
@@ -375,6 +375,10 @@ class SignoffService(ApprovedWork):
 
     def _list_operation(self, context, arguments, options, uow):
         return list_signoffs(self, self._reader(context, arguments, uow), arguments, uow, SEARCH_WINDOW)
+
+    def pending_index(self, context, proposer, uow):
+        """``list_pending`` for this caller. The caller of this method has authorized the list."""
+        return list_pending(self, self._context(context, uow), proposer, uow)
 
     def recent_outcomes(self, context, uow, *, since, limit, until=None):
         """The newest decided cards by their last change, from ``since`` and before ``until``."""

@@ -672,6 +672,16 @@
       "line": 22
     },
     {
+      "id": "mcp-short-no-shared-rule",
+      "source": "qorqut-code/app/qorqut/transport/mcp_short.py",
+      "line": 32
+    },
+    {
+      "id": "mcp-short-tool-forms-leave-out-these-rules",
+      "source": "qorqut-code/app/qorqut/transport/mcp_short.py",
+      "line": 80
+    },
+    {
       "id": "init-read-the-installed-workspace-types-with-each-type",
       "source": "qorqut-code/app/qorqut/workspaces/__init__.py",
       "line": 120

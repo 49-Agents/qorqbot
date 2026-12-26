@@ -75,6 +75,17 @@ class DiscoveryCacheTests(unittest.TestCase):
         self.assertIn('note', others[0].inputSchema['properties'])
         self.assertIn('relay', ordubashy[0].inputSchema['properties'])
 
+    def test_the_short_form_is_ordubashys_alone_and_never_shared_through_the_cache(self):
+        listed = []
+        for coordinator in (True, False, None, True, False):  # None: who is calling cannot be told
+            with patch.object(self.transport, '_may_relay', return_value=coordinator):
+                tool, = self.transport._discover_tools([row(aliases=())])
+            listed.append(tool.inputSchema['properties']['project_id'])
+        short, whole = {'type': 'string'}, mcp.OPTION_SCHEMAS['project_id']
+        self.assertEqual(listed, [short, whole, whole, short, whole])
+        # This fixture has no store to ask, so the real check cannot tell: the forms stay whole.
+        self.assertIsNone(self.transport._may_relay(SimpleNamespace(principal=SimpleNamespace(id='x'))))
+
     def test_the_handoff_tool_is_kept_loaded_for_ordubashy_only(self):
         self.registry.descriptor.name = mcp.HANDOFF
         self.registry.get = lambda name: self.registry.descriptor

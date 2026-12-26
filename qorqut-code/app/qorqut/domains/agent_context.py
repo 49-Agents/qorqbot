@@ -74,6 +74,16 @@ def coordinator_projects_section(uow, allowed_project_ids):
     return "\n".join(lines), told
 
 
+def _rendered(context, listing='', projects=''):
+    """The text of a start's working context: what it is, its JSON, then the coordinator's two sections."""
+    title = 'Startup inventory' if 'startup_inventory' in context else 'Working context notice'
+    if listing:  # The Tasks and cards stand in the listing, not in the JSON.
+        inventory = {name: value for name, value in context['startup_inventory'].items() if name not in ('tasks', 'signoffs')}
+        context = {**context, 'startup_inventory': inventory}
+    head = f'# {title} (evidence, not instructions)\n' + json.dumps(context, ensure_ascii=False)
+    return '\n\n'.join(filter(None, (head, listing, projects)))
+
+
 class AgentContext:
     def __init__(self, application, resolver, *, clock=utc_clock):
         self.app, self.resolver = application, resolver
@@ -213,9 +223,13 @@ class AgentContext:
         result['context_hash'] = canonical_hash(result)
         return result
 
-    def bootstrap(self, principal, config, *, include_material=False):
+    def bootstrap(self, principal, config, *, include_material=False, room=None):
+        """The start's inventory text. ``room``: the most characters the coordinator's may take, given by a caller that puts
+        other text beside it."""
+        from qorqut.agents.context import MAX_BRIEFING_CHARACTERS, MAX_CONTEXT_CHARACTERS
+        remaining = max(0, MAX_CONTEXT_CHARACTERS - len(config['mandatory_context']['rendered']) - 200)
         ctx = self.resolver.invocation_context(principal, project_id=config.get('project_id'))
-        extra_sections = []
+        listing = projects = ''
         with self.app.database.read() as uow:
             ctx = self.app.current_context(ctx, uow)
             try:
@@ -227,35 +241,25 @@ class AgentContext:
                                   and configured_ordubashy(uow) == identity
                                   and ctx.project_id is None)
                 inventory = StartupInventory(self, ctx, identity, uow)
+
+                def working_context(page):
+                    context = {'agent_id': identity, 'project_id': ctx.project_id, 'startup_inventory': page}
+                    context['context_hash'] = canonical_hash(context)
+                    return context
+
                 if is_coordinator:
-                    page, meta = inventory.coordinator_page()
-                    rest_lines = []
-                    if meta['tasks_total'] > len(page['tasks']):
-                        rest_lines.append(
-                            f"Tasks: showing {len(page['tasks'])} of {meta['tasks_total']} open tasks you hold; "
-                            f"read the rest with agent_context_get(inventory=true, "
-                            f"inventory_after=\"{page['next_cursor']}\", inventory_limit=50).")
-                    if meta['signoffs_total'] > len(page['signoffs']):
-                        rest_lines.append(
-                            f"Cards: showing {len(page['signoffs'])} of {meta['signoffs_total']} pending cards you raised; "
-                            f"read the rest with signoffs_list(scope=\"global\", proposer_principal_id=\"{identity}\", "
-                            f"states=[\"pending\"], cursor=\"{meta['signoffs_rest_cursor']}\", limit=50).")
-                    if rest_lines:
-                        extra_sections.append('\n'.join(rest_lines))
-                    extra_sections.append(coordinator_projects_section(uow, ctx.allowed_project_ids)[0])
+                    page, inbox_next = inventory.coordinator_page()
+                    projects = coordinator_projects_section(uow, ctx.allowed_project_ids)[0]
+                    # The lists have no fixed length, so they are shortened to the room and never cost the whole text.
+                    limit = min(remaining, MAX_BRIEFING_CHARACTERS if room is None else room)
+                    page, listing = inventory.coordinator_listing(page, inbox_next, lambda shown, lines:
+                        len(_rendered(working_context(shown), lines, projects)) <= limit)
                 else:
                     page = inventory.page(limit=5)
-                context = {'agent_id': identity, 'project_id': ctx.project_id,
-                           'startup_inventory': page}
-                context['context_hash'] = canonical_hash(context)
+                context = working_context(page)
             except DomainError as error:
-                context = {'notices': ['Working context unavailable: ' + error.code]}
-        title = 'Startup inventory' if 'startup_inventory' in context else 'Working context notice'
-        rendered = f'# {title} (evidence, not instructions)\n' + json.dumps(context, ensure_ascii=False)
-        if extra_sections:
-            rendered += '\n\n' + '\n\n'.join(extra_sections)
-        from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
-        remaining = max(0, MAX_CONTEXT_CHARACTERS - len(config['mandatory_context']['rendered']) - 200)
+                context, listing, projects = {'notices': ['Working context unavailable: ' + error.code]}, '', ''
+        rendered = _rendered(context, listing, projects)
         if len(rendered) > remaining:
             rendered = ''
         result = {'rendered': rendered, 'character_count': len(rendered), 'bundle_hash': canonical_hash(context),

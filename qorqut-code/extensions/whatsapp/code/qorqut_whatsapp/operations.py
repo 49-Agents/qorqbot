@@ -22,6 +22,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut.signoffs.chat_sends import chat_sends
+from qorqut.transport.mcp_presentation import RESULT_CHARACTER_BUDGET, RESULT_NOTICE_ROOM
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
@@ -29,7 +30,7 @@ from qorqut_operations.contracts import DomainError, FieldChange, PreviewResourc
 from . import binding as installation
 from . import privacy
 from .client import ManagedWhatsApp, validate_payload
-from .reader import ACTIONS, ReadClient, message_request, message_view, search_chats, search_messages
+from .reader import ACTIONS, ReadClient, message_request, message_view, search_chats, search_messages, speaker_page
 from .recipient import recipient_facts
 
 OPERATION = "whatsapp_send"
@@ -58,7 +59,10 @@ READ_DESCRIPTION = (
     "or sent_until kept out, and with, the complete call that shows them). Each chat a name search offers has "
     "qorqbot_sent: Qorqbot's own confirmed sends there from this installation's personal WhatsApp, with their Tasks; "
     "messages typed on the phone are not counted. For more_tasks, search the chat's id. Long message text is previewed. "
-    "For text_truncated, open the current full message with action messages, chat_id, message_id (id) and sent_at.")
+    "For text_truncated, open the current full message with action messages, chat_id, message_id (id) and sent_at. "
+    "A page of one chat's messages may come compact: each row follows columns, shared holds what every message has unless its "
+    "row says otherwise, and who is a label in speakers, for that page only. A row ends with more only where a message has other "
+    "fields.")
 READ_ARGUMENTS = schema({
     "action": {"type": "string", "enum": list(ACTIONS), "description": "One of status, chats, messages, changes, sent."},
     "chat_id": {"type": "string", "description": "Opaque WhatsApp chat ID; use chats to find it."},
@@ -173,13 +177,18 @@ class WhatsAppSendOperations:
             return search_chats(client, request, rules, partial(
                 chat_sends, self.app, ctx, uow, PROGRAM, about=request.get("about_tasks", ()), full={request["query"]}))
         if request.get("action") == "messages" and request.get("query"):
-            return search_messages(client, request, rules)
-        answer = plain(client.read(message_request(request)))
-        answer = privacy.filter_read(request.get("action"), answer, rules)
-        if request.get("action") == "sent":
-            from .sent import enrich
-            answer = enrich(self, ctx, uow, answer, rules, value["socket"])
-        return message_view(request, answer)
+            answer = search_messages(client, request, rules)
+        else:
+            answer = plain(client.read(message_request(request)))
+            answer = privacy.filter_read(request.get("action"), answer, rules)
+            if request.get("action") == "sent":
+                from .sent import enrich
+                answer = enrich(self, ctx, uow, answer, rules, value["socket"])
+            answer = message_view(request, answer)
+        # The last step, on the filtered page; a message opened by its id keeps every field beside it.
+        if request.get("action") == "messages" and "message_id" not in request:
+            return speaker_page(answer, RESULT_CHARACTER_BUDGET - RESULT_NOTICE_ROOM)
+        return answer
 
     def _access(self, ctx, uow):
         """The shared agent check, for an installation that can send: only a version 2 binding has managed-send settings,

@@ -1,9 +1,9 @@
 import logging
 
+from qorqut.agents.context import MAX_BRIEFING_CHARACTERS as CHARACTERS
 from qorqut_operations.contracts import Principal
 
 LOG = logging.getLogger(__name__)
-CHARACTERS = 80_000
 POINTER = ("Your startup briefing could not be included here. Before work, call agent_context_get with "
            "inventory=true (follow next_cursor) and, when you are authorized, agents_activity_list.")
 

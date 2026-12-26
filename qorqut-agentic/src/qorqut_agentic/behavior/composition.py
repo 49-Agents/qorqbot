@@ -1,6 +1,6 @@
 _STANDING = (
-    "Core Working Rules", "Universal Foundation", "Working Rules", "Response Style", "User Preferences",
-    "Scope Operating Brief", "Role Brief", "Agentic Toolkit", "Agent inbox", "Work Orientation",
+    "Core Working Rules", "Shared Field Rules", "Universal Foundation", "Working Rules", "Response Style",
+    "User Preferences", "Scope Operating Brief", "Role Brief", "Agentic Toolkit", "Agent inbox", "Work Orientation",
     "Engineering workspace and authority")
 SECTION_ORDER = (*_STANDING, "Identity And Assignment", "Ecosystem Orientation", "Projects", "Selected Project",
                  "Context Home")

@@ -63,7 +63,7 @@ class LiveResolver:
     def start_briefing(self, principal, data, *, include_material=False):
         return resolver_module.start_briefing(self, principal, data, include_material=include_material)
 
-    def inventory(self, principal, data, *, include_material=False):
+    def inventory(self, principal, data, *, include_material=False, room=None):
         rows = self.db.connection.execute(
             "SELECT t.id,t.title,t.status,t.revision,t.project_id FROM tasks t JOIN relationships r ON r.from_id=t.id "
             "WHERE r.to_id=? AND t.status NOT IN ('done','cancelled') AND t.archived=0 ORDER BY t.id LIMIT 5", (AGENT,))
