@@ -403,6 +403,8 @@ test('sessions_start, schedules_session_set, and sessions_type_save wear the lig
   assert.match(r.row('s1'),/aria-label="Session: s1/);
   assert.match(r.row('s3'),/data-signoff-kind="session"/);
   assert.match(r.row('s4'),/data-signoff-kind="session"/);
+  // A session start and a session schedule are approved from their row; an agent type save is not.
+  assert.deepEqual([...r.list().box.innerHTML.matchAll(/data-approve-id="([^"]+)"/g)].map(m=>m[1]),['s1','s2','s3']);
   await r.clickRow('s3');
   assert.deepEqual(r.opened,['s3']);
   assert.equal(r.current().actions[0].textContent,'← Sessions');
