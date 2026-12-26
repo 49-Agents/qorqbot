@@ -190,6 +190,7 @@ class SharedKeyTests(Base):
         with self.open() as provider:
             provider.calendars()
         self.google.keys["second-refresh-key"] = "second-client-id"
+        store.forget(self.folder)
         self.connect(email="second@example.com", client_id="second-client-id", refresh_token="second-refresh-key")
         with self.open() as provider:
             provider.calendars()

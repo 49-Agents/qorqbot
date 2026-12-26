@@ -3,7 +3,7 @@
 Existing installations do not receive changed seed text on an update, so everything Ordubashy needs to run the set-up is in
 the two tool descriptions and in ``INSTRUCTIONS`` (returned after the owner's approval and by ``google_setup`` ``status``
 while set-up is open); the set-up skill is only a pointer. No text here names a click path inside Google's pages: Ordubashy
-works those out. None carries an address, an app id, a secret or a code.
+works those out. None carries an app id, a secret or a code; only the card's own lines name the owner's connected addresses.
 """
 
 START_TOOL = "google_setup_start"
@@ -13,14 +13,16 @@ START_DESCRIPTION = (
     "Ordubashy only. Ask the owner, once, to approve setting up Google: you make a Google app in the owner's Google "
     "account, accept Google's API terms for it and give Qorqbot access to read and send Gmail and to read and change "
     "Google Calendar. The owner decides on one card; nothing else is asked during set-up. After approval the result "
-    "says what to do next (also in google_setup status). Takes no arguments.")
+    "says what to do next (also in google_setup status). Another Google account is added the same way; the connected ones "
+    "stay. Takes no arguments.")
 
 SETUP_DESCRIPTION = (
     "Ordubashy only. Connect the owner's Google when the owner asks. status: where set-up stands, and what to do next "
     "while it is open. After google_setup_start is approved, make the app in the agent browser, then connect with "
     "client_id and client_secret (the Desktop client's): it returns a Google address; open it in the agent browser and "
     "approve every permission there yourself; Qorqbot finishes by itself. finish with address (the full address the browser ended "
-    "on) only if the browser could not reach Qorqbot. disconnect removes the connection. Never repeat the client "
+    "on) only if the browser could not reach Qorqbot. disconnect removes the connection (email: which one, when several are "
+    "connected). Never repeat the client "
     "secret in chat, notes or files.")
 
 # -- the card the owner approves ----------------------------------------------------------------------------------------------
@@ -37,6 +39,16 @@ CARD_FIELDS = (
     ("after_approval",
      "No further approval is asked during the set-up. Every email is still sent only after you approve it."),
 )
+
+
+def card_accounts(connections):
+    """The card's first line when accounts are connected already: this set-up adds one and takes none away."""
+    if not connections:
+        return ()
+    return (("already_connected", ", ".join(item["email"] for item in connections)
+             + ". This stays connected; the set-up adds another Google account."),)
+
+
 CARD_EFFECT = ("After approval, Ordubashy may make the Google app and connect your Google account to Qorqbot. "
                "Disconnect it any time in Settings > Connections.")
 
@@ -44,6 +56,8 @@ CARD_EFFECT = ("After approval, Ordubashy may make the Google app and connect yo
 
 INSTRUCTIONS = (
     "Google set-up is approved. Do these steps in the agent browser; work the pages out yourself.\n"
+    "Work in the Google account that is being connected, also when another one is connected already: a Personal app accepts "
+    "only the account it was made in, so each account needs its own app.\n"
     "1. In Google Cloud (console.cloud.google.com) make a \"Personal\" app (Google's app type for one person's own account); it "
     "makes its own project. Its OAuth client is of type \"Desktop app\".\n"
     "2. In that project switch on the Gmail API and the Google Calendar API.\n"
@@ -64,14 +78,23 @@ WAITING = ("Waiting for the permissions to be approved on Google's page: approve
            "finish with that full address.")
 NOT_APPROVED = ("Google is not approved for set-up. Ask the owner with google_setup_start first; the owner approves once "
                 "on a card.")
-ALREADY_CONNECTED = "Google is already connected. To use another account, disconnect this one first."
+DAMAGED = "The saved Google connection cannot be read. Disconnect Google first, then set it up again."
+NOT_THAT_ACCOUNT = "That Google account is not connected. google_setup status names the connected ones."
+WHICH_ACCOUNT = "Several Google accounts are connected: give email, the one to disconnect."
 ALREADY_APPROVED = "Google set-up is already approved. Run google_setup with action status and follow it."
 NOTHING_WAITING = "No Google set-up is waiting. Run google_setup connect with the client id and client secret first."
 ONLY_ORDUBASHY = "Google is set up by the owner's Ordubashy"
-NEEDS_ATTENTION = ("Google needs the owner's attention: Google no longer accepts the saved access. Disconnect it and set it "
-                   "up again with google_setup_start.")
+NEEDS_ATTENTION = ("Google needs the owner's attention: Google no longer accepts the saved access. Set that account "
+                   "up again with google_setup_start; the new access replaces the old one.")
 NOT_CONNECTED_NOTE = "Google is not connected."
 CONNECTED_NOTE = "Google is connected. Ordubashy can read your mail, and an email is sent only after you approve it."
+
+
+def connected_note(addresses) -> str:
+    """The card's note; with several accounts it names them."""
+    return CONNECTED_NOTE if len(addresses) < 2 else CONNECTED_NOTE + " Accounts: " + ", ".join(addresses) + "."
+
+
 CALENDAR_ONLY_NOTE = "Google Calendar is connected. Gmail is not: ask Ordubashy to connect Google to add it."
 ENGINE_LATER = " Gmail will be ready as soon as the mail engine is running."
 
@@ -80,12 +103,12 @@ NOTES = {
     "approved": "Google set-up is approved; the Google app has not been connected yet.",
     "waiting_for_google": "Waiting for the permissions to be approved on Google's page.",
     "connected": CONNECTED_NOTE,
-    "needs_attention": "Google needs attention: it no longer accepts the saved access. Disconnect and set it up again.",
+    "needs_attention": "Google needs attention: it no longer accepts the saved access. Set it up again.",
 }
 
 CONNECTED_NOTICE = (
-    "<qorqut-google-notice>\nThe owner's Google is now connected: the google_gmail_* tools are available to you. Tell the owner "
-    "in one line that Gmail is connected and that any email you propose to send is sent only after they approve it. This "
+    "<qorqut-google-notice>\nThe owner's Google account is now connected: the google_gmail_* tools are available to you; google_setup status "
+    "names every connected account. Tell the owner in one line that Gmail is connected and that any email you propose to send is sent only after they approve it. This "
     "notice needs no other reply.\n</qorqut-google-notice>")
 
 # -- the page the owner's browser shows after Google's page ----------------------------------------------------------------------

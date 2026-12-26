@@ -16,5 +16,7 @@ come once it is connected.
 4. Call `google_setup` with action `connect`, the client id and the client secret. Open the Google address it returns in the
    agent browser and approve every permission yourself; the owner approved this on the card. Qorqbot finishes by itself.
 5. Check `google_setup` with action `status`. Say Google is connected only when it says so, in one line with the address.
-6. Never repeat the client secret in chat, notes or files. If the owner cannot make a Google app, or their organisation blocks
+6. For another Google account do the same again from step 2, signed in to that account in the agent browser: it needs its own
+   Google app. The accounts that are connected already go on working.
+7. Never repeat the client secret in chat, notes or files. If the owner cannot make a Google app, or their organisation blocks
    it, say so in one line and do not look for a way round.

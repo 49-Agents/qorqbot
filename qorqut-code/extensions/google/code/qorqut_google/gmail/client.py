@@ -1,11 +1,12 @@
-"""The email engine's routes for the one connected Gmail account, called through the host's ``Engine``.
+"""The email engine's routes for one connected Gmail account, called through the host's ``Engine``.
 
 The engine owns the provider session, the sender-identity checks and the idempotent action ledger; this client names a small
 allowlist of its routes (``/accounts/{account_id}/...``) and never exposes a provider method, URL or credential. A mutation is
 posted at most once per request id by its caller: an uncertain outcome is recovered only by reading the engine's receipt.
 
-``host`` is the ``google`` extension (see ``hooks.Gmail``): ``host.connection()`` is the public connection record with its
-``account_id`` (None when Gmail is not connected) and ``host.engine()`` is ``qorqut.mail_engine.client.Engine``. The engine is
+``host`` is the ``google`` extension (see ``hooks.Gmail``): ``host.connections()`` are the public records of the connected
+accounts, each with its ``account_id`` (none when Gmail is not connected). ``GmailClient(host).at(account_id)`` calls for that
+account; a client that names none calls for the only one, and refuses to choose when several are connected. ``host.engine()`` is ``qorqut.mail_engine.client.Engine``. The engine is
 asked for every call, so a restart or a new account is never held in this object. Errors are ``DomainError`` with fixed text:
 they never carry an address, a subject, a body or anything the caller typed.
 """
@@ -22,6 +23,9 @@ from qorqut_operations.contracts import DomainError
 NOT_CONNECTED = "Gmail is not connected. When the owner asks for it, set it up with google_setup (action status)."
 RECONNECT = ("Google no longer accepts the saved access for Gmail. Ask the owner to reconnect it: "
              "run google_setup (action status) and follow what it returns.")
+WHICH_ACCOUNT = ("Several Gmail accounts are connected: give account_id. google_gmail_capabilities_get without account_id lists "
+                 "them.")
+OTHER_ACCOUNT = "account_id is not a connected Gmail account"
 MISSING = frozenset({"operation_not_found", "not_found"})
 MAX_ATTACHMENT_CHUNK = 5 * 1024 * 1024
 # The engine's own error names (what ``AccountMailService`` and the Gmail provider answer with) -> this extension's fixed codes.
@@ -63,20 +67,31 @@ def translate(error: DomainError) -> DomainError:
 
 
 class GmailClient:
-    def __init__(self, host):
-        self.host = host
+    def __init__(self, host, account=None):
+        self.host, self.account = host, account
 
-    # -- the connection --------------------------------------------------------------------------------------------
+    def at(self, account) -> "GmailClient":
+        """The client of the account with this engine id."""
+        return GmailClient(self.host, account)
+
+    # -- the connections -------------------------------------------------------------------------------------------
+    def connections(self) -> list:
+        """The public records of the connected accounts, each with its engine ``account_id``."""
+        return [item for item in self.host.connections()
+                if isinstance(item, dict) and isinstance(item.get("account_id"), str) and item["account_id"]]
+
     def connection(self) -> dict | None:
-        """The connected account's public record with its engine ``account_id``, or None."""
-        connection = self.host.connection()
-        if not isinstance(connection, dict) or not isinstance(connection.get("account_id"), str) or not connection["account_id"]:
-            return None
-        return connection
+        """The record of this client's account, or None when it is not connected; without a named account the only one's."""
+        found = [item for item in self.connections() if self.account is None or item["account_id"] == self.account]
+        if len(found) > 1:
+            raise DomainError("validation_error", WHICH_ACCOUNT)
+        return found[0] if found else None
 
     def account_id(self) -> str:
         connection = self.connection()
         if connection is None:
+            if self.connections():
+                raise DomainError("google_account_mismatch", OTHER_ACCOUNT)
             raise DomainError("operation_unavailable", NOT_CONNECTED)
         return connection["account_id"]
 
@@ -85,7 +100,7 @@ class GmailClient:
         return "/accounts/" + quote(self.account_id(), safe="") + (("/" + path.lstrip("/")) if path else "/metadata")
 
     def call(self, path, *, params=None, method="GET", json=None, missing=False, **wait):
-        """One engine request for the connected account. ``missing`` turns the engine's not-found into ``None``."""
+        """One engine request for this client's account. ``missing`` turns the engine's not-found into ``None``."""
         route = self._route(path)
         try:
             result = self.host.engine().request(method, route, params=params, **({"json": json} if json is not None else {}), **wait)

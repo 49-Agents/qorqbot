@@ -2,7 +2,7 @@
 
 A copy, for Gmail, of the Fastmail extension's ``fastmail_*`` operations (that extension is an optional add-on this package
 must not import). Account mail has no Project. Every operation is Global, requires the ``manage_gmail`` capability and acts on
-the ONE connected Gmail account; sending and drafting name a real sending identity (``identity_id`` and the matching
+one connected Gmail account; sending and drafting name a real sending identity (``identity_id`` and the matching
 ``from_address``), checked against the account's own identity list before a job exists and again by the engine before anything
 is sent.
 
@@ -46,7 +46,7 @@ MAX_RESULT_BYTES = 12 * 1024 * 1024
 NO_WORKER = ("Gmail sending is not ready on this host. When the owner asks for it, run google_setup (action status) "
              "and follow what it returns.")
 
-_ACCOUNT = {"type": "string", "minLength": 1, "maxLength": 255, "pattern": r"^[A-Za-z0-9_-]+$"}
+_ACCOUNT = {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,255}$"}
 _REF = {"type": "string", "minLength": 1, "maxLength": 255, "pattern": r"^[A-Za-z0-9_.:@/-]+$"}
 _KEYWORDS = {"type": "array", "maxItems": 20, "uniqueItems": True,
              "items": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": r"^\$?[A-Za-z0-9_-]+$"}}
@@ -55,7 +55,8 @@ _KEYWORDS = {"type": "array", "maxItems": 20, "uniqueItems": True,
 _ADDRESS = {"type": "string", "minLength": 3, "maxLength": 254}
 _ADDRESS_PATTERN = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9.-]+$")
 _EXPECTED = {"expected_state": {"type": "string", "minLength": 1, "maxLength": 200}}
-# ``account_id`` is optional everywhere: there is one connected account, and the host fills it in.
+# ``account_id`` is optional everywhere: with one connected account the host fills it in, a compose tool takes the account whose
+# address is ``from_address``, and a receipt the account of its job. Otherwise several connected accounts need it named.
 _COMPOSE_FIELDS = {
     "account_id": _ACCOUNT,
     "identity_id": {**_REF, "description": "From google_gmail_identities_list."},
@@ -73,14 +74,15 @@ _BODY_FORMAT = {"type": "string", "enum": list(FORMATS), "default": "text"}
 
 # Tool descriptions are loaded into every start of an agent that has these tools: short and factual.
 READS = {
-    "google_gmail_capabilities_get": (schema(), "The connected Gmail account: supported actions, labels (folders) with their state, "
-                                         "sending identities."),
-    "google_gmail_identities_list": (schema(), "The sending identities (id, name, email). Compose tools need identity_id and its "
+    "google_gmail_capabilities_get": (schema({"account_id": _ACCOUNT}), "A connected Gmail account: supported actions, labels "
+                                         "(folders) with their state, sending identities. When several accounts are connected, "
+                                         "a call without account_id lists them; every other tool then needs account_id."),
+    "google_gmail_identities_list": (schema({"account_id": _ACCOUNT}), "The sending identities (id, name, email). Compose tools need identity_id and its "
                                         "from_address."),
-    "google_gmail_folders_list": (schema(), "Labels and the ARCHIVE folder with their ids, and the state that folder changes need "
+    "google_gmail_folders_list": (schema({"account_id": _ACCOUNT}), "Labels and the ARCHIVE folder with their ids, and the state that folder changes need "
                                      "as expected_state."),
     "google_gmail_messages_search": (schema({
-        "q": TEXT, "from": _ADDRESS, "to": _ADDRESS, "subject": TEXT, "in_mailbox": _REF,
+        "account_id": _ACCOUNT, "q": TEXT, "from": _ADDRESS, "to": _ADDRESS, "subject": TEXT, "in_mailbox": _REF,
         "has_keyword": {"type": "string", "minLength": 1, "maxLength": 64}, "before": TEXT, "after": TEXT,
         "limit": {"type": "integer", "minimum": 1, "maximum": 100}, "position": {"type": "integer", "minimum": 0}}),
         "Search messages. Ids only, newest first, at most 100 per page. in_mailbox and has_keyword take label ids."),
@@ -90,11 +92,11 @@ READS = {
     "google_gmail_thread_get": (schema({"account_id": _ACCOUNT, "thread_id": _REF, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                                  "position": {"type": "integer", "minimum": 0}, "body_format": _BODY_FORMAT}, ("thread_id",)),
                          "Read one thread's message ids, at most 100 per page."),
-    "google_gmail_attachment_get": (schema({"attachment_id": _REF, "message_id": _REF, "offset": {"type": "integer", "minimum": 0},
+    "google_gmail_attachment_get": (schema({"account_id": _ACCOUNT, "attachment_id": _REF, "message_id": _REF, "offset": {"type": "integer", "minimum": 0},
                                      "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ATTACHMENT_CHUNK}},
                                     ("attachment_id", "message_id")),
                              "Read one attachment range as base64, at most 5 MiB; continue at next_offset."),
-    "google_gmail_receipt_get": (schema({"request_id": _REF}, ("request_id",)), "The outcome of a change by its job_id. For a mail, `mail` says: draft saved, queued, sent (sent_id), "
+    "google_gmail_receipt_get": (schema({"account_id": _ACCOUNT, "request_id": _REF}, ("request_id",)), "The outcome of a change by its job_id. For a mail, `mail` says: draft saved, queued, sent (sent_id), "
                                  "failed, cancelled or not known."),
 }
 # operation -> (arguments, engine action, description)
@@ -189,7 +191,7 @@ def check_sender(identities, identity_id: str, from_address: str) -> dict:
     (an automatic Bcc or Reply-To override) is denied before anything is queued."""
     identity = next((item for item in identities if isinstance(item, dict) and item.get("id") == identity_id), None)
     if identity is None:
-        raise DomainError("google_sender_identity_denied", "identity_id is not an identity of the connected Gmail account")
+        raise DomainError("google_sender_identity_denied", "identity_id is not an identity of this Gmail account")
     if str(identity.get("email", "")).lower() != from_address.lower():
         raise DomainError("sender_identity_mismatch", "from_address does not match the email of the chosen identity")
     if identity.get("bcc") or identity.get("replyTo"):
@@ -243,33 +245,37 @@ class GmailOperations:
                 or not (coordinator or is_session(uow.connection, ctx.principal_id))):
             raise DomainError("forbidden", "Gmail requires the configured ecosystem Ordubashy or a session started with it")
 
-    def client(self) -> GmailClient:
-        """The engine client for the connected account; refuses with the one fixed message while Gmail is not connected."""
-        self.gmail.account_id()
-        return self.gmail
+    def client(self, wanted=None, sender=None) -> GmailClient:
+        """The engine client of the account the caller named; without one, of the account whose address is ``sender``, or of
+        the only connected account. Asks the engine nothing. Refuses with fixed messages: Gmail not connected, not a
+        connected account, or several accounts and none named."""
+        if wanted is None and sender is not None:
+            wanted = next((item["account_id"] for item in self.gmail.connections()
+                           if str(item.get("email", "")).lower() == str(sender).lower()), None)
+        return self.gmail.at(self.gmail.at(wanted).account_id())
 
-    def pin(self, client, wanted=None) -> str:
-        """The connected account's id, checked against the account the caller named (if any); asks the engine nothing."""
-        account_id = client.account_id()
-        if wanted is not None and wanted != account_id:
-            raise DomainError("google_account_mismatch", "account_id is not the connected Gmail account")
-        return account_id
+    @staticmethod
+    def account(client) -> dict:
+        """The engine's capability view of the client's account (the engine answers for the account named in the route)."""
+        return {**client.capabilities(), "account_id": client.account_id()}
 
-    def account(self, client, wanted=None) -> dict:
-        """The engine's capability view of the connected account (the engine answers for the account named in the route)."""
-        account_id = self.pin(client, wanted)
-        capabilities = client.capabilities()
-        return {**capabilities, "account_id": account_id}
+    def accounts(self, args) -> dict | None:
+        """The connected accounts, for a capabilities call that names none of several."""
+        found = self.gmail.connections()
+        if args.get("account_id") is not None or len(found) < 2:
+            return None
+        return {"accounts": [{"account_id": item["account_id"], "email": item.get("email")} for item in found],
+                "note": "Several Gmail accounts are connected. Give account_id to every google_gmail tool."}
 
-    def account_view(self, client, wanted, uow):
+    def account_view(self, client, uow):
         """The account's capability view, asked once per read unit: ``prepare`` and ``validate_targets`` of one proposal both
         ask it while the engine's read unit is open, so the second uses the first's answer. The unit's memo ends with the
         unit, and a write unit (the owner's approval) never reads it, so approval asks the engine again."""
         memo = getattr(uow, "memo", None) if not getattr(uow, "writable", True) else None
-        key = ("gmail_account", id(self), wanted if wanted is not None else client.account_id())
+        key = ("gmail_account", id(self), client.account_id())
         if memo is not None and key in memo:
             return memo[key]
-        capabilities = self.account(client, wanted)
+        capabilities = self.account(client)
         if memo is not None:
             memo[key] = capabilities
         return capabilities
@@ -298,10 +304,13 @@ class GmailOperations:
     # -- reads -----------------------------------------------------------------------------------------------------
     def read(self, op, ctx, args, uow):
         self.access(ctx, uow)
-        client = self.client()
+        listed = self.accounts(args) if op == "google_gmail_capabilities_get" else None
+        if listed is not None:
+            return self.checked(listed)
         if op == "google_gmail_receipt_get":
+            client = self.receipt_client(args, uow)
             return self.checked(self.receipt(client, args["request_id"], uow))
-        return self.checked(self.fetch(op, ctx, args, client))
+        return self.checked(self.fetch(op, ctx, args, self.client(args.get("account_id"))))
 
     def read_outside(self, op, ctx, args):
         """The same answer as ``read``, in the same order: the account check and the client's not-connected refusal (which
@@ -310,8 +319,11 @@ class GmailOperations:
         check is exactly the in-unit handler's, only the unit's lifetime differs."""
         with self.runtime.database.read() as uow:
             self.access(ctx, uow)
-            client = self.client()
+            listed = self.accounts(args) if op == "google_gmail_capabilities_get" else None
+            if listed is not None:
+                return self.checked(listed)
             receipted = op == "google_gmail_receipt_get"
+            client = self.receipt_client(args, uow) if receipted else self.client(args.get("account_id"))
             job = self.job_state(uow, args["request_id"]) if receipted else None
             row = mail_job(uow, PROGRAM, args["request_id"]) if receipted else None
         if receipted:
@@ -323,13 +335,12 @@ class GmailOperations:
         (``read_outside``)."""
         if op == "google_gmail_capabilities_get":
             return self.account(client)
-        self.pin(client, args.get("account_id"))
         if op == "google_gmail_identities_list":
             return client.identities()
         if op == "google_gmail_folders_list":
             return client.folders()
         if op == "google_gmail_messages_search":
-            return client.search(args)
+            return client.search({key: value for key, value in args.items() if key != "account_id"})
         if op == "google_gmail_message_get":
             return readable(client.message(args["message_id"]), args.get("body_format", "text"))
         if op == "google_gmail_thread_get":
@@ -342,6 +353,21 @@ class GmailOperations:
         if not isinstance(result, dict) or len(json.dumps(plain(result), default=str)) > MAX_RESULT_BYTES:
             raise DomainError("external_result_invalid", "The email engine returned an invalid or oversized result")
         return plain(result)
+
+    def receipt_client(self, args, uow):
+        """The client of the account the request belongs to. The job of an account that is no longer connected keeps its
+        account: the engine cannot be asked for it, and the job's own state is reported."""
+        account = self.job_account(uow, args["request_id"]) if args.get("account_id") is None and self.gmail.connections() else None
+        return self.gmail.at(account) if account is not None else self.client(args.get("account_id"))
+
+    @staticmethod
+    def job_account(uow, request_id):
+        """The account one of this extension's mutation jobs was made for, or None for any other id."""
+        row = uow.connection.execute("SELECT arguments_json FROM jobs WHERE id=? AND kind=?", (request_id, PROGRAM)).fetchone()
+        if row is None:
+            return None
+        value = row["arguments_json"]
+        return ((json.loads(value) if isinstance(value, (str, bytes)) else value) or {}).get("account_id")
 
     @staticmethod
     def job_state(uow, request_id):
@@ -370,7 +396,7 @@ class GmailOperations:
         try:
             receipt = client.receipt(request_id)
         except DomainError as exc:
-            if job is None or exc.code != "operation_unavailable":
+            if job is None or exc.code not in {"operation_unavailable", "google_account_mismatch"}:
                 raise
             receipt = None          # the engine cannot be asked now; the job's own state is still worth reporting
         if receipt is None and job is None:
@@ -407,8 +433,9 @@ class GmailOperations:
         except DomainError:
             raise DomainError("operation_unavailable", NO_WORKER) from None
 
-    def builder(self, op, ctx, args, options, uow, files=None):
-        """``files`` are the fixed copies an earlier proposal of this mail made; without them the files are copied now."""
+    def builder(self, op, ctx, args, options, uow, files=None, account=None):
+        """``files`` are the fixed copies an earlier proposal of this mail made; without them the files are copied now.
+        ``account`` is the account that proposal was made for."""
         name, op = op, canonical(op)           # a plan keeps the name it is made under; its tool is what decides
         self.access(ctx, uow)
         if op in SENDING and ctx.principal_kind != "agent":
@@ -419,9 +446,9 @@ class GmailOperations:
         if op in SENDING and ('\x00' in args['body'] or not args['body'].strip()
                               or not args['subject'].strip() or any(c in args['subject'] for c in '\r\n\x00')):
             raise DomainError('validation_error', 'Email requires a single-line subject and a nonempty body')
-        client = self.client()
+        client = self.client(account or args.get("account_id"), args.get("from_address"))
         self.require_worker(uow)
-        capabilities = self.account_view(client, args.get("account_id"), uow)
+        capabilities = self.account_view(client, uow)
         account_id = capabilities["account_id"]      # the account this plan was made for; pinned in the job, never added to the plan's arguments
         args = plain(args)                           # the plan carries exactly the caller's arguments (the engine checks their hash)
         advertised = capabilities.get("actions")
@@ -471,8 +498,8 @@ class GmailOperations:
     def prepare(self, op, ctx, args, options, uow):
         builder = self.builder(op, ctx, args, options, uow)
         if canonical(op) in SENDING:
-            client = self.client()
-            account = self.account_view(client, args.get("account_id"), uow)
+            client = self.client(args.get("account_id"), args.get("from_address"))
+            account = self.account_view(client, uow)
             for fact in mail_facts(client, args, account, readable):
                 builder.fact(*fact)
             for label, text, at in repeat_facts(uow, client, account, args, program=PROGRAM, operations=sorted(SENDING),
@@ -493,11 +520,12 @@ class GmailOperations:
             account_id = (plain(jobs[0].values.get('arguments_json')) or {}).get('account_id')
             if not isinstance(account_id, str) or args.get('account_id', account_id) != account_id:
                 raise DomainError('invalid_plan', 'Email plan names no account')
-            capabilities = self.account_view(self.client(), account_id, uow)
+            client = self.client(account_id)
+            capabilities = self.account_view(client, uow)
             check_sender(capabilities.get('identities') or [], args['identity_id'], args['from_address'])
             expected = {'scope': 'global', 'account_id': account_id, 'operation': job_operation(op), 'arguments': args}
             if op == 'google_gmail_forward':
-                expected['source_digest'] = canonical_hash(forward_source(self.client(), args['forward_message_id']))
+                expected['source_digest'] = canonical_hash(forward_source(client, args['forward_message_id']))
             if plain(jobs[0].values.get('arguments_json')) != expected:
                 raise DomainError('invalid_plan', 'Email job differs from the reviewed content')
             if args.get('attachments'):
@@ -509,7 +537,8 @@ class GmailOperations:
         self.runtime.registry.bind_arguments(canonical(original.operation_name), args)
         job = next(change for change in original.changes if change.resource.resource_type == "jobs")
         files = job_files(plain(job.values), args)
-        return self.builder(original.operation_name, ctx, args, None, uow, files=files).build()
+        return self.builder(original.operation_name, ctx, args, None, uow, files=files,
+                            account=plain(job.values)["arguments_json"]["account_id"]).build()
 
     @staticmethod
     def apply(ctx, plan, uow):

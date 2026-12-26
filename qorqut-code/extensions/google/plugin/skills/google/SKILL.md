@@ -17,10 +17,15 @@ themself in the live browser view; you never type or ask for a password.
 - After the approval follow the steps in its result, then call `google_setup` with action `connect`, the Desktop client's id
   and its secret. Open the Google address it returns in the agent browser and approve every permission there yourself.
   Qorqbot finishes by itself. `finish` takes the address the browser ended on only if the browser could not reach Qorqbot.
-- `disconnect` removes the connection. Never write the client secret in chat, a note, a task or a file.
+- Another Google account is added the same way, with its own approval and its own Google app, made while signed in to that
+  account. The connected ones go on working. `status` names every connected account.
+- `disconnect` removes the connection; `email` says which one when several are connected. Never write the client secret in chat, a note, a task or a file.
 
 ## The Gmail tools
 
+- With several accounts connected, `google_gmail_capabilities_get` without `account_id` lists them. Give `account_id` to the
+  other tools; a new mail goes from the account whose address is its `from_address`. Each account has its own calendar
+  connection in `calendar_calendars_list`.
 - Reads: `google_gmail_capabilities_get`, `google_gmail_identities_list`, `google_gmail_folders_list`,
   `google_gmail_messages_search`, `google_gmail_message_get`, `google_gmail_thread_get`, `google_gmail_attachment_get`,
   `google_gmail_receipt_get`.

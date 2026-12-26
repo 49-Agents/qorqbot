@@ -6,7 +6,7 @@ draws its card from the manifest and reads its status from the files of its priv
 reads no key, starts nothing and contacts nothing; no tool but the two set-up tools is offered to anyone until the owner has
 connected Google, and nothing is saved until the owner asks Ordubashy to connect it. ``setup.py`` is the lifecycle and the contract's
 set-up handler, ``store.py`` the private files, the Gmail tools are the ``gmail`` package, composed here through ``Gmail(host)``:
-``host`` is this object and offers ``connection()``, ``engine()`` and ``agent_id()``.
+``host`` is this object and offers ``connections()``, ``engine()`` and ``agent_id()``.
 """
 from __future__ import annotations
 
@@ -39,9 +39,13 @@ class Google(Extension):
         self.calendar = Calendar()
 
     # -- what the Gmail tools may ask of this extension (the D <-> E interface) ----------------------------------------------
+    def connections(self) -> tuple:
+        """The public record of every connected account plus its ``account_id`` (the engine's id of the Gmail account)."""
+        return self.setup.connections() if self.setup is not None else ()
+
     def connection(self) -> dict | None:
-        """The public connection record plus ``account_id`` (the engine's id of the Gmail account); None when not connected."""
-        return self.setup.connection() if self.setup is not None else None
+        """The first connected account's record; None when not connected."""
+        return next(iter(self.connections()), None)
 
     def engine(self):
         """The built-in email engine's client."""
@@ -53,7 +57,7 @@ class Google(Extension):
         return Engine(self.runtime.paths)
 
     def agent_id(self) -> str | None:
-        """The Ordubashy the connection is bound to."""
+        """The Ordubashy the connections are bound to."""
         connection = self.connection()
         return connection["agent_id"] if connection else None
 
@@ -95,7 +99,7 @@ class Google(Extension):
         return (CalendarProvider("google", self.calendar, connections=self.calendar.connections, sends_invitations=True),)
 
     def mail_accounts(self):
-        """The Gmail account for the built-in engine, asked after every engine start; ``()`` while not connected."""
+        """The Gmail accounts for the built-in engine, asked after every engine start; ``()`` while not connected."""
         return self.setup.accounts() if self.setup is not None else ()
 
     def owner_routes(self):

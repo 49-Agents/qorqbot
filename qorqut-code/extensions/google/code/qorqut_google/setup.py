@@ -12,8 +12,11 @@ extension's private folder (``store.py``) and only a waiting listener and the la
   hands the account to the email engine, grants the bound Ordubashy the Gmail and Calendar capabilities and restarts his
   session with a one-line notice. A failure before the save saves nothing; the code, the secret and the key never appear in a
   result, an error, a note or a log line.
-* ``disconnect`` removes the account from the engine, revokes the key at Google (best effort), forgets the record, takes
-  ``manage_gmail`` back from the bound Ordubashy's profile and sets the program's worker inactive.
+* Another account is added the same way, with its own approval, while the connected ones go on working. Connecting an account
+  that is already connected replaces its key.
+* ``disconnect`` removes one account, or all of them, from the engine, revokes the key at Google (best effort) and forgets the
+  record. With the last one it takes ``manage_gmail`` back from the bound Ordubashy's profile and sets the program's worker
+  inactive.
 
 The owner's Settings card is drawn by Qorqbot from the manifest (set-up kind ``sign-in``): ``GoogleSetup``, the contract's set-up
 handler, reports the status from the files of the private folder alone and ends a set-up or a connection when the owner asks. It has
@@ -91,22 +94,24 @@ class Setup:
             listener.close()
 
     # -- what is saved ---------------------------------------------------------------------------------------------------------
-    def connection(self) -> dict | None:
-        """The public connection record plus ``account_id``, or None while Google is not connected (also when the saved
-        file cannot be used: the tools then say not connected, and ``status`` says needs attention)."""
-        record = self._record()
-        return store.public(record) if record is not None else None
+    def connections(self) -> tuple:
+        """The public record of every connected account plus its ``account_id``; none while Google is not connected (also when
+        a saved file cannot be used: the tools then say not connected, and ``status`` says needs attention)."""
+        return tuple(store.public(record) for record in self._records())
 
-    def _record(self) -> dict | None:
+    def connection(self) -> dict | None:
+        """The first connected account's public record, or None."""
+        return next(iter(self.connections()), None)
+
+    def _records(self) -> list:
         try:
-            return store.load(self.folder)
+            return store.load_all(self.folder)
         except DomainError:
-            return None
+            return []
 
     def accounts(self) -> tuple:
-        """The Gmail account for the email engine: asked after every engine start."""
-        record = self._record()
-        return (self._engine_account(record),) if record is not None else ()
+        """The Gmail accounts for the email engine: asked after every engine start."""
+        return tuple(self._engine_account(record) for record in self._records())
 
     @staticmethod
     def _engine_account(record) -> dict:
@@ -155,12 +160,12 @@ class Setup:
         The engine's own word for the account is ``status``'s, the tool's."""
         with self.lock:
             try:
-                record = store.load(self.folder)
-                marker = record is None and store.load_calendar_only(self.folder)
+                records = store.load_all(self.folder)
+                marker = not records and store.load_calendar_only(self.folder)
             except DomainError:
                 return SetupStatus("needs_attention", text.NOTES["needs_attention"])
-            if record is not None:
-                return SetupStatus("ready", text.CONNECTED_NOTE)
+            if records:
+                return SetupStatus("ready", text.connected_note([record["email"] for record in records]))
             if marker:
                 return SetupStatus("ready", text.CALENDAR_ONLY_NOTE)
             try:
@@ -175,38 +180,48 @@ class Setup:
 
     # -- the state -----------------------------------------------------------------------------------------------------------------
     def status(self) -> dict:
-        """``{state, note, email?, connected_at?, problem?}``; state is one of ``not_set_up``, ``approved``,
-        ``waiting_for_google``, ``connected``, ``needs_attention``."""
+        """``{state, note, email?, connected_at?, accounts?, problem?}``; state is one of ``not_set_up``, ``approved``,
+        ``waiting_for_google``, ``connected``, ``needs_attention``. An open set-up is the state also while accounts are
+        connected; ``accounts`` then names them, as it does when several are connected."""
         with self.lock:
             return self._status()
 
-    def _view(self, state, record=None) -> dict:
+    def _view(self, state, records=()) -> dict:
         view = {"state": state, "note": text.NOTES[state]}
-        if record is not None:
-            view.update(email=record["email"], connected_at=record["connected_at"])
+        if state in {"connected", "needs_attention"} and records:
+            view.update(email=records[0]["email"], connected_at=records[0]["connected_at"])
+        if len(records) > 1 or records and "email" not in view:
+            view["accounts"] = [{"email": record["email"], "account_id": store.account_id(record["email"]),
+                                 "connected_at": record["connected_at"]} for record in records]
         if self.failure and state in {"approved", "waiting_for_google", "needs_attention"}:
             view["problem"] = self.failure
         return view
 
     def _status(self) -> dict:
         try:
-            record = store.load(self.folder)
+            records = store.load_all(self.folder)
         except DomainError:
             return self._view("needs_attention")
-        if record is not None:
-            return self._view("needs_attention" if self._engine_state(record) == "reconnect_required" else "connected", record)
         if self._live_pending() is not None:
-            return self._view("waiting_for_google")
-        return self._view("approved" if self._approval() is not None else "not_set_up")
+            return self._view("waiting_for_google", records)
+        if self._approval() is not None:
+            return self._view("approved", records)
+        if not records:
+            return self._view("not_set_up")
+        refused = self._refused(records)
+        view = self._view("needs_attention" if refused else "connected", records)
+        if refused and len(records) > 1:
+            view["reconnect"] = [record["email"] for record in refused]
+        return view
 
-    def _engine_state(self, record):
-        """The engine's own word for the account (``ready``, ``reconnect_required``, ``unreachable``); None when the engine
-        cannot say (not running): a connection is then simply connected."""
+    def _refused(self, records) -> list:
+        """The accounts whose saved access Google no longer accepts, by the engine's own word; none when the engine cannot say
+        (not running): a connection is then simply connected."""
         try:
-            wanted = store.account_id(record["email"])
-            return next((item.get("state") for item in self.engine().accounts() if item.get("account_id") == wanted), None)
+            states = {item.get("account_id"): item.get("state") for item in self.engine().accounts()}
         except Exception:  # noqa: BLE001 - status never fails because the engine does
-            return None
+            return []
+        return [record for record in records if states.get(store.account_id(record["email"])) == "reconnect_required"]
 
     def next_step(self, view) -> str | None:
         """What Ordubashy does next, while set-up is open."""
@@ -214,18 +229,17 @@ class Setup:
                 "needs_attention": text.NEEDS_ATTENTION}.get(view["state"])
 
     # -- the approval ------------------------------------------------------------------------------------------------------------
-    def _require_unconnected(self):
+    def _require_usable(self):
+        """Raise while a saved connection cannot be read: nothing is added to a damaged file."""
         try:
-            connected = store.load(self.folder) is not None
+            store.load_all(self.folder)
         except DomainError:
-            connected = True
-        if connected:
-            raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+            raise DomainError("invalid_transition", text.DAMAGED) from None
 
     def require_startable(self):
-        """Raise unless a new approval makes sense: nothing connected and no unused approval."""
+        """Raise unless a new approval makes sense: the saved files can be used and there is no unused approval."""
         with self.lock:
-            self._require_unconnected()
+            self._require_usable()
             if self._approval() is not None:
                 raise DomainError("invalid_transition", text.ALREADY_APPROVED)
 
@@ -247,7 +261,7 @@ class Setup:
         with self.lock:
             if self.stopping.is_set():
                 raise DomainError("operation_unavailable", "Qorqbot is stopping. Try again in a moment.", retryable=True)
-            self._require_unconnected()
+            self._require_usable()
             approval = self._approval()
             if approval is None or approval["agent_id"] != agent_id:
                 raise DomainError("forbidden", text.NOT_APPROVED)
@@ -328,8 +342,7 @@ class Setup:
                       "refresh_token": got["refresh_token"], "scopes": got["scopes"], "agent_id": pending["agent_id"],
                       "connected_at": _now(self.clock)}
             with self.lock:
-                if store.load(self.folder) is not None:
-                    raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+                self._require_usable()
                 store.save(self.folder, record)       # nothing was saved before this line; the key is saved first, then used
                 self._quietly(store.clear_approval)
                 self._quietly(store.clear_pending)
@@ -374,10 +387,10 @@ class Setup:
         """Run by ``status`` for the bound Ordubashy: register the program worker and give the capabilities again if a failed
         step left them out. A worker the owner set inactive stays inactive. Quiet."""
         try:
-            record = store.load(self.folder)
+            records = store.load_all(self.folder)
         except Exception:  # noqa: BLE001
             return
-        if record is not None and record["agent_id"] == agent_id:
+        if any(record["agent_id"] == agent_id for record in records):
             self._steps(("The Google program worker was not registered yet", lambda: self.host.register_worker()),
                         self._grant_step(agent_id))
 
@@ -387,39 +400,54 @@ class Setup:
         return "The Google access grant was not made yet", lambda: self.host.grant(agent_id, GRANTS)
 
     # -- disconnect ----------------------------------------------------------------------------------------------------------------
-    def disconnect(self, *, refresh=True) -> dict:
-        """Remove the connection and everything of a set-up that is open. ``refresh=False`` is for the card, whose own call
-        writes the status this returns."""
+    def disconnect(self, email=None, *, refresh=True) -> dict:
+        """Remove the connection of ``email``, or without it every connection and everything of a set-up that is open.
+        ``refresh=False`` is for the card, whose own call writes the status this returns."""
         with self.lock:
-            self._end_listener()
             try:
-                record = store.load(self.folder)
+                records = store.load_all(self.folder)
             except DomainError:
                 # A saved file that cannot be used is what the card offers Disconnect for: it is removed, and there is no key
                 # to revoke or account to ask the engine about.
-                record = None
+                records = []
                 store.forget(self.folder)
-            if record is not None:
-                try:
-                    self.engine().delete_account(store.account_id(record["email"]))
-                except DomainError as problem:
-                    if problem.code != "operation_unavailable":     # the engine is not running: it holds nothing to remove
-                        raise DomainError("operation_failed", "The mail engine did not remove the account. Try again.") from None
-                with oauth.http_client(self.transport) as client:
-                    oauth.revoke(client, record["refresh_token"])
-                store.forget(self.folder)
-            store.clear_pending(self.folder)
-            store.clear_approval(self.folder)
-            store.clear_calendar_only(self.folder)
-            self.failure = None
-            if record is not None:
-                # Gmail access goes with the connection: the capability on the Ordubashy it was bound to (the Calendar one is core and may have been given apart) and the program's worker.
-                self._steps(("The Google access was not taken back", lambda: self.host.revoke(record["agent_id"], (GRANTS[0],))),
-                            ("The Google program worker was not set inactive", lambda: self.host.retire_worker()))
-            view = self._status()
+            leaving = records if email is None else [record for record in records
+                                                     if store.account_id(record["email"]) == store.account_id(email)]
+            if email is not None and not leaving:
+                raise DomainError("not_found", text.NOT_THAT_ACCOUNT)
+            for record in leaving:
+                self._disconnect(record)
+            if len(leaving) < len(records):
+                view = self._status()       # other accounts go on, and so does a set-up that is open
+            else:
+                view = self._disconnected(leaving)
         if refresh:
             self._refreshed()
         return view
+
+    def _disconnect(self, record):
+        try:
+            self.engine().delete_account(store.account_id(record["email"]))
+        except DomainError as problem:
+            if problem.code != "operation_unavailable":     # the engine is not running: it holds nothing to remove
+                raise DomainError("operation_failed", "The mail engine did not remove the account. Try again.") from None
+        with oauth.http_client(self.transport) as client:
+            oauth.revoke(client, record["refresh_token"])
+        store.forget(self.folder, record["email"])
+
+    def _disconnected(self, records) -> dict:
+        """No account is left: an open set-up ends too, and what the connections gave is taken back."""
+        self._end_listener()
+        store.clear_pending(self.folder)
+        store.clear_approval(self.folder)
+        store.clear_calendar_only(self.folder)
+        self.failure = None
+        if records:
+            # Gmail access goes with the last connection: the capability on the Ordubashy it was bound to (the Calendar one is core and may have been given apart) and the program's worker.
+            self._steps(*(("The Google access was not taken back", lambda agent=agent: self.host.revoke(agent, (GRANTS[0],)))
+                          for agent in sorted({record["agent_id"] for record in records})),
+                        ("The Google program worker was not set inactive", lambda: self.host.retire_worker()))
+        return self._status()
 
     def cancel(self, *, refresh=True) -> dict:
         """End a set-up that is open (an approval, a connect that waits) and leave a saved connection as it is."""
@@ -545,6 +573,7 @@ SETUP_ARGUMENTS = schema({
     "client_id": {"type": "string", "description": "connect: the Desktop client's id"},
     "client_secret": {"type": "string", "description": "connect: the Desktop client's secret"},
     "address": {"type": "string", "description": "finish: the full address the browser ended on"},
+    "email": {"type": "string", "description": "disconnect: the account to remove, when several are connected"},
 }, ("action",))
 START_ARGUMENTS = schema({}, ())
 
@@ -588,7 +617,8 @@ class StartTool(_Caller):
                               affected_scope={"kind": "global"})
         resource = PreviewResource("google_setup", "google", text.CARD_RESOURCE)
         builder.resources.append(resource)
-        builder.previews.append(StructuredPreview(resource, tuple(FieldChange(path, None, value) for path, value in text.CARD_FIELDS)))
+        builder.previews.append(StructuredPreview(resource, tuple(
+            FieldChange(path, None, value) for path, value in (*text.card_accounts(self.setup.connections()), *text.CARD_FIELDS))))
         builder.effects.append(text.CARD_EFFECT)
         return builder.build()
 
@@ -625,6 +655,8 @@ class SetupTool(_Caller):
         wanted = {"status": set(), "disconnect": set(), "connect": {"client_id", "client_secret"}, "finish": {"address"}}
         action = args["action"]
         given = set(args) - {"action"}
+        if action == "disconnect":
+            given.discard("email")
         if given != wanted[action]:
             raise DomainError("validation_error", "google_setup " + action + " takes " + (
                 ", ".join(sorted(wanted[action])) if wanted[action] else "no other argument"))
@@ -643,7 +675,10 @@ class SetupTool(_Caller):
         elif action == "finish":
             outcome = self.setup.finish(agent_id, args["address"])
         elif action == "disconnect":
-            self.setup.disconnect()
+            email = args.get("email")
+            if email is None and len(self.setup.connections()) > 1:
+                raise DomainError("validation_error", text.WHICH_ACCOUNT)
+            self.setup.disconnect(email)
             outcome = self.setup.status()
         else:
             self.setup.repair(agent_id)

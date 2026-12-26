@@ -1,7 +1,7 @@
 """Shared fakes for the Gmail tool tests (no test here contacts Google, Fastmail or any network).
 
 ``FakeEngine`` stands in for ``qorqut.mail_engine.client.Engine`` (lane C): canned answers by method and path, every call
-recorded. ``FakeHost`` is the ``google`` extension's side of the interface (``connection()``, ``engine()``, ``agent_id()``).
+recorded. ``FakeHost`` is the ``google`` extension's side of the interface (``connections()``, ``engine()``, ``agent_id()``).
 ``runtime`` builds the real store, program registry, background authority and operation registry around the real ``Gmail``
 hooks, so a proposal is built, queued and applied the way the host does it.
 """
@@ -74,10 +74,10 @@ class FakeEngine:
 class FakeHost:
     def __init__(self, engine=None, connection=CONNECTION, agent=None):
         self.engine_ = engine if engine is not None else FakeEngine()
-        self.connection_, self.agent = connection, agent
+        self.connection_, self.agent, self.further = connection, agent, []
 
-    def connection(self):
-        return dict(self.connection_) if self.connection_ is not None else None
+    def connections(self):
+        return tuple(dict(item) for item in (self.connection_, *self.further) if item is not None)
 
     def engine(self):
         return self.engine_

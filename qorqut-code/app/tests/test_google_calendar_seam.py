@@ -95,6 +95,19 @@ class SeamTests(unittest.TestCase):
         store.save(self.folder, record(scopes=[GMAIL_SCOPE]))
         self.assertEqual(self.listed(), {"calendars": [], "errors": [], "configured": False})
 
+    def test_each_connected_account_has_its_own_calendar_with_its_own_key(self):
+        store.save(self.folder, record())
+        self.google.keys["second-refresh-key"] = "second-client-id"
+        store.save(self.folder, record(email="second@example.com", client_id="second-client-id", refresh_token="second-refresh-key"))
+        second = "google-" + store.account_id("second@example.com")
+        self.assertEqual([row["connection_id"] for row in self.listed()["calendars"]], ["google", second])
+        self.assertEqual([form["refresh_token"] for form in self.google.forms], [REFRESH, "second-refresh-key"])
+        self.assertEqual(self.call("calendar_events_list", {"connection_id": second, "calendar_id": "primary",
+                                                            "start": START, "end": END}).status, "ok")
+        # The first account's name never comes to mean the other one.
+        store.forget(self.folder, ADDRESS)
+        self.assertEqual([row["connection_id"] for row in self.listed()["calendars"]], [second])
+
     def test_an_entry_in_the_file_wins_over_the_connection_of_the_same_name(self):
         store.save(self.folder, record())
         self.write_file({"google": OWN})

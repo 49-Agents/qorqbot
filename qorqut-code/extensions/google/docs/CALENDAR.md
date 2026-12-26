@@ -12,7 +12,8 @@ provider only while it is `ready`.
 The extension is built into every installation; it contacts nothing until Google is connected. When Ordubashy has
 connected Google (`google_setup`), the one key that Gmail uses also covers Calendar (scope
 `https://www.googleapis.com/auth/calendar`), and the calendar connection `google` exists by itself: it has no `calendar.json`
-entry, takes its access token from that key, and goes away when Google is disconnected. An older installation that selected
+entry, takes its access token from that key, and goes away when Google is disconnected. Every further connected account has a
+connection of its own, `google-<account id>`, with its own key. An older installation that selected
 `qorqut_google_calendar.extension:create` or `qorqut_google.extension:create` has that entry taken out of
 `config/extensions.json` when it starts; if it holds an own-client `google` entry in `calendar.json` and no saved key, the carry-over
 leaves `private/extensions/google/calendar-only.json` (exactly `{"format": 1}`), which makes Google ready for Calendar alone: the

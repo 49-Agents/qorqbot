@@ -49,7 +49,7 @@ otherwise. `google_setup status` also asks the email engine whether Google still
 
 - Nineteen tools: `google_setup_start`, `google_setup` and seventeen `google_gmail_*` tools. They were `gmail_*`; an older name
   still reaches its tool where it is stored (`qorqut/retired_operations.py`).
-- The Gmail account for the email engine (`mail_accounts()`) and the `google` calendar provider (`calendar_providers()`),
+- The Gmail accounts for the email engine (`mail_accounts()`; several can be connected, each with its own Google app) and the `google` calendar provider (`calendar_providers()`),
   both counted only while Google is ready; the Signoff card script, the Signoff visibility and outcome rules, the policy rules
   that keep a send held, the capability `manage_gmail` and the error statuses.
 - One durable program, `gmail.account_mutation`, that posts each change to the email engine once.

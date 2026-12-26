@@ -4,8 +4,9 @@ The host keeps the common provider interface and helpers (``qorqut.calendar.prov
 parsing and error mapping); this module adds only Google's native API behavior. A connection is the owner's primary Google
 calendar, authorized in one of two ways:
 
-* by the ONE Google key of this extension (``Tokens`` over the saved ``connection.json``): that connection is called ``google``,
-  needs no ``calendar.json`` entry and exists only while Google is connected (``Calendar.connections``); or
+* by a Google key of this extension (``Tokens`` over a saved connection): the first account's is called ``google`` and a further
+  account's ``google-<its account id>``; it needs no ``calendar.json`` entry and exists only while that account is connected
+  (``Calendar.connections``); or
 * by the OAuth client credentials and refresh token stored in a connection entry of the private calendar configuration, exactly
   as before (``./qorqbot calendar-connect``, ``calendar_connect.py``). An entry that holds its own refresh token never uses the
   shared key.
@@ -16,6 +17,7 @@ Everything marked ``# ASSUMED:`` is what Google's public documentation says and 
 """
 
 from datetime import datetime
+import re
 import threading
 import time
 from urllib.parse import quote
@@ -34,27 +36,31 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 # ASSUMED: it covers every call below (primary calendar read, event read, create, change, delete), as the two narrower scopes the
 # old helper asked for (``calendar.events``, ``calendar.calendars.readonly``) did.
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar"
-# The name the shared key's calendar connection goes by in ``calendar_calendars_list`` and every ``connection_id``.
+# The name the first account's calendar connection goes by in ``calendar_calendars_list`` and every ``connection_id``; a further
+# account's is this, a dash and its account id.
 CONNECTION_ID = "google"
+FURTHER = re.compile(CONNECTION_ID + r"-g[0-9a-f]{16}")
 REFRESH_MARGIN = 60  # seconds before expiry at which a cached access token is no longer used
 RECONNECT = "Google needs to be connected again. Ask Ordubashy to run google_setup."
 
 
 class Tokens:
-    """The access token of the one Google key, cached until a minute before it expires; one refresh at a time.
+    """The access token of one Google key (``account``'s, or the first account's without it), cached until a minute before it expires; one refresh at a time.
 
     The key itself is read from ``store`` (the extension's private folder) on every call: a disconnect, or a different account
     connected afterwards, is seen at once, and a cached token is used only for the refresh key it was made with."""
 
-    def __init__(self, folder, *, clock=time.monotonic):
-        self.folder, self.clock = folder, clock
+    def __init__(self, folder, account=None, *, clock=time.monotonic):
+        self.folder, self.account, self.clock = folder, account, clock
         self.lock = threading.RLock()  # re-entrant: a refused token inside a refresh may call ``forget``
         self.cached = None  # (refresh key, access token, expires at)
 
     def key(self):
-        """The saved Google key, or None while Google is not connected (or the saved file cannot be used)."""
+        """The account's saved key, or None while it is not connected (or the saved file cannot be used)."""
         try:
-            return store.load(self.folder)
+            if self.account is None:
+                return store.load(self.folder)
+            return next((key for key in store.load_all(self.folder) if store.account_id(key["email"]) == self.account), None)
         except DomainError:
             return None
 
@@ -253,19 +259,30 @@ class Calendar:
     connection that names no refresh key of its own cannot open."""
 
     def __init__(self, folder=None, *, clock=time.monotonic):
-        self.clock = clock
-        self.tokens = Tokens(folder, clock=clock) if folder is not None else None
+        self.clock, self.folder = clock, None
+        self.tokens = None          # the first account's
+        self.further = {}           # a further account's id -> its ``Tokens``
+        if folder is not None:
+            self.bind(folder)
 
     def bind(self, folder):
-        self.tokens = Tokens(folder, clock=self.clock)
+        self.folder, self.tokens, self.further = folder, Tokens(folder, clock=self.clock), {}
 
     def __call__(self, identity, config, *, transport=None):
-        return GoogleCalendar(identity, config, transport=transport, tokens=self.tokens)
+        tokens = self.tokens
+        if tokens is not None and FURTHER.fullmatch(identity):
+            account = identity.removeprefix(CONNECTION_ID + "-")
+            tokens = self.further.setdefault(account, Tokens(self.folder, account, clock=self.clock))
+        return GoogleCalendar(identity, config, transport=transport, tokens=tokens)
 
     def connections(self):
-        """``{connection_id: config}`` of the connection this extension holds: ``google`` while Google is connected with the
-        Calendar scope, nothing otherwise. The config is the address only; no key, secret or token."""
-        key = self.tokens.key() if self.tokens is not None else None
-        if key is None or CALENDAR_SCOPE not in key["scopes"]:
+        """``{connection_id: config}`` of the connections this extension holds, one for each account connected with the
+        Calendar scope. A config is the address only; no key, secret or token."""
+        if self.folder is None:
             return {}
-        return {CONNECTION_ID: {"provider": "google", "email": key["email"]}}
+        try:
+            first, keys = store.load(self.folder), store.load_all(self.folder)
+        except DomainError:
+            return {}
+        return {CONNECTION_ID if key == first else CONNECTION_ID + "-" + store.account_id(key["email"]):
+                {"provider": "google", "email": key["email"]} for key in keys if CALENDAR_SCOPE in key["scopes"]}

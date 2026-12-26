@@ -555,13 +555,38 @@ class SetupTest(Base):
         self.assertEqual(self.setup.handle_return({"state": first, "code": CODE}), "refused")
         self.assertEqual(self.setup.handle_return({"state": second, "code": CODE}), "ok")
 
-    def test_connect_while_connected_is_refused_and_so_is_a_new_approval(self):
+    def test_another_account_is_added_with_its_own_approval_while_the_first_goes_on(self):
         self.finished()
-        for call in (lambda: self.setup.connect(AGENT, CLIENT_ID, SECRET), lambda: self.setup.approve(AGENT, "h2")):
-            with self.assertRaises(DomainError) as caught:
-                call()
-            self.assertEqual(caught.exception.message, text.ALREADY_CONNECTED)
-        self.assertEqual(self.record()["refresh_token"], REFRESH)
+        with self.assertRaises(DomainError) as caught:
+            self.setup.connect(AGENT, CLIENT_ID, SECRET)
+        self.assertEqual(caught.exception.message, text.NOT_APPROVED)
+        self.approve()
+        view = self.setup.status()
+        self.assertEqual((view["state"], [item["email"] for item in view["accounts"]]), ("approved", [ADDRESS.lower()]))
+        self.assertEqual(self.setup.file_status().state, "ready")          # the first account's tools stay
+        second = "second@example.com"
+        self.google.profile_body = {"emailAddress": second}
+        _, state = self.connect()
+        self.assertEqual(self.setup.handle_return({"state": state, "code": CODE}), "ok")
+        self.assertEqual([item["email"] for item in self.setup.connections()], [ADDRESS.lower(), second])
+        self.assertEqual([item["address"] for item in self.setup.accounts()], [ADDRESS.lower(), second])
+        self.assertEqual([item["email"] for item in self.setup.status()["accounts"]], [ADDRESS.lower(), second])
+        self.assertIn(second, self.setup.file_status().note)
+        # One leaves and the other keeps its access; the last one takes it along.
+        with self.assertRaises(DomainError):
+            self.setup.disconnect("nobody@example.com")
+        self.assertEqual(self.setup.disconnect(ADDRESS)["email"], second)
+        self.assertEqual((self.engine.deleted, self.host.revokes, self.host.retired), ([store.account_id(ADDRESS)], [], 0))
+        self.assertEqual(self.setup.disconnect(second)["state"], "not_set_up")
+        self.assertEqual((self.host.revokes, self.host.retired), ([(AGENT, ("manage_gmail",))], 1))
+        self.assertEqual(sorted(os.listdir(self.folder.path)), [])
+
+    def test_connecting_the_same_account_again_replaces_its_key(self):
+        self.finished()
+        self.google.token_body = {"access_token": ACCESS, "refresh_token": "fake-refresh-key-0002", "scope": " ".join(oauth.SCOPES),
+                                  "token_type": "Bearer", "expires_in": 3599}
+        self.finished()
+        self.assertEqual([item["refresh_token"] for item in store.load_all(self.folder)], ["fake-refresh-key-0002"])
 
     def test_a_second_approval_before_the_first_is_used_is_refused(self):
         self.approve()
