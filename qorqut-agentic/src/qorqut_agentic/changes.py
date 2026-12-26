@@ -151,8 +151,10 @@ class Changes:
                and 0 <= lock_timeout < math.inf, "lock_timeout must be a finite non-negative number")
         author = EXTERNAL_ATTRIBUTION if attribution is None else normalize_attribution(
             attribution, trust=self.ctx.attribution_source)
-        with self.ctx.writing(lock_timeout):
-            return self.scan_locked(author)
+        with self.ctx.writing(lock_timeout) as held:
+            result = self.scan_locked(author)
+            held.unchanged = self.ctx.note_scan(result)  # last, so that whatever fails before it counts as a change
+            return result
 
     def scan_locked(self, attribution: dict[str, Any], paths: set[str] | None = None) -> dict[str, Any]:
         """The caller holds the exclusive lock."""

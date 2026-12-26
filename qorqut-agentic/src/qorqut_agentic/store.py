@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,10 +195,12 @@ _held: list[SimpleNamespace] = []  # the authoring locks of this process, one fo
 _mutex = threading.Lock()
 _generation = 0
 _inherited: list[sqlite3.Connection | None] = []
+_stores: weakref.WeakSet[Store] = weakref.WeakSet()  # of this process; read and changed under ``_mutex``
 
 
 def authoring_generation() -> int:
-    """Moves when this process has released an exclusive authoring lock, under which every edit is made."""
+    """Moves when this process has released an exclusive authoring lock, under which every edit is made, unless all who
+    held it found nothing changed."""
     return _generation
 
 
@@ -263,6 +266,8 @@ class Store:
         self.lock_path = self.state_dir / LOCK_NAME
         self.scratch_dir = self.state_dir / "scratch"
         self._watch = SimpleNamespace(pid=os.getpid(), serial=0, conn=None, mutex=threading.Lock())
+        with _mutex:
+            _stores.add(self)
 
     def _open(self, mode, timeout, **options):
         return sqlite3.connect(f"{self.db_path.absolute().as_uri()}?mode={mode}", uri=True, timeout=timeout,
@@ -318,6 +323,21 @@ class Store:
                 conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
+            if conn.total_changes:
+                # The writer is then the last of this process to close, which empties the write-ahead log: an offline update
+                # refuses a database that still has one. Every marker moves for the write anyway.
+                with _mutex:
+                    stores = [store for store in _stores if store.db_path == self.db_path]
+                for store in stores:
+                    store._stop_watching()
+
+    def _stop_watching(self):
+        watch = self._watch
+        if watch.pid == os.getpid():
+            with watch.mutex:
+                conn, watch.conn = watch.conn, None
+                if conn is not None:
+                    conn.close()
 
     def exists(self) -> bool:
         if not self.db_path.is_file():
@@ -395,8 +415,11 @@ class Store:
             raise StoreError("unknown or partial state schema", code="state_mismatch") from exc
 
     @contextmanager
-    def lock(self, *, exclusive: bool, timeout: float = 30.0) -> Iterator[None]:
-        """Its thread may take it again. ``timeout`` is in seconds."""
+    def lock(self, *, exclusive: bool, timeout: float = 30.0) -> Iterator[SimpleNamespace]:
+        """Its thread may take it again. ``timeout`` is in seconds.
+
+        Yields ``exclusive``, how the thread holds it by now, and ``unchanged``, which a holder that found nothing changed
+        sets as its last step: the release then leaves ``authoring_generation`` as it is."""
         global _generation
         try:
             lock = locks.open_lock(self.lock_path.parent, self.lock_path.name, create=False, write=False, regular=True,
@@ -406,14 +429,19 @@ class Store:
                              details={"path": str(self.lock_path)}) from exc
         with closing(lock):
             held = SimpleNamespace(lock=lock, exclusive=exclusive, identity=tuple(lock.identity),
-                                   path=os.path.abspath(self.lock_path), owner=(os.getpid(), threading.get_ident()))
+                                   path=os.path.abspath(self.lock_path), owner=(os.getpid(), threading.get_ident()),
+                                   unchanged=False, changed=False)
             with _mutex:
                 mine = [other for other in _held if other.owner == held.owner]
             outer = next((other for other in mine if other.identity == held.identity), None)
             if outer:
                 ensure(outer.exclusive or not exclusive, "shared authoring lock cannot be upgraded", AgenticError,
                        code="state_conflict")
-                yield
+                inner = SimpleNamespace(exclusive=outer.exclusive, unchanged=False)
+                try:
+                    yield inner
+                finally:
+                    outer.changed |= exclusive and not inner.unchanged
                 return
             ensure(all(other.path != held.path for other in mine), "the authoring lock identity changed while held",
                    StoreError, code="state_mismatch")
@@ -433,10 +461,10 @@ class Store:
             with _mutex:
                 _held.append(held)
             try:
-                yield
+                yield held
             finally:
                 with _mutex:
                     _held[:] = [other for other in _held if other is not held]
                     # Before the unlock, so that whoever reads after the release sees it moved.
-                    _generation += exclusive
+                    _generation += exclusive and (held.changed or not held.unchanged)
                 lock.release()

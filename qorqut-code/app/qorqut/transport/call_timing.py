@@ -15,6 +15,7 @@ Fixed names and numbers only, never an argument, an answer, a caller or an excep
 ``total_tool_ms``    the whole call, without admission and without the final serialization
 """
 from contextlib import contextmanager
+from functools import partial
 import logging
 import time
 
@@ -59,24 +60,42 @@ def phase(timing: dict, key: str):
         since(timing, key, mark)
 
 
-async def in_worker(timing: dict, function):
-    """Run ``function`` on a worker thread, noting the wait for the thread and then for the event loop."""
-    asked = now()
+async def _on_worker(function, waited, **options):
+    """Run ``function`` on a worker thread. ``waited`` hears the seconds it waited for the thread (``queue``), on that
+    thread, and then for the event loop (``resume``)."""
+    asked, answered = now(), None
 
     def run():
-        since(timing, 'queue_ms', asked)
+        nonlocal answered
+        waited('queue', now() - asked)
         try:
             return function()
         finally:
-            timing['answered'] = now()
+            answered = now()
 
     try:
-        return await anyio.to_thread.run_sync(run)
+        return await anyio.to_thread.run_sync(run, **options)
     finally:
-        if 'answered' in timing:
-            since(timing, 'resume_ms', timing['answered'])
+        if answered is not None:
+            waited('resume', now() - answered)
+
+
+async def in_worker(timing: dict, function):
+    """Run one tool call's ``function`` on a worker thread, noting both waits."""
+    def waited(part, seconds):
+        timing[part + '_ms'] = timing.get(part + '_ms', 0.0) + seconds * 1000
+        if part == 'resume':
             timing['resumed'] = now()
             timing['shaped_before'] = timing.get('shaping_ms', 0.0)
+    return await _on_worker(function, waited)
+
+
+async def run_sync(function, *arguments, **options):
+    """``anyio.to_thread.run_sync`` for a dashboard request, whose ``RequestTiming`` sums both waits."""
+    timing = REQUEST_TIMING.get()
+    if timing is None:
+        return await anyio.to_thread.run_sync(function, *arguments, **options)
+    return await _on_worker(partial(function, *arguments), lambda part, seconds: timing.add(part + '_seconds', seconds), **options)
 
 
 def finish(timing: dict, request_id: str) -> None:

@@ -12,6 +12,7 @@ from starlette.responses import StreamingResponse
 
 from qorqut_operations.contracts import DomainError, OperationResult
 from qorqut.managed_runtime import mode
+from qorqut.transport.call_timing import run_sync
 from qorqut.transport.http import check_body_length, checked_fields, read_json
 from qorqut.transport.results import response
 
@@ -69,7 +70,7 @@ async def route(runtime, request, principal_id, parts, request_id):
     def run(call, *args, **options):
         call = partial(call, *args, **options)
         # A change is counted until its result is written, so that a stop waits for it.
-        return anyio.to_thread.run_sync(call if reads else partial(chat.session_work.during, "owner-request", call))
+        return run_sync(call if reads else partial(chat.session_work.during, "owner-request", call))
 
     if parts == THREAD_UPLOAD:
         if request.method != "POST":
@@ -164,8 +165,7 @@ async def _upload(chat, request, run, save, principal_id, agent_id, *binding):
 async def _events(chat, request, principal_id, agent_id, *, changes=None):
     """Server-sent events from the ``Last-Event-ID`` or ``?cursor=`` on. Every read authorizes the owner again."""
     from qorqut.transport.http import STOPPING
-    run = anyio.to_thread.run_sync
-    await run(partial(chat.check_events, principal_id, agent_id))
+    await run_sync(partial(chat.check_events, principal_id, agent_id))
     header = request.headers.get("last-event-id")
     cursor = int(header) if re.fullmatch(r"[0-9]{1,18}", header or "") else _integer(request, "cursor", 0)
     wakes = stream_wake.wakes_for(changes)
@@ -174,7 +174,7 @@ async def _events(chat, request, principal_id, agent_id, *, changes=None):
         position, beat, limiter = cursor, time.monotonic(), anyio.CapacityLimiter(1)
 
         def read(**options):
-            return run(partial(chat.events, principal_id, agent_id, position, **options), limiter=limiter)
+            return run_sync(partial(chat.events, principal_id, agent_id, position, **options), limiter=limiter)
         wake = None if wakes is None else wakes.open(agent_id)  # here, so that the ``finally`` always closes it
         try:
             if position > (await read(limit=1))[1]:

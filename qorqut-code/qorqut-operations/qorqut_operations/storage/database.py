@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -44,16 +45,18 @@ def unit_memo():
 
 
 class RequestTiming:
-    """What one HTTP request cost in storage. Units nest and overlap, so the seconds can exceed the wall time.
+    """What one HTTP request cost in storage, and what it waited for its worker threads and walked of the instruction tree.
+    Units nest and overlap, so the seconds can exceed the wall time.
 
     Mutated in place: a unit may run on a worker thread that holds a copy of the context."""
 
     __slots__ = ("started", "db_seconds", "db_wait_seconds", "db_read_seconds", "db_write_seconds", "units", "read_units",
-                 "write_units", "begun", "_lock")
+                 "write_units", "begun", "queue_seconds", "resume_seconds", "files_seconds", "_lock")
 
     def __init__(self):
         self.started = time.monotonic()
         self.db_seconds = self.db_wait_seconds = self.db_read_seconds = self.db_write_seconds = 0.0
+        self.queue_seconds = self.resume_seconds = self.files_seconds = 0.0
         self.units = self.read_units = self.write_units = 0
         self.begun = False
         self._lock = threading.Lock()
@@ -61,6 +64,10 @@ class RequestTiming:
     @property
     def untouched(self):
         return not (self.begun or self.write_units)
+
+    def add(self, name, seconds):
+        with self._lock:
+            setattr(self, name, getattr(self, name) + seconds)
 
     def record(self, *, writable, wait, held):
         with self._lock:
@@ -259,6 +266,8 @@ class UnitOfWork:
         self.history_events = {}  # of documents, waiting for this unit's verified files
         self.memo = {}  # for read units: a writer's own changes could make it stale
         self.relocation = None
+        self.feed_position = None  # what the change feed had published just before this unit began
+        self.watching = None  # whether the watched tables this unit writes are recorded
         # gc cannot see the callbacks in SQLite: a strong reference would keep this unit as long as the pooled connection.
         unit = weakref.ref(self)
         connection.create_function("inbox_actor", 0, lambda: getattr(unit(), "actor_id", None))
@@ -267,6 +276,13 @@ class UnitOfWork:
     def require_write(self):
         if not self.writable:
             raise DomainError("read_only", "Preparation and reads cannot change operational data")
+
+    def has_written(self, tables) -> bool:
+        """Whether this unit itself has written one of these watched tables; also when nothing records it."""
+        if not self.writable:
+            return False
+        return not self.watching or self.connection.execute(
+            f"SELECT 1 FROM {_TOUCHED} WHERE name IN (SELECT value FROM json_each(?))", (json.dumps([*tables]),)).fetchone() is not None
 
     def repository(self, table: str, *, project_id=UNSET) -> Repository:
         return Repository(self, table, project_id)
@@ -587,6 +603,9 @@ class Database:
             watching = self._watch(connection) if writable else None
             if patience:
                 connection.execute(f"PRAGMA busy_timeout = {int(patience * 1000)}")
+            # Read inside the unit it could be newer than the snapshot; this one can only be too old.
+            position = getattr(self.assembly.change_publisher, "position", None)
+            position = position and position()
             try:
                 connection.execute("BEGIN IMMEDIATE" if queued else "BEGIN")
             finally:
@@ -599,6 +618,7 @@ class Database:
                 attempt.begin(connection, lambda: self._claim_writer(name))
                 handle = _Optimistic(connection, attempt)
             uow = UnitOfWork(self, handle, writable=writable, project_id=project_id)
+            uow.feed_position, uow.watching = position, watching
             yield uow
             publisher = self.assembly.change_publisher if writable else None
             captured, touched = publisher and publisher.capture(handle), ()

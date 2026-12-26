@@ -212,6 +212,9 @@ class AttentionWriterTests(unittest.TestCase):
         chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
         chat.arbiter.admit_nudge = Mock(return_value={})
         self.delivery._settle_chat = Mock()
+        # Whether it may be claimed is asked of a new count, not of the one the passes keep.
+        self.attention._counts['worker'] = object()
+        self.attention.reminder_eligible = Mock(side_effect=lambda *_, **__: 'worker' not in self.attention._counts)
         self.hold_writer(release_after=HELD)
         self.chat('worker', session)
         self.assertEqual(self.chat_unit.call_count, 2)                 # refused at the claim, then run again

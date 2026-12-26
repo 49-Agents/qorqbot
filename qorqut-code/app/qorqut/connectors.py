@@ -40,9 +40,14 @@ def host_platform(proc_version=_platform.KERNEL_RELEASE):
     return _platform.host_kind(proc_version)
 
 
-def _contract_items(runtime):
+def _registry(runtime):
     registry = getattr(runtime, "extension_registry", None)
-    if registry is None or not registry.in_use():
+    return registry if registry is not None and registry.in_use() else None
+
+
+def _contract_items(runtime):
+    registry = _registry(runtime)
+    if registry is None:
         return []
     from qorqut import extension_connections
     with runtime.database.read() as uow:
@@ -51,3 +56,12 @@ def _contract_items(runtime):
 
 def view(runtime, *, environ=None):
     return {"connectors": _contract_items(runtime), "platform": host_platform()}
+
+
+def statuses(runtime):
+    """The id and the status of every extension ``view`` lists, and nothing else of them."""
+    registry = _registry(runtime)
+    if registry is None:
+        return {"connectors": []}
+    with runtime.database.read() as uow:
+        return {"connectors": [{"id": entry.id, "status": entry.status} for entry in registry.list(connection=uow.connection)]}

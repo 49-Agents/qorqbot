@@ -92,7 +92,7 @@ class ChangeFeed:
         self._watched_names = frozenset()
         self._global_kinds = set(GLOBAL_ONLY_KINDS)
         self._table_versions = {}
-        self._wildcard_seq = 0
+        self._wildcard_seq = self._last_seq = 0
         self._commits = self._writes = 0  # commits, and those that changed a row
         self._subscribers = set()
         self._listeners, self._commit_listeners, self._wildcard_listeners = [], [], []
@@ -151,7 +151,7 @@ class ChangeFeed:
         if not (tables or coarse or touched):
             return
         with self._lock:
-            seq = next(self._seq)
+            seq = self._last_seq = next(self._seq)
             self._table_versions.update(dict.fromkeys(touched, seq))
             watched = {kind for name in touched for kind in self._watched.get(name, ())}
             if not (tables or coarse or watched):
@@ -174,7 +174,7 @@ class ChangeFeed:
     def publish_wildcard(self):
         """Another process wrote the database."""
         with self._lock:
-            seq = self._wildcard_seq = next(self._seq)
+            seq = self._wildcard_seq = self._last_seq = next(self._seq)
             self._versions = dict.fromkeys(self._versions, seq)
             event, subscribers = self._record(seq, ["*"], ["*"], None, "external_write")
             listeners = list(self._wildcard_listeners)
@@ -217,6 +217,16 @@ class ChangeFeed:
         with self._lock:
             watched = all(name in self._watched for name in names)
             return (self._wildcard_seq, 0 if watched else self._writes, *(self._table_versions.get(name, 0) for name in names))
+
+    def position(self):
+        """The latest published sequence, for ``unchanged_since``."""
+        return self._last_seq
+
+    def unchanged_since(self, names, position):
+        """Whether nothing published after ``position`` wrote one of these tables; an unwatched name says no."""
+        with self._lock:
+            return self._wildcard_seq <= position and all(
+                name in self._watched and self._table_versions.get(name, 0) <= position for name in names)
 
     def route_versions(self, kinds, scope):
         with self._lock:

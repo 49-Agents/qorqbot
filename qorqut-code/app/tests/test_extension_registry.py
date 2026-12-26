@@ -212,6 +212,7 @@ class StoreCase(Case):
     def start(self, **arguments):
         """One start: find the folders, then record them."""
         found = registry.ExtensionRegistry(self.discover(**arguments), changes=self.feed)
+        self.layer.catalog._shared = None  # a start is a new process, which has read nothing yet
         found.sync(self.database, self.layer)
         return found
 
@@ -1437,6 +1438,7 @@ class SetupToolTest(Case):
 
     def test_a_guide_the_layer_copy_breaks_refuses_the_extension(self):
         (self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md").write_text("   \n")
+        self.layer.changes.scan()  # as the running service does every few seconds
         status = self.ok({"action": "status"})
         self.assertEqual(status["extension"]["status"], "needs_attention")
         self.assertEqual(status["extension"]["note"], "Its plugin part in the agentic layer cannot be used: "

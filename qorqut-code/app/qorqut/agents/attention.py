@@ -3,7 +3,10 @@
 The Task's recorded workers say who does what; a board entry only follows them, in the transaction of the Task write."""
 
 from dataclasses import replace
+from datetime import date, timedelta
 import json
+import logging
+import time
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
@@ -14,8 +17,10 @@ from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.tasks.workers import People, project_workers
 
+from qorqut.extensions import Extension
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
+LOGGER = logging.getLogger(__name__)
 ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 TASK = schema({'type': {'const': 'task'}, 'id': ID, 'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 REV = {'type': 'integer', 'minimum': 0}
@@ -33,6 +38,34 @@ STATUS_ORDER = ('blocked', 'needs_input', 'working', 'open', 'waiting', 'done', 
 # Errors of a source the reader may not read, or whose project is archived: it is left out, the read goes on.
 UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_found', 'operation_unavailable',
                         'project_archived'})
+
+# Every table ``counted_tasks`` reads: the board and its Tasks, what blocks them or waits for the owner, and what the agent may
+# reach. A test runs it under SQLite's authorizer and fails when it reads a table that is not named here.
+COUNT_TABLES = frozenset({
+    'attention_memberships', 'tasks', 'relationships', 'signoffs', 'signoff_source_links', 'change_sequences',
+    'installation', 'principals', 'agent_profiles', 'artifacts', 'projects',
+})
+COUNT_SECONDS = 60  # what a count rests on beside the tables, such as an extension's own files, is read again after this
+
+
+def _signoff_checks(selection):
+    """The id of each selected extension with ``private_signoffs`` checks and the tables it says they read, None if it does not."""
+    return [(extension.id, getattr(extension, 'private_signoff_tables', None)) for extension in selection.extensions
+            if type(extension).private_signoffs is not Extension.private_signoffs]
+
+
+def count_tables(selection):
+    """``COUNT_TABLES`` and those the ``private_signoffs`` checks of the selected extensions read; None when one of them has such
+    checks and does not say which."""
+    declared = [tables for _, tables in _signoff_checks(selection)]
+    return None if None in declared else frozenset(COUNT_TABLES).union(*declared)
+
+
+def watch(changes, selection):
+    """Count the writes of every table a board count reads. The service does this at start, before it serves a request."""
+    changes.watch_tables(count_tables(selection) or COUNT_TABLES)
+    if silent := [name for name, tables in _signoff_checks(selection) if tables is None]:
+        LOGGER.warning('The Todo board is counted anew every time: private_signoff_tables is not declared by %s', ', '.join(silent))
 
 
 def enrolled_board(uow, agent_id):
@@ -81,6 +114,7 @@ class Attention:
         self.runtime, self.app = runtime, runtime.application
         self.inbox = runtime.focus.inbox
         self.clock = getattr(self.inbox, 'clock', utc_clock)
+        self._counts = {}  # agent id -> (feed position, change marker, valid until, counted at, counted)
 
     def register(self):
         registry = self.app.registry
@@ -289,30 +323,64 @@ class Attention:
     def counted_tasks(self, uow, agent_id):
         """The board's Tasks that call for a reminder, as {ref, task, mode}: ``normal`` for open work, ``reassess`` for
         parked work that no open Task blocks. Snoozed ones do not count. Runs inside write transactions, so only the
-        stored rows are read."""
+        stored rows are read. The items may be shared with other callers, who only read them."""
+        basis = self._count_basis(uow)
+        if basis is not None:
+            tables, marker = basis
+            position, known, until, at, counted = self._counts.get(agent_id) or (None,) * 5
+            if (position is not None and known == marker and time.monotonic() - at < COUNT_SECONDS
+                    and (until is None or timestamp(self.clock) < until)
+                    and uow.database.assembly.change_publisher.unchanged_since(tables, position)):
+                return [*counted]
         try:
             ctx = self.app.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
         except DomainError:
             return []
-        repositories, found = {}, []  # Project id -> its Tasks, or None when the agent may not read them.
-        mine = agent_id == configured_ordubashy(uow)
-        for row in uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? ORDER BY created_at,id',
-                                          (agent_id,)).fetchall():
-            project_id = row['task_project_id']
+        at = time.monotonic()
+        counted, until = self._count(ctx, uow, agent_id)
+        if basis is not None:
+            self._counts[agent_id] = uow.feed_position, marker, until, at, counted
+        return [*counted]
+
+    def forget_count(self, agent_id):
+        """The next count reads the store: a reminder is about to go out."""
+        self._counts.pop(agent_id, None)
+
+    def _count_basis(self, uow):
+        """(the tables a count reads, the change marker of the role files), or None where no count may be kept or reused."""
+        if getattr(uow, 'feed_position', None) is None:
+            return None
+        view = getattr(getattr(self.app.policy, 'agent_resolver', None), 'agentic_view', None)
+        marker = view.change_marker() if view is not None else None
+        tables = None if marker is None else count_tables(self.runtime.selection)
+        return None if tables is None or uow.has_written(tables) else (tables, marker)
+
+    def _count(self, ctx, uow, agent_id):
+        """(the counted Tasks, the moment time alone changes them or None)."""
+        rows = uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? ORDER BY created_at,id',
+                                      (agent_id,)).fetchall()
+        projects, found = {}, []  # Project id -> its Tasks by id; none when the agent may not read them.
+        for row in rows:
+            projects.setdefault(row['task_project_id'], []).append(row['task_id'])
+        for project_id, ids in projects.items():
+            projects[project_id] = {}
             try:
-                if project_id not in repositories:
-                    repositories[project_id] = None
-                    selected, _ = self._authorized(ctx, project_id, 'tasks_get', uow)
-                    repositories[project_id] = self._tasks(selected, _global(project_id), uow)
-                tasks = repositories[project_id]
-                task = None if tasks is None else tasks.get(row['task_id'])
-                if mine and task and not task.get('archived') and task.get('created_at') == row['task_created_at']:
-                    found.append((_ref(row), task))
+                selected, _ = self._authorized(ctx, project_id, 'tasks_get', uow)
+                projects[project_id] = self._tasks(selected, _global(project_id), uow).get_many(ids)
             except DomainError as error:
                 if error.code not in UNREADABLE:
                     raise
+        if agent_id == configured_ordubashy(uow):
+            for row in rows:
+                task = projects[row['task_project_id']].get(row['task_id'])
+                if task and not task.get('archived') and task.get('created_at') == row['task_created_at']:
+                    found.append((_ref(row), task))
         projected = self.app.signoffs.sources.project_tasks(ctx, [task for _, task in found], uow)
         now, counted, parked = timestamp(self.clock), [], []
+        changes = [task['snoozed_until'] for task in projected if (task.get('snoozed_until') or '') > now]
+        if any(task['status'] in ('waiting', 'blocked') and (task.get('due') or '') > now[:10] for task in projected):
+            changes.append((date.fromisoformat(now[:10]) + timedelta(days=1)).isoformat())
+        until = min(changes, default=None)
         for (ref, _), task in zip(found, projected):
             awake = not (task.get('snoozed_until') or '') > now
             if awake and task['status'] in ('open', 'working'):
@@ -321,15 +389,15 @@ class Attention:
                 counted.append({'ref': ref, 'task': task, 'mode': 'reassess'})
                 parked.append({'id': ref['id'], 'project_id': ref['project_id']})
         if not parked:
-            return counted
+            return counted, until
         blocked = {tuple(row) for row in uow.connection.execute(
             'SELECT DISTINCT r.project_id,r.from_id FROM relationships r JOIN tasks b '
             'ON b.project_id IS r.project_id AND b.id=r.to_id JOIN json_each(?) p '
             "ON json_extract(p.value,'$.id')=r.from_id AND json_extract(p.value,'$.project_id') IS r.project_id "
             "WHERE r.from_type='task' AND r.to_type='task' AND r.role='blocked_by' "
             "AND b.archived=0 AND b.status NOT IN ('done','cancelled')", (json.dumps(parked),))}
-        return [item for item in counted
-                if item['mode'] == 'normal' or (item['ref']['project_id'], item['ref']['id']) not in blocked]
+        return [item for item in counted if item['mode'] == 'normal'
+                or (item['ref']['project_id'], item['ref']['id']) not in blocked], until
 
     def board_mode(self, uow, agent_id):
         return board_mode_of(self.counted_tasks(uow, agent_id))

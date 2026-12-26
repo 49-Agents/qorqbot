@@ -5,12 +5,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import no_real_clients  # noqa: F401 - before every product import
-from qorqut_operations.contracts import InvocationOptions, new_id, plain
+from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 import qorqut.attention_queue as attention_queue
 from qorqut.attention_queue import queue
@@ -156,7 +157,7 @@ class RevalidationTests(unittest.TestCase):
         runtime.require_authority = lambda: None
         self.signoff = create(runtime)
         reply(runtime, self.signoff)
-        api = HTTPAPI.__new__(HTTPAPI)
+        api = self.api = HTTPAPI.__new__(HTTPAPI)
         api.runtime = runtime
         api.authentication = SimpleNamespace(installation_owner=lambda: (SimpleNamespace(id=runtime.owner.principal_id, display_name='Owner'),))
         api.origins = SimpleNamespace(validate=lambda request, mutation=False: None)
@@ -199,6 +200,25 @@ class RevalidationTests(unittest.TestCase):
         response = self.get(path)
         self.assertEqual(response.status_code, 200)
         return response.headers['etag'], response.json()['data']
+
+    def test_access_is_decided_in_the_worker_and_before_a_304_or_a_build(self):
+        api, on_loop, loop = self.api, [], []
+
+        def context(actor, slug=None):
+            on_loop.append(threading.get_ident() == loop[-1])
+            if self.refused:
+                raise DomainError('forbidden', 'No longer the owner')
+            return self.runtime.owner, None
+        api.context, api.origins.validate = context, lambda request, mutation=False: loop.append(threading.get_ident())
+        for path in ('/api/root/attention-queue', '/api/root/reply-notifications'):
+            self.refused = False
+            tag, _ = self.first(path)
+            self.assert_unchanged(tag, path)
+            self.refused, builds = True, self.builds
+            for known in (tag, None):
+                self.assertEqual(self.get(path, known).status_code, 403)
+            self.assertEqual(self.builds, builds)
+        self.assertEqual(on_loop, [False] * 8)
 
     def test_an_unchanged_queue_answers_304_without_building_it(self):
         tag, data = self.first()

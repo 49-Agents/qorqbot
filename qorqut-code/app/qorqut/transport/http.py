@@ -15,6 +15,7 @@ from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from qorqut.storage import backup_notices
+from qorqut_agentic.files import WALKED
 from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, InvocationOptions, OperationResult, canonical_hash, new_id
 from qorqut_operations.project_lifecycle import owner_may_act
@@ -23,7 +24,8 @@ from qorqut_operations.storage.database import REQUEST_TIMING, RequestTiming
 from qorqut_operations.storage.repositories import decode_row
 
 from .auth import AuthenticatedPrincipal
-from .mcp import in_worker, own_project, split_options
+from .call_timing import run_sync as in_worker
+from .mcp import own_project, split_options
 from .results import PAUSE, failure, response
 
 logger = logging.getLogger(__name__)
@@ -339,32 +341,37 @@ def _page(bearer, others, *routes):
 @_page("Attention queue is for the owner's dashboard", None, "GET POST root/attention-queue")
 async def _attention_queue(visit):
     from qorqut import attention_queue
-    runtime, context = visit.runtime, visit.context
-    build = partial(attention_queue.queue, runtime, context, await visit.body(131072), owner=visit.actor.principal.id)
-    if visit.request.method == "POST":
-        return build
-    changes, extra = getattr(runtime, "changes", None), None
-    if changes is not None:
-        # What the queue reads and no kind versions; the day decides which discarded files it still holds.
-        preferences = partial(attention_queue.preferences_state, visit.folder, context.principal_id)
-        extra = {"sources": attention_queue.queue_version(runtime, changes), "owner": context.principal_id,
-                 "today": date.today().isoformat(), "preferences": await in_worker(preferences)}
-    return await revalidated_async(visit.request, changes, (), None, partial(visit.answer, build), extra)
+    runtime, body = visit.runtime, await visit.body(131072)
+
+    def build():
+        return attention_queue.queue(runtime, visit.context, body, owner=visit.actor.principal.id)
+
+    def read():
+        changes, extra = getattr(runtime, "changes", None), None
+        if changes is not None:
+            # What the queue reads and no kind versions; the day decides which discarded files it still holds.
+            extra = {"sources": attention_queue.queue_version(runtime, changes), "owner": visit.context.principal_id,
+                     "today": date.today().isoformat(),
+                     "preferences": attention_queue.preferences_state(visit.folder, visit.context.principal_id)}
+        return revalidated(visit.request, changes, (), None, lambda: _ok(build(), visit.request_id), extra)
+    return build if visit.request.method == "POST" else await in_worker(read)
 
 
 @_page("Reply notifications are for the owner's dashboard", None, "GET root/reply-notifications")
 async def _reply_notifications(visit):
     from qorqut.reply_notifications import replies, replies_version
-    runtime, context = visit.runtime, visit.context
     after = visit.request.query_params.get("communications_after")
     if after is not None:
         if not after.isdigit():
             raise invalid("communications_after must be a non-negative integer")
         after = int(after)
-    changes = getattr(runtime, "changes", None)
-    extra = None if changes is None else {"sources": replies_version(runtime, changes), "owner": context.principal_id}
-    produce = partial(visit.answer, replies, runtime, context, True, after, owner=visit.actor.principal.id)
-    return await revalidated_async(visit.request, changes, (), None, produce, extra)
+
+    def read():
+        runtime, context, changes = visit.runtime, visit.context, getattr(visit.runtime, "changes", None)
+        extra = None if changes is None else {"sources": replies_version(runtime, changes), "owner": context.principal_id}
+        return revalidated(visit.request, changes, (), None, lambda: _ok(
+            replies(runtime, context, True, after, owner=visit.actor.principal.id), visit.request_id), extra)
+    return await in_worker(read)
 
 
 @_page("Walkthrough preferences are for the owner's dashboard", None, "GET POST root/onboarding")
@@ -489,8 +496,11 @@ async def _agent_clients(visit):
 @_page("Extensions are listed for the owner's dashboard", "Only the installation owner can see the extensions",
        "GET root/connectors")
 async def _connectors(visit):
-    from qorqut.connectors import view
-    return partial(view, visit.runtime)
+    from qorqut import connectors
+    fields = visit.request.query_params.getlist("fields")
+    if fields not in ([], ["status"]):
+        raise invalid("The only selection of fields is status")
+    return partial(connectors.statuses if fields else connectors.view, visit.runtime)
 
 
 _BROWSER = "Browser setup is for the owner's dashboard", "Only the installation owner can set up the agent browser"
@@ -948,7 +958,7 @@ class HTTPAPI:
         result = await self._dispatch(request)
         timing = REQUEST_TIMING.get()
         figures = {"total_ms": 0.0 if timing is None else (time.monotonic() - timing.started) * 1000}
-        for name in ("db", "db_wait", "db_read", "db_write"):
+        for name in ("db", "db_wait", "db_read", "db_write", "queue", "resume", "files"):
             figures[name + "_ms"] = getattr(timing, name + "_seconds", 0.0) * 1000
         for name in ("units", "read_units", "write_units"):
             figures[name] = getattr(timing, name, 0)
@@ -964,7 +974,9 @@ class HTTPAPI:
         request.scope["qorqut.request_id"] = request_id
         request.scope["qorqut.transport_operation"] = self._transport_operation(parts)
         # Never reset: each request is a task with a context of its own.
-        REQUEST_TIMING.set(RequestTiming())
+        timing = RequestTiming()
+        REQUEST_TIMING.set(timing)
+        WALKED.set(partial(timing.add, "files_seconds"))
         PAUSE.set(partial(backup_notices.refusal, self.runtime))
         try:
             self.origins.validate(request)
@@ -1010,7 +1022,8 @@ class HTTPAPI:
         if others is None:
             _refuse_bearer(visit.request, bearer)
         else:
-            visit.context = self.require_installation_owner(visit.request, visit.actor, headers=bearer, others=others)
+            visit.context = await in_worker(partial(
+                self.require_installation_owner, visit.request, visit.actor, headers=bearer, others=others))
         found = await handler(visit)
         return _private(found if isinstance(found, Response) else await visit.answer(found))
 
