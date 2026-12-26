@@ -27,7 +27,7 @@ CONNECTORS = ("extensions/", "services/")
 BUNDLED = ("qorqut-code/extensions/treg/", "qorqut-code/extensions/openrouter/",
            "qorqut-code/extensions/whatsapp/", "qorqut-code/extensions/google/",
            "qorqut-code/extensions/slack/", "qorqut-code/extensions/mail/", "qorqut-code/extensions/fastmail/",
-           "qorqut-code/extensions/telegram/")
+           "qorqut-code/extensions/telegram/", "qorqut-code/extensions/imessage/")
 BACKEND = ("qorqut-code/app/", "qorqut-code/qorqut-operations/", "qorqut-code/qorqut-context/",
            "qorqut-agentic/", "dependencies/", "qorqut-code/tools/")
 # Application code and the example package the dashboard tests load or check, and the runner that runs both.

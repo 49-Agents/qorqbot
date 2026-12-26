@@ -40,7 +40,7 @@ class PreferenceSignoffTest(unittest.TestCase):
         cls.addClassCleanup(remove_tree, root)
         paths, created = seeded_instance(
             root / "instance", root / "export", repository=REPOSITORY, commit=commit,
-            removed=("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"))
+            removed=("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram"))
         cls.free_treg()
         cls.runtime = build_runtime(root / "export", paths=paths, make_tables=True)
         attach_background(cls.runtime, cls.runtime.programs).start = lambda: None

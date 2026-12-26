@@ -37,7 +37,8 @@ a key there. The WhatsApp extension is a built-in extension folder
 under `extensions/whatsapp`, like treg's, without its Go source and build tools: the
 registry finds it at every start, nothing selects it, and the compiled helper is a file of
 the folder's own package (put there by `prepare-local.py`, with no wheel installed). It
-contacts nothing until the owner sets it up. The Google connection is under the host's
+contacts nothing until the owner sets it up. The iMessage extension is a built-in extension folder
+under `extensions/imessage`, like treg's: it runs only on a Mac and reads nothing until the owner turns it on. The Google connection is under the host's
 `extensions/google` directory as a built-in extension folder under the extension contract, like treg (Gmail under the built-in email
 engine, and Google Calendar): its whole folder travels with the source, nothing selects it, no wheel is built for it, and it contacts
 nothing until the owner sets up their own Google key. Slack is a built-in extension folder under `extensions/slack`, like treg: the

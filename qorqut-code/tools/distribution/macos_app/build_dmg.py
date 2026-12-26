@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 ELECTRON = HERE / 'electron'
 ENTITLEMENTS = HERE / 'entitlements.plist'
 MICROPHONE_USE = 'Qorqbot uses the microphone only when you click the microphone button to dictate a message.'
+MESSAGES_USE = 'Qorqbot uses the Messages app only when you turn on iMessage, to send the messages you approve.'
 MARK = HERE.parents[2] / 'dashboard/css/brand/qorqbot-mark.svg'
 BACKGROUND = HERE / 'dmg-background.svg'
 # The disk image window, in points; the background is rendered at this size and at twice it.
@@ -167,6 +168,8 @@ def builder_config(project, work, version, icns, background, payload, identity):
             'NSHumanReadableCopyright': 'Copyright 49 Agents LLC. PolyForm Noncommercial License 1.0.0.',
             # Voice input in the dashboard records from the microphone; macOS shows this when it asks.
             'NSMicrophoneUsageDescription': MICROPHONE_USE,
+            # iMessage sends through Messages; without this text macOS refuses it and never asks.
+            'NSAppleEventsUsageDescription': MESSAGES_USE,
         },
     }
     if signed:

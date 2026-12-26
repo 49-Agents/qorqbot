@@ -50,6 +50,7 @@ BACKUP_PATHS = (
     'private/extensions/telegram',
     'private/extensions/google',
     'private/extensions/fastmail',
+    'private/extensions/imessage',
     'private/extensions/whatsapp/binding.json',
     'private/extensions/whatsapp/send.key',
     'private/extensions/whatsapp/linking.json',

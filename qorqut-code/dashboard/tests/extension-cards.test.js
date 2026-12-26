@@ -130,6 +130,13 @@ test('a pairing card is drawn per status: the button, the code or the wait while
   assert.equal(cards.linked(paired('ready')), 'Linked');
 });
 
+test('iMessage has no phone to link: its card says Turn on and only that it is ready', () => {
+  const item = status => paired(status, {id: 'imessage', name: 'iMessage'});
+  assert.deepEqual(cards.steps(item('not_set_up')), [{kind: 'start', label: 'Turn on'}]);
+  assert.equal(cards.linked(item('ready')), null);
+  assert.doesNotMatch(cards.render(item('ready'), {rows: true, esc}), /Linked/);
+});
+
 test('a pairing card reads its code and status again only while it is usable and setting up', () => {
   assert.equal(cards.pairingPolls(paired('setting_up')), true);
   for (const status of ['not_set_up', 'ready', 'needs_attention', 'unsupported', 'not_installed']) assert.equal(cards.pairingPolls(paired(status)), false, status);

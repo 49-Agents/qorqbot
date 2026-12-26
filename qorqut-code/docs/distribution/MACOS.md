@@ -237,6 +237,11 @@ and agent-browser, so the app needs nothing installed on the Mac.
   **System Settings > Privacy & Security > Microphone**. Without the entitlement
   a hardened-runtime app gets a silent microphone and no prompt (Qorqbot
   1.6.0 and 1.6.1, the first signed releases).
+- iMessage sends through the Messages app, so the signed app also carries the
+  `com.apple.security.automation.apple-events` entitlement and a purpose string.
+  macOS asks once when the owner turns iMessage on; a refusal is changed in
+  **System Settings > Privacy & Security > Automation**. Reading Messages needs
+  **Full Disk Access** there, which macOS never asks for by itself.
 - The app log is `~/Qorqbot/launcher.log`; the server log stays in
   `instance/logs/application.log`.
 

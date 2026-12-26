@@ -63,7 +63,7 @@ load executable modules, shell commands, or arbitrary program definitions.
 ## Independent queues
 
 Each queue executes one job at a time. Context completion checks use `context`;
-built-in Fastmail, WhatsApp and Slack connectors declare `email`, `whatsapp` and `slack` queues.
+built-in Fastmail, WhatsApp, Slack and iMessage connectors declare `email`, `whatsapp`, `slack` and `imessage` queues.
 Other programs use `general`. Absent connectors add no queues. The routine
 scheduler runs separately so a slow job does not block admission of due work.
 

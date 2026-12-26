@@ -80,6 +80,7 @@ EXTENSIONS = {
     "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/heic": "heic", "image/heif": "heif",
     "audio/ogg": "ogg", "audio/opus": "opus", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac",
     "audio/amr": "amr", "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/webm": "webm", "audio/flac": "flac",
+    "audio/x-caf": "caf",
     "video/mp4": "mp4", "video/3gpp": "3gp", "video/quicktime": "mov", "video/webm": "webm", "video/x-matroska": "mkv",
     "application/pdf": "pdf",
 }
@@ -183,12 +184,13 @@ class Reader:
 
 
 class Downloads:
-    """``<agent workspace>/downloads/whatsapp/<chat>/`` of one agent, reached through the system layer: one walk from the
-    operations root, a link anywhere on the way refused, a missing folder made private, a file written under a temporary
-    name and then renamed into place. Nothing is created until the first save."""
+    """``<agent workspace>/downloads/<source>/<chat>/`` of one agent, where ``source`` is ``whatsapp`` or ``imessage``,
+    reached through the system layer: one walk from the operations root, a link anywhere on the way refused, a missing
+    folder made private, a file written under a temporary name and then renamed into place. Nothing is created until the
+    first save."""
 
-    def __init__(self, paths):
-        self.paths = paths
+    def __init__(self, paths, source="whatsapp"):
+        self.paths, self.source = paths, source
 
     def location(self, agent_id):
         from qorqut.composition import locations
@@ -208,11 +210,11 @@ class Downloads:
         folder = None
         try:
             folder = private_files.open_folder(self.paths.operations)
-            for name in (*parts, "downloads", "whatsapp", chat_part):
+            for name in (*parts, "downloads", self.source, chat_part):
                 child = private_files.open_child_folder(folder, name, create=True, sync=False)
                 folder.close()
                 folder = child
-            yield folder, workspace / "downloads" / "whatsapp" / chat_part
+            yield folder, workspace / "downloads" / self.source / chat_part
         except (OSError, LayerError):
             raise DomainError("file_unavailable", NOT_SAVED) from None
         finally:
@@ -220,7 +222,7 @@ class Downloads:
                 folder.close()
 
     def purge(self, agent_id, chat_ids):
-        """Remove ``downloads/whatsapp/<part(id)>/`` with everything it holds for each id (a transcript saved beside a
+        """Remove ``downloads/<source>/<part(id)>/`` with everything it holds for each id (a transcript saved beside a
         file goes with it). A missing folder is fine and nothing is created; every step is relative to an open folder,
         so a link is never followed."""
         try:
@@ -230,7 +232,7 @@ class Downloads:
         folder = None
         try:
             folder = private_files.open_folder(self.paths.operations)
-            for name in (*parts, "downloads", "whatsapp"):
+            for name in (*parts, "downloads", self.source):
                 child = private_files.open_child_folder(folder, name, create=False, sync=False)
                 folder.close()
                 folder = child
@@ -294,6 +296,7 @@ class WhatsAppMediaOperations:
     def __init__(self, runtime, *, reader_factory=Reader):
         self.runtime, self.reader_factory = runtime, reader_factory
         self.app, self.paths = runtime.application, runtime.paths
+        self.downloads = Downloads(self.paths)
 
     def register(self, registry):
         registry.register(OperationDescriptor(
@@ -324,11 +327,15 @@ class WhatsAppMediaOperations:
             # A hidden or send-only chat is as good as an unknown one here: the same sentence the helper answers when it
             # lists no such message, and nothing is downloaded or made for it.
             raise DomainError(*REFUSALS["not_found"])
-        reader = self.reader_factory(value["socket"])
+        return self.open_file(self.reader_factory(value["socket"]), chat_id, message_id, value["agent_id"], uow)
+
+    def open_file(self, reader, chat_id, message_id, agent_id, uow):
+        """Save one message's file, unless it is saved already, and describe it. ``reader`` answers ``probe`` and
+        ``download``."""
         probe = reader.probe(chat_id, message_id)
         name = file_name_for(part(message_id), probe)
-        downloads = Downloads(self.paths)
-        with downloads.folder(value["agent_id"], part(chat_id)) as (folder, directory):
+        downloads = self.downloads
+        with downloads.folder(agent_id, part(chat_id)) as (folder, directory):
             size = downloads.size(folder, name)
             data = None
             if probe.size is None or size != probe.size:

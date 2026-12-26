@@ -131,7 +131,7 @@ class RuntimeCase(unittest.TestCase):
         from instance_template import seeded_instance
         cls.paths, cls.created = seeded_instance(
             instance, cls.export, repository=REPOSITORY, commit=commit,
-            removed=tuple(name for name in ("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram")
+            removed=tuple(name for name in ("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram")
                           if name not in cls.KEEP))
         shutil.copytree(cls.FOLDER, cls.paths.installed_extensions / cls.FOLDER.name)
 

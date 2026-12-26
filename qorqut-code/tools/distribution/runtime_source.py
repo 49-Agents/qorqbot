@@ -97,8 +97,8 @@ REQUIRED_RUNTIME_ASSETS = {
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
     "email-engine": ("services/email-engine/pyproject.toml", "services/email-engine/LICENSE",
                      "services/email-engine/engine_email/__main__.py"),
-    # A built-in extension under the extension contract (treg, OpenRouter, Slack, WhatsApp, Google, Telegram, the email engine,
-    # Fastmail) ships as its whole folder: manifest, plugin part, code part and licence files. The folder's code/ is loaded
+    # A built-in extension under the extension contract (treg, OpenRouter, Slack, WhatsApp, iMessage, Google, Telegram, the
+    # email engine, Fastmail) ships as its whole folder: manifest, plugin part, code part and licence files. The folder's code/ is loaded
     # from there, so no wheel is built from its pyproject.
     "treg": ("qorqut-code/extensions/treg/extension.yaml", "qorqut-code/extensions/treg/code/qorqut_treg/extension.py",
              "qorqut-code/extensions/treg/plugin/skills/treg/SKILL.md", "qorqut-code/extensions/treg/LICENSE"),
@@ -119,6 +119,9 @@ REQUIRED_RUNTIME_ASSETS = {
                  "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/extension.py",
                  "qorqut-code/extensions/whatsapp/plugin/skills/whatsapp/SKILL.md", "qorqut-code/extensions/whatsapp/LICENSE",
                  "qorqut-code/extensions/whatsapp/LICENSES/GPL-3.0.txt", "qorqut-code/extensions/whatsapp/SOURCE-AVAILABILITY.md"),
+    "imessage": ("qorqut-code/extensions/imessage/extension.yaml",
+                 "qorqut-code/extensions/imessage/code/qorqut_imessage/extension.py",
+                 "qorqut-code/extensions/imessage/plugin/skills/imessage/SKILL.md", "qorqut-code/extensions/imessage/LICENSE"),
     "telegram": ("qorqut-code/extensions/telegram/extension.yaml",
                  "qorqut-code/extensions/telegram/code/qorqut_telegram/extension.py",
                  "qorqut-code/extensions/telegram/plugin/instructions/setup.md", "qorqut-code/extensions/telegram/LICENSE"),

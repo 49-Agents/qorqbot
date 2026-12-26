@@ -37,7 +37,7 @@ class LearningAcceptTest(unittest.TestCase):
         cls.export = root / "export"
         cls.paths, cls.created = seeded_instance(
             root / "instance", cls.export, repository=REPOSITORY, commit=commit,
-            removed=("openrouter", "slack", "whatsapp", "google", "mail", "fastmail", "telegram"))
+            removed=("openrouter", "slack", "whatsapp", "imessage", "google", "mail", "fastmail", "telegram"))
 
     def setUp(self):
         self.runtime = None
