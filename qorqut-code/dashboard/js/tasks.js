@@ -495,6 +495,7 @@ function tDetail(t, {host = null, navigate = null, relatedMount = null, onMount 
     // The values the type editor does not draw, an inactive record type's included, are listed read-only by their field id.
     const extra = taskFieldsLeftOver(t).map(([key, value]) => `<div class="k">${esc(key)}</div><div class="v">${esc(String(value))}${taskContextLink(value)}</div>`).join('');
     if (drawn.extra !== extra) find('[data-task-extra]').innerHTML = drawn.extra = extra;
+    taskRecordTypesFor([t], () => { if (alive()) draw(); });
     const snooze = find('#td-snooze');
     snooze.title = taskSnoozeLabel(t) || 'Later'; snooze.setAttribute('aria-pressed', String(taskSnoozed(t)));
     tagPicker ||= tagPickerMount(find('[data-tag-picker]'), {project, labels: t.tags || [], label: 'Tags', onChange: saveTags});
@@ -619,6 +620,7 @@ function tDetail(t, {host = null, navigate = null, relatedMount = null, onMount 
     },
   };
   onMount?.(controller);
+  if (typeof uiSpeed !== 'undefined') uiSpeed.ready('task');
   return controller;
 }
 
@@ -720,15 +722,24 @@ function taskTypeIcon(type) {
 // stored as its base type with `record_type` set, so everything keyed by `task_type` (icons, panels, Focus) treats it as its
 // base; only its label and its extra fields come from here. A record whose type is not in the list shows as its base type.
 let taskRecordTypes = [];
-// Read at start and again when a type editor opens; resolves true when the list changed.
+// Read when a type editor opens; resolves true when the list is no longer the one the caller painted from.
 async function taskRecordTypesLoad() {
+  const painted = taskRecordTypes;
   try {
     const data = await uiReads.read('task-record-types', () => workCall(null, 'tasks_config_get'));
     const list = Array.isArray(data?.record_types) ? data.record_types : [];
-    const changed = JSON.stringify(list) !== JSON.stringify(taskRecordTypes);
-    taskRecordTypes = list;
-    return changed;
-  } catch (_) { return false; }
+    if (JSON.stringify(list) !== JSON.stringify(taskRecordTypes)) taskRecordTypes = list;
+    return taskRecordTypes !== painted;
+  } catch (_) { taskRecordTypesOnce = null; return false; }
+}
+// A view that shows these Tasks' type labels: with a record type among them the list is read, once per page (a failed read is
+// tried again), and `repaint` runs when the labels were painted from another list. Without one nothing is read.
+let taskRecordTypesOnce = null;
+function taskRecordTypesFor(tasks, repaint) {
+  if (!tasks.some(task => task?.record_type)) return;
+  const painted = taskRecordTypes;
+  taskRecordTypesOnce ||= taskRecordTypesLoad();
+  void taskRecordTypesOnce.then(() => { if (taskRecordTypes !== painted) repaint(); });
 }
 const taskRecordType = task => task?.record_type ? taskRecordTypes.find(item => item.id === task.record_type && item.based_on === task.task_type) || null : null;
 // A record field whose value is exactly `node:<id>`, in any record type, names that Context object (the id form is

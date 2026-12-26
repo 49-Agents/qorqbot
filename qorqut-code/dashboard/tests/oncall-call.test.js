@@ -436,8 +436,8 @@ function callPage() {
           destroy: async () => {}});
       };
     })}}},
-    voiceInputModel: {canRecord: () => true, statusOf: () => ({}), microphoneProblem: () => ''},
-    api: async () => ok({connectors: []}),
+    voiceInputModel: {canRecord: () => true, microphoneProblem: () => ''}, openRouterStatus: async () => 'ready',
+    api: async () => ok({}),
     post: async path => { posts.push(path); return ok(path.endsWith('/start') ? {session: {id: 's1'}} : {}); },
     coreData: result => result.data, evUrl: path => path,
   };

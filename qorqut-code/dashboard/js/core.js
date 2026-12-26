@@ -657,9 +657,12 @@ function tip(el, htmlOrFn) {
 // ---------------------------------------------------------------- projects
 let workspaceNavigation = 0;
 async function loadProject({ preserveNavigation = false } = {}) {
-  await loadSession();
+  // Both reads start at once. The project read is awaited second, so its failure is held until then.
+  const session = loadSession(), read = api("/project");
+  read.catch(() => {});
+  await session;
   try {
-    const projects = await api("/project");
+    const projects = await read;
     if (!Array.isArray(projects)) throw new Error(projects && projects.error || "Could not load projects.");
     state.projects = projects;
     if (preserveNavigation) {

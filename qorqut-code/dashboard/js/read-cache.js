@@ -44,3 +44,4 @@ const uiReads = (() => {
 })();
 // Change events invalidate only read snapshots. Components keep their normal refresh lifecycle.
 onChange(['agents'], null, ()=>uiReads.invalidate('agent-roster'));
+onChange(['jobs_routines'], null, ()=>uiReads.invalidate('reminders-due'), {now:true});

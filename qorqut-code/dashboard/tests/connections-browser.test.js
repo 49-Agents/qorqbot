@@ -620,3 +620,39 @@ test('a refused sign-ins list is not read again, and an older answer never paint
     assert.equal(await page.evaluate(() => document.querySelector('[data-cx-accounts-error]').textContent), 'Only the owner can see website sign-ins.');
   } finally { await browser.close(); }
 });
+
+test('the sign-ins list is asked for only while it is on the screen, and at once when it is shown again', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
+    await page.clock.install();
+    await page.setContent('<section id="panel" hidden></section>');
+    await page.evaluate(() => {
+      window.esc = String; window.coreData = value => value; window.reads = 0; window.tabHidden = false;
+      Object.defineProperty(document, 'hidden', {get: () => window.tabHidden});
+      window.setTab = hidden => { window.tabHidden = hidden; document.dispatchEvent(new Event('visibilitychange')); };
+      window.api = async url => url === '/root/browser-accounts' ? (window.reads++, {sites: []})
+        : url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, agents: []} : {connectors: []};
+    });
+    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
+    const reads = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(window.reads)))));
+    const show = shown => page.evaluate(shown => { document.querySelector('#panel').hidden = !shown; }, shown);
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel')));
+    await page.clock.runFor(20000);
+    assert.equal(await reads(), 0, 'another section of Settings is open');
+    await show(true); await page.clock.runFor(100);
+    assert.equal(await reads(), 1, 'shown: at once');
+    await page.clock.runFor(10000);
+    assert.equal(await reads(), 3, 'one timer, every five seconds');
+    await show(false); await page.clock.runFor(20000);
+    assert.equal(await reads(), 3);
+    await show(true); await page.clock.runFor(100);
+    assert.equal(await reads(), 4);
+    await page.evaluate(() => setTab(true)); await page.clock.runFor(20000);
+    assert.equal(await reads(), 4, 'a hidden tab asks nothing');
+    await page.evaluate(() => { setTab(false); setTab(true); setTab(false); }); await page.clock.runFor(100);
+    const back = await reads();
+    await page.clock.runFor(5000);
+    assert.equal(await reads(), back + 1, 'quick changes leave one timer');
+  } finally { await browser.close(); }
+});

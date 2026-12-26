@@ -328,6 +328,7 @@ function recordWorkspaceMount(host, options = {}) {
     item.automationHost.id = item.panelId + '-automation';
     item.tabs = item.recordEl.querySelector('.rw-tabs');
     item.tabs.innerHTML = tabsHtml(record, item);
+    typeLabelLoad(item);
     // The record title is the canonical label; Project cards never use a Focus display-name override.
     titlePaint(item);
     item.back = item.recordEl.querySelector('.rw-back');
@@ -401,6 +402,11 @@ function recordWorkspaceMount(host, options = {}) {
     tab.title = rwTypeLabel(item.record) + ' dashboard';
     tab.innerHTML = tabTypeIcon(item.record);
     paintMove(item);
+    typeLabelLoad(item);
+  }
+  // The label of an extension's record type comes from a list that is read when a record needs it.
+  function typeLabelLoad(item) {
+    if (typeof taskRecordTypesFor === 'function') taskRecordTypesFor([item.record], () => { if (item.alive) paintTypeTab(item); });
   }
   // The page under the row redraws itself; the row goes back below it each time.
   function keepMoveRow(item) {
@@ -907,6 +913,7 @@ function recordWorkspaceMount(host, options = {}) {
       const empty = item.timelineHost.querySelector('.agent-timeline-empty');
       if (item.alive && item.tabUnchosen && item.tab === 'timeline' && entry() === item && empty && !empty.hidden) selectTab(item, 'dashboard');
       item.tabUnchosen = false;
+      if (target.type === 'task' && item.alive && item.tab === 'timeline' && item.timelineHost.querySelector('[data-entry-id]') && typeof uiSpeed !== 'undefined') uiSpeed.ready('task');
     });
   }
 
@@ -1040,6 +1047,7 @@ function recordWorkspaceMount(host, options = {}) {
         if (!alive()) { try { dashboard?.dispose?.(); } catch (_) { /* late */ } return; }
         item.dashboard = dashboard || {};
         item.dashboardLoaded = true;
+        if (item.record.source.type === 'task' && typeof uiSpeed !== 'undefined') uiSpeed.ready('task');
         keepMoveRow(item);
         if (item.scroll) host.scrollTop = item.scroll;
       } catch (failure) {

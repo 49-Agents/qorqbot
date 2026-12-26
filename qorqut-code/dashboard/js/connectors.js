@@ -35,7 +35,8 @@ const connectorsPanel = (() => {
       </section>`;
     container.appendChild(root);
     let view = null, browserView = null, browserTimer = 0, browserChecks = 0;
-    let accountsView = null, accountsTimer = 0, restartTimer = 0, loadTimer = 0;
+    let accountsView = null, accountsTimer = 0, accountsOnScreen = false, restartTimer = 0, loadTimer = 0;
+    const accountsArea = root.querySelector('[data-cx-browser-area]');   // the accounts section itself is hidden until its first answer
     // A pairing card that is setting up: its run ({timer}, the timer of its next round), and the code image
     // it last read as an object URL.
     const pairRuns = new Map(), pairImages = new Map();
@@ -79,9 +80,8 @@ const connectorsPanel = (() => {
       const section = root.querySelector('[data-cx-accounts]'), rows = accountsView?.sites;
       section.hidden = !rows;
       if (section.hidden) return;
-      clearTimeout(accountsTimer);
       // Ordubashy starts sign-ins from Chat, so this list has to notice them on its own.
-      if (live()) accountsTimer = setTimeout(loadAccounts, 5000);
+      armAccounts();
       const shown = JSON.stringify(rows);
       if (shown === accountsShown) return;
       accountsShown = shown;
@@ -108,6 +108,20 @@ const connectorsPanel = (() => {
         if (!open) row.querySelector('[data-cx-site-error]').hidden = true;
       });
     }
+    // The list is asked for only while it is on the screen: not in a hidden tab, nor while Settings shows another section.
+    const accountsVisible = () => live() && !document.hidden && (accountsArea.checkVisibility ? accountsArea.checkVisibility() : accountsArea.offsetParent !== null);
+    function armAccounts() {
+      clearTimeout(accountsTimer);
+      if (accountsVisible()) accountsTimer = setTimeout(() => { if (accountsVisible()) void loadAccounts(); }, 5000);
+    }
+    // Shown (again): read at once, and the five seconds count from that answer. Hidden: the timer stops.
+    function accountsSeen() {
+      const visible = accountsVisible();
+      if (visible === accountsOnScreen) return;
+      accountsOnScreen = visible;
+      clearTimeout(accountsTimer);
+      if (visible) void loadAccounts();
+    }
     const accountsError = text => { const el = root.querySelector('[data-cx-accounts-error]'); el.textContent = text || ''; el.hidden = !text; };
     async function loadAccounts(change) {
       const mine = ++accountsRead;
@@ -121,7 +135,7 @@ const connectorsPanel = (() => {
         if (live() && mine === accountsRead) {
           accountsError(failure.message || 'Website sign-ins could not be loaded.');
           // While Qorqbot gives no answer the list keeps being read, so the sentence goes once it answers again.
-          if (unreached(failure)) { clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000); }
+          if (unreached(failure)) armAccounts();
         }
         return false;
       }
@@ -134,7 +148,7 @@ const connectorsPanel = (() => {
         if (!live()) return;
         const said = siteRow(site)?.querySelector('[data-cx-site-error]');
         if (said) { said.textContent = failure.message || 'The sign-out did not work. Try again.'; said.hidden = false; }
-        clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000);
+        armAccounts();
       } finally { siteButtons(siteRow(site)).forEach(other => { other.disabled = false; }); }
     }
     // "Connect a website": Ordubashy's chat opens with the request written in its box, and the owner sends it.
@@ -485,16 +499,21 @@ const connectorsPanel = (() => {
     const focus = () => { if (live() && document.visibilityState === 'visible') load(); };
     window.addEventListener('focus', focus);
     document.addEventListener('visibilitychange', focus);
+    document.addEventListener('visibilitychange', accountsSeen);
+    // The area gets a size when its section of Settings opens, and loses it when that closes.
+    const accountsResize = typeof ResizeObserver === 'function' ? new ResizeObserver(accountsSeen) : null;
+    accountsResize?.observe(accountsArea);
     const watch = new MutationObserver(() => {
       if (live()) return;
       clearTimeout(browserTimer); clearTimeout(accountsTimer); clearTimeout(restartTimer); clearTimeout(loadTimer); watch.disconnect();
       pairRuns.forEach(run => clearTimeout(run.timer)); pairRuns.clear(); [...pairImages.keys()].forEach(forgetCode);
       window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus);
+      document.removeEventListener('visibilitychange', accountsSeen); accountsResize?.disconnect();
       document.removeEventListener('extension-sign-in-finished', signedIn);
       document.removeEventListener('extension-panel-registered', panelRegistered);
     });
     watch.observe(container.ownerDocument.body, {childList: true, subtree: true});
-    load(); loadBrowser(); loadAccounts();
+    load(); loadBrowser(); accountsSeen();
   }
   return {mount};
 })();

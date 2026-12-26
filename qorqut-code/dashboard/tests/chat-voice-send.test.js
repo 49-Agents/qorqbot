@@ -24,7 +24,7 @@ async function fixture(run) {
       let release;
       window.transcribed = new Promise(resolve => { release = resolve; });
       window.finishTranscription = () => release({text: 'hello there'});
-      window.api = async url => url === '/root/connectors' ? {connectors: [{id: 'openrouter', kind: 'contract', status: 'ready'}]} : window.transcribed;
+      window.api = async url => url === '/root/connectors?fields=status' ? {connectors: [{id: 'openrouter', kind: 'contract', status: 'ready'}]} : window.transcribed;
       Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => ({getTracks: () => [{stop() {}}]})}});
       window.MediaRecorder = class extends EventTarget {
         static isTypeSupported() { return true; }
@@ -38,6 +38,8 @@ async function fixture(run) {
       };
     });
     await page.addScriptTag({path: path.join(root, 'js/feedback.js')});
+    await page.evaluate(() => { window.onChange = () => {}; });
+    await page.addScriptTag({path: path.join(root, 'js/read-cache.js')});
     await page.addScriptTag({path: path.join(root, 'js/voice-input.js')});
     await page.addScriptTag({path: path.join(root, 'js/chat-view.js')});
     await page.evaluate(() => {

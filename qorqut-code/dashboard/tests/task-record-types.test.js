@@ -222,3 +222,19 @@ test('a field the owner did not touch keeps its stored value exactly',async()=>{
  assert.match(html,/data-record-field="level" data-record-kind="enum"><option value=""><\/option><option value="9" selected>9<\/option><option value="1" >1<\/option>/);
  assert.match(ctx.taskRecordFieldsHtml({fields:{closeness:'close'}}),/<option value=""><\/option><option value="close" selected>close<\/option><option value="friendly" >friendly/);
 });
+test('the list is read once when a shown Task has a record type, and never without one',async()=>{
+ const ctx=context();let reads=0,answer;
+ ctx.uiReads.read=()=>{reads++;return new Promise((resolve,reject)=>answer={resolve,reject});};
+ const painted=[],tick=()=>new Promise(resolve=>setImmediate(resolve));
+ const record={task_type:'customer',record_type:'connection'},paint=name=>()=>painted.push(`${name}: ${ctx.taskTypeLabel(record)}`);
+ ctx.taskRecordTypesFor([],paint('none'));ctx.taskRecordTypesFor([{task_type:'customer'},{task_type:'task',record_type:null}],paint('none'));
+ assert.equal(reads,0);
+ // A failed read is tried again by the next view; two views that wait for one read are both painted again.
+ ctx.taskRecordTypesFor([record],paint('failed'));answer.reject(new Error('Down'));await tick();
+ ctx.taskRecordTypesFor([{},record],paint('list'));ctx.taskRecordTypesFor([record],paint('detail'));
+ assert.equal(reads,2);
+ answer.resolve({record_types:[CONNECTION]});await tick();
+ assert.deepEqual(painted,['list: Connection','detail: Connection']);
+ ctx.taskRecordTypesFor([record],paint('later'));await tick();
+ assert.equal(reads,2);assert.equal(painted.length,2);
+});

@@ -360,6 +360,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
     if (open && next.records.has(open)) next.records.get(open).text = store?.records.get(open)?.text;
     store = next; lost = first ? !!ref && !next.records.has(wanted) : lost && !next.records.has(wanted);
     paint();
+    if (first && typeof uiSpeed !== 'undefined') uiSpeed.ready('context');
     if (first && ref && !lost) { if (view === 'main') go(wanted); else goal = wanted; }
   }
   function load() {
