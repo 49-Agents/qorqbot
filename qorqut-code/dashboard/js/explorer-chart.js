@@ -1,5 +1,6 @@
 // The Explorer's chart, without its reads: what stands on it (`model`), where (`places`), and the board that draws it (`board`).
 // Every Project, subproject and Story is a node under the one it belongs to; their Tasks are the node's list.
+// The Context graph (js/context-brain.js) stands on the same board with nodes of its own.
 // `model` and `places` are pure (tests/explorer-chart.test.js); `board` needs a page.
 const explorerChart = (() => {
   // ---------------------------------------------------------------- what stands on it
@@ -197,10 +198,27 @@ const explorerChart = (() => {
     global: '<circle cx="200" cy="150" r="116"/><path d="M200 34C136 90 136 210 200 266C264 210 264 90 200 34M88 118H312M88 182H312"/>',
     project: '<path d="M36 60A20 20 0 0 1 56 40H150L184 76H344A20 20 0 0 1 364 96V244A20 20 0 0 1 344 264H56A20 20 0 0 1 36 244ZM36 118H364"/>',
     story: '<path d="M196 66C156 36 96 32 36 44V252C96 240 156 246 196 274ZM204 66C244 36 304 32 364 44V252C304 240 244 246 204 274Z"/>',
+    person: '<circle cx="200" cy="98" r="60"/><path d="M80 270C80 212 130 186 200 186S320 212 320 270Z"/>',
+    company: '<path d="M92 270V54A16 16 0 0 1 108 38H292A16 16 0 0 1 308 54V270ZM172 270V216H228V270M146 88H168M232 88H254M146 130H168M232 130H254M146 172H168M232 172H254"/>',
+    product: '<path d="M200 32L322 92V212L200 272L78 212V92ZM78 92L200 152L322 92M200 152V272"/>',
+    note: '<path d="M104 34H246L300 88V272H104ZM246 34V88H300M138 140H266M138 182H266M138 224H214"/>',
+    agent: '<path d="M226 32L114 174H190L174 276L286 136H210Z"/>',
+    topic: '<path d="M64 60A16 16 0 0 1 80 44H196L338 162A16 16 0 0 1 339 186L258 266A16 16 0 0 1 234 266L64 128Z"/><circle cx="118" cy="94" r="15"/>',
   };
-  const icon = kind => `<svg class="agx-icon" viewBox="0 10 400 290" aria-hidden="true">${ICONS[kind]}</svg>`;
+  const icon = kind => `<svg class="agx-icon" viewBox="0 10 400 290" aria-hidden="true">${ICONS[kind] || ICONS.topic}</svg>`;
   const MIN = .2, MAX = 2, SVG = 'http://www.w3.org/2000/svg';
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+
+  // Hangs `list` below a node's box, or above it where there is more room; never over the edge. Without a box it stands at the top.
+  function hang(list, box) {
+    const stage = list.parentElement, w = stage.clientWidth, h = stage.clientHeight;
+    const wide = Math.min(360, w - 16), under = box ? box.bottom + 8 : 8, low = h - 8 - under, high = box ? box.top - 16 : 0;
+    list.style.width = wide + 'px'; list.style.maxHeight = 'none';
+    const tall = list.scrollHeight, down = low >= Math.min(200, tall) || low >= high, most = Math.max(140, Math.min(440, down ? low : high));
+    list.style.maxHeight = most + 'px';
+    list.style.left = Math.max(8, Math.min(w - wide - 8, (box ? box.x : w / 2) - wide / 2)) + 'px';
+    list.style.top = Math.max(8, Math.min(h - 60, down ? under : box.top - 8 - Math.min(tall, most))) + 'px';
+  }
 
   // The board in `host`. on: {pick(id), moved(id), camera(cam, byOwner), empty()}. The page's own scrolling never moves it.
   function board(host, on) {
@@ -234,10 +252,10 @@ const explorerChart = (() => {
       return {left: Math.min(...all.map(p => p.x)) - HALF, right: Math.max(...all.map(p => p.x)) + HALF, top: Math.min(...all.map(p => p.y)) - UP, bottom: Math.max(...[...at].map(([id, p]) => p.y - UP + (views.get(id)?.tall || CELL_H)))};
     }
     // The whole chart when it can be read like that; otherwise its top at a readable size. `whole` always shows all of it.
-    function fit(whole = false) {
+    function fit(whole = false, read = READ) {
       if (!at.size || !host.clientWidth) return;
       const b = bounds(), w = host.clientWidth, h = host.clientHeight, wide = (w - 2 * MARGIN) / (b.right - b.left), all = Math.min(MOST, wide, (h - 2 * MARGIN) / (b.bottom - b.top));
-      const z = clamp(whole ? all : Math.max(all, Math.min(READ, MOST)), MIN, MAX), fits = (b.right - b.left) * z <= w - MARGIN;
+      const z = clamp(whole ? all : Math.max(all, read), MIN, MAX), fits = (b.right - b.left) * z <= w - MARGIN;
       const first = at.values().next().value, middle = fits ? (b.left + b.right) / 2 : [...nodes.values()].filter(node => node.big).map(node => at.get(node.id).x)[0] ?? first.x;
       const tall = (b.bottom - b.top) * z;
       look(w / 2 - middle * z, tall <= h - 2 * MARGIN ? Math.min((h - tall) / 2, 64) - b.top * z : MARGIN - b.top * z, z, whole);
@@ -393,9 +411,9 @@ const explorerChart = (() => {
     host.addEventListener('pointerup', up); host.addEventListener('pointercancel', up);
     host.addEventListener('click', click); host.addEventListener('wheel', wheel, {passive: false}); host.addEventListener('focusin', focused);
 
-    return {show, fit, look, zoomBy, reveal, measure, pick, boxOf, places: () => at, camera: () => ({...cam})};
+    return {show, fit, look, zoomBy, reveal, measure, pick, boxOf, hang: (list, id) => hang(list, boxOf(id)), places: () => at, camera: () => ({...cam})};
   }
 
-  return {model, places, settle, board, asks, later, closed};
+  return {model, places, settle, board, hang, icon, asks, later, closed};
 })();
 if (typeof module !== 'undefined') module.exports = explorerChart;

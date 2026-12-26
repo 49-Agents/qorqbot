@@ -221,18 +221,7 @@ function agentExplorerMount(p) {
     if (again) list.querySelector(again)?.focus({preventScroll: true});
     placeList();
   }
-  // Below its node, or above it where there is more room; never over the edge.
-  function placeList() {
-    if (!s.picked || list.hidden) return;
-    const box = board.boxOf(s.picked), w = stage.clientWidth, h = stage.clientHeight;
-    if (!box) return;
-    const wide = Math.min(360, w - 16), under = box.bottom + 8, low = h - 8 - under, high = box.top - 16;
-    list.style.width = wide + 'px'; list.style.maxHeight = 'none';
-    const tall = list.scrollHeight, down = low >= Math.min(200, tall) || low >= high, most = Math.max(140, Math.min(440, down ? low : high));
-    list.style.maxHeight = most + 'px';
-    list.style.left = Math.max(8, Math.min(w - wide - 8, box.x - wide / 2)) + 'px';
-    list.style.top = Math.max(8, Math.min(h - 60, down ? under : box.top - 8 - Math.min(tall, most))) + 'px';
-  }
+  const placeList = () => { if (s.picked && !list.hidden) board.hang(list, s.picked); };
   function openList(id) {
     if (!s.nodes.has(id)) return;
     const node = s.nodes.get(id);
