@@ -156,6 +156,18 @@ const agentTerminalView = (() => {
         return chat.clearPairedSource?.(generation) ?? false;
       },
       pairedCanLeave() { return chat?.pairedCanLeave?.() ?? true; },
+      // Both show the Chat side: a read-only view is Chat's, and so is the main conversation. False while a record thread
+      // cannot be left.
+      openSession(item) {
+        if (!current()) return false;
+        showChat();
+        return chat?.openSession(item) ?? false;
+      },
+      showMainChat() {
+        if (!current()) return false;
+        showChat();
+        return chat?.showMainChat() ?? false;
+      },
       dispose() {
         if (disposed) return;
         disposed = true; clearInterval(watcher);

@@ -20,6 +20,7 @@ from qorqut.intake_contracts import WatcherOpening
 from qorqut.management.identity import configured_ordubashy
 from qorqut.native_chat import store as chat_store
 from qorqut.native_chat.fresh_runs import FreshRuns, moment, stamp
+from qorqut.scheduled_view.common import next_cron_times
 
 from .schema import ITEM_KINDS, RUNS
 
@@ -77,6 +78,12 @@ class Runs(RunQueue):
 
     def schedule(self) -> str | None:
         return cron(self._environ)
+
+    def next_run_at(self) -> str | None:
+        """The next slot of the schedule, None when there is none."""
+        schedule = self.schedule()
+        upcoming = next_cron_times(schedule, self.zone, self._clock()) if schedule else []
+        return upcoming[0] if upcoming else None
 
     @staticmethod
     def running(uow):

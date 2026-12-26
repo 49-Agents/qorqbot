@@ -83,8 +83,7 @@ test('messages are read page by page until the cursor ends, and only yours are s
     return {data:args.cursor ? {items:[message('b1', '2026-11-10T10:30:00Z', {by:'ordubashy'}), message('m2', '2026-11-10T11:00:00Z')], next_cursor:null}
       : {items:[message('m1', '2026-11-10T10:00:00Z')], next_cursor:'c1'}};
   }});
-  const items = await t.ownerTimelineLoad({since:'2026-11-10T00:00:00Z', until:'2026-11-11T00:00:00Z', agentId:'w'});
+  const items = await t.ownerTimelineLoad({since:'2026-11-10T00:00:00Z', until:'2026-11-11T00:00:00Z'});
   assert.equal(items.map(i => i.id).join(), 'm1,m2');
-  assert.equal(calls[0].agent_id, 'w');
   assert.equal(calls[1].cursor, 'c1');
 });

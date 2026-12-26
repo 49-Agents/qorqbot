@@ -20,25 +20,6 @@ function xcChatHost() {
 }
 // The mounted chat's own view object: the one thing that can hand the area back (js/agent-workspace.js reads it the same way).
 function xcActiveView() { return typeof globalAgentViewActive !== 'undefined' ? globalAgentViewActive : null; }
-// ---- the top-left button
-// The roster menu's button (js/global-agents.js `paintSelection`) draws the selected agent's glyph. While a session's
-// chat is shown it draws the lightning instead, at the glyph's own size and colour (the trigger's rules in
-// css/agent-workspace.css, `aicon('zap', ...)` in js/core.js); closing the chat puts back exactly what was there.
-let xcTriggerHeld = null;
-function xcPaintTrigger(shown) {
-  const trigger = document.querySelector('[data-agent-nav-trigger]');
-  if (!trigger) { xcTriggerHeld = null; return; }
-  if (shown) {
-    if (typeof aicon !== 'function') return;                 // the page's own helper draws it
-    if (xcTriggerHeld?.node === trigger) return;             // already the lightning
-    xcTriggerHeld = {node: trigger, html: trigger.innerHTML};
-    trigger.innerHTML = aicon('zap', 'currentColor', 28);
-  } else if (xcTriggerHeld?.node === trigger) {
-    trigger.innerHTML = xcTriggerHeld.html;
-    xcTriggerHeld = null;
-  }
-}
-
 // ---- the routes, the request bodies and the presentation fields (plain, so a test reads them without a page)
 function xcSessionBase(sessionId) { return `${XC_ENDPOINT}/sessions/${encodeURIComponent(String(sessionId || ''))}`; }
 function xcRoutes(sessionId) {
@@ -163,7 +144,6 @@ function expertAgentsOpenChat(session) {
   xcShown?.dispose();
   xcShown = xcChatMount(id, session, host, view);
   xcTellRows();
-  xcPaintTrigger(!!xcShown);
   return !!xcShown;
 }
 function expertAgentsCloseChat() {
@@ -172,7 +152,6 @@ function expertAgentsCloseChat() {
   xcShown = null;
   shown.dispose();
   xcTellRows();
-  xcPaintTrigger(false);
   // Back exactly as the thread path returns: the main chat's own node in its host, then a fresh read of it.
   if (xcActiveView() === shown.area) shown.area.clearPairedSource?.();
 }

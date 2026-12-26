@@ -25,4 +25,4 @@
 .oncall-bar .oncall-bar-close { flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--r-full); background: none; color: var(--fg-2); font-size: var(--text-l); line-height: 1; }
 @media (hover: hover) { .oncall-bar .oncall-bar-close:hover { background: var(--hover); color: var(--fg); } }
 body.oncall-calling .app { height: calc(100% - 44px); margin-top: 44px; }
-body.agent-workspace-app.oncall-calling .split.global-agents.agsplit.agent-nav-overlay-mode.phone-compact { height: calc(var(--phone-height, 100dvh) - 44px); }
+body.agent-workspace-app.oncall-calling .split.global-agents.agsplit.phone-compact { height: calc(var(--phone-height, 100dvh) - 44px); }

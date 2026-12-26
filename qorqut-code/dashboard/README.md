@@ -6,8 +6,8 @@ Qorqut host, not an independent production server: the host service
 authenticated HTTP MCP endpoint from one process. Agents run as managed
 sessions by default. Terminals are a legacy option for the whole installation,
 chosen in Settings, and are offered only where `tmux` is installed; the dashboard
-then shows each agent's Terminal beside its Chat, and the owner's own Workspace
-shell appears in the agents menu.
+then shows each agent's Terminal beside its Chat, and a Terminal button beside the
+Settings gear opens the owner's own Workspace shell.
 `start.sh` launches that service; `server.py` is only a thin entry point that
 forwards its arguments to it. There is no project-chat subprocess, CLI domain
 bridge, per-agent MCP server or arbitrary command runner.
@@ -120,20 +120,23 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   group. A session title opens its conversation in the existing read-only Chat view;
   Back returns to the main conversation and its draft. Working dots remain tied to
   the main chat. Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-focus.test.js` (requires Playwright Chromium).
-- **No main menu.** The Agents navigation (roster, Walkthrough and Settings below it)
-  is the only navigation. A non-Agent top-level page such as Settings offers one
-  **Back to agents** action. First visits open Global → Agents with the registered
-  Ordubashy selected; explicit URL destinations win over the saved workspace
-  route, and a missing saved agent falls back to Ordubashy, then the first
-  Global agent. The menu opens when the pointer rests on its button, on a click or from
-  the keyboard, and closes once an agent is picked. Check: `node tests/test_initial_navigation.js`.
-- **What waits, seen from anywhere.** A dot on the menu button says that another agent
-  has replied (`js/reply-notifications.js`). The Focus tab, and on a phone the Screens
+- **Watcher.** The Watcher is a fixed first row of that strip. The row says whether it is
+  running, when it runs next, that it is starting soon or that it is off. It opens read-only,
+  like a session. A **Turn on** button shows there when the Watcher is stopped. On a phone it
+  is the "Watcher" line in the Screens list.
+- **No main menu.** A plain visit opens Global → Agents with Ordubashy on screen.
+  Other saved pages reopen, and an explicit URL wins over them. The Settings gear is at
+  the top right, or top left on a phone. A page such as Settings offers one **Back to
+  agents** action. While another agent or the shell is on screen, **Back to Ordubashy**
+  returns.
+- **What waits, seen from anywhere.** The Focus tab, and on a phone the Screens
   button, carry the number of Signoffs and due reminders waiting for the owner, red when
   one of them blocks work (`js/waiting-mark.js`, read at most once a minute while the page is visible).
+  On the Screens side of a phone, a dot on the Chat button says that the agent whose chat
+  it shows has replied (`js/reply-notifications.js`).
 - **Phone.** A narrow window shows either **Chat** or **Screens** (`js/phone-workspace.js`).
-  On the Screens side the button at the left lists the pane's views, and its last line,
-  "Agents and Settings", opens the agent menu.
+  On the Screens side the button at the left lists the pane's views, then "Watcher" and
+  "Settings".
 - **Global and projects.** The workspace selector keeps **Global** above the
   projects. Global has no selected project and
   keeps the personal task drawer. Global pages use `#/global/<page>` with refresh
@@ -149,25 +152,16 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   menu while preserving the Global review panel; Settings > Projects lists
   archived projects with Restore (`GET /api/root/projects/archived`,
   `POST /api/root/project-restore`).
-- **Global roster.** Agents lists the active Global agents (Ordubashy, the
-  Learning Applier and the Watcher) from
-  `/api/root/agents`, then Walkthrough and Settings below a rule. There
-  are no lookup or pin controls. A saved or linked agent that is not an active
-  Global agent shows "This agent is no longer active. Its history is kept." and
-  falls back to Ordubashy, as does a saved or linked selection of the retired workspace shell (without a message). Check: `node tests/test_global_roster_browser.js`.
-- **Weekly report.** Desktop agent navigation counts the selected agent's actions
-  for today and the previous six days in the installation timezone. It follows
-  every page of the date-filtered action read before displaying totals; failed
-  pages show an unavailable state. Selecting a day filters the complete weekly
-  action list. The last report of each agent is kept while the page is open: it shows at
-  once and is read again behind it, at most once a minute. Task totals remain the separate historical counts across workspaces.
-  Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k agent-nav-overlay.test.js` (requires Playwright Chromium).
+- **Global agents.** `/api/root/agents` lists Ordubashy, the Learning Applier and the
+  Watcher. Ordubashy is the agent on screen. The Learning Applier opens only from a direct
+  link (`?agent=<id>`, an old Context link or a change link in Chat). A link to the
+  Watcher opens its session view. A link to an agent that is no longer active says "This
+  agent is no longer active. Its history is kept."
 - **Testing mode.** Global Settings has one owner-wide Testing mode switch, off by
   default, stored per owner in the runtime's dashboard preferences and read/written
-  through `GET|POST /api/root/testing-mode`. While it is off, Overseer stays in the
-  Global roster with a dimmed avatar and an accessible "Available in testing
-  mode only" label; selecting it shows one restrained centered availability
-  state instead of mounting its chat or agent pane. Saved pins and other preferences are untouched, and a
+  through `GET|POST /api/root/testing-mode`. While it is off, a link to Overseer
+  shows one restrained centered availability state instead of mounting its chat or
+  agent pane. Saved pins and other preferences are untouched, and a
   failed or unknown preference read stays closed. Turning it back on restores the
   normal Overseer view without stopping any backend session. It also gates six views of Ordubashy's
   pane: Timeline, Journal, Files, Explorer, Expert agents and Agentic layer (`AGPAD_TESTING_VIEWS` in
@@ -289,9 +283,8 @@ the persistent native Chat (`js/global-chat.js`) over
 Checks: `tests/test_global_chat_browser.js`, `tests/test_chat_view_browser.js`,
 `tests/test_chat_parity_browser.js`, `node tests/test_safe_links.js`.
 
-Alt+Up and Alt+Down switch to the previous or next agent of the agent menu, whether the
-menu is open or not; hold Tab and press O to jump to Ordubashy (none of these while typing
-or with a dialog open). Tab and Shift+Tab only move between controls.
+Hold Tab and press O to jump to Ordubashy (not while typing or with a dialog open).
+Tab and Shift+Tab only move between controls.
 
 ## Agent pane workspaces
 

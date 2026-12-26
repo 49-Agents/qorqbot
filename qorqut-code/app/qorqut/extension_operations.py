@@ -35,6 +35,7 @@ from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.contracts import DomainError, plain
 
 from qorqut import extension_contract
+from qorqut.agents.roles import require_not_watcher
 from qorqut.extension_setup import can_set_up
 from qorqut.extensions import SetupStart
 from qorqut.native_chat.extension_restart import SESSION
@@ -330,6 +331,7 @@ class ExtensionOperations:
 
     def prepare(self, ctx, args, options, uow):
         self.caller(ctx, uow)
+        require_not_watcher(uow.connection, ctx, args["agent_id"])
         # Refused here, before a plan exists, as it would be when applied.
         self.extensions.check_switch(args["extension"], args["agent_id"], args["on"], connection=uow.connection)
         title = f"Switch the extension {args['extension']} {'on' if args['on'] else 'off'}"
@@ -339,6 +341,7 @@ class ExtensionOperations:
     def apply(self, ctx, plan, uow):
         self.caller(ctx, uow)
         args = plain(plan.arguments)
+        require_not_watcher(uow.connection, ctx, args["agent_id"])
         before = self.extensions.is_on(args["extension"], args["agent_id"], connection=uow.connection)
         in_effect = self.extensions.switch(args["extension"], args["agent_id"], args["on"], uow=uow)
         # ``session`` says in one sentence what happens to the agent's session once this commits.

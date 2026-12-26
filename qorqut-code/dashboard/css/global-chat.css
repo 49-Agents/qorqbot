@@ -2,15 +2,7 @@
    Messages, composer, previews and scrolling are the shared view (css/chat-view.css). Uses the dashboard's existing tokens. */
 .gchat-view-host { display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; }
 .gchat-view-host[hidden] { display:none; }
-.gchat { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; width: 100%; color: var(--fg); font-size: 15.75px; --chat-top-inset: 0px; box-sizing: border-box;
-  /* The agent menu's mark is fixed at the top left (44px high, 10px from the top). Everything but the conversation starts just
-     below it; there is no other control at the top. */
-  padding-top: 46px; }
-/* The conversation itself runs up to the top edge and scrolls past the mark, with no empty band cutting it off. Only its very
-   start, the preview window and a banner are held below the mark. */
-.gchat > .chat-view { margin-top: -46px; --chat-top-inset: 46px; }
-.gchat > .chat-view:has(> .gchat-banner:not([hidden])) { --chat-top-inset: 0px; }
-.gchat > .chat-view > .gchat-banner { margin-top: 54px; }
+.gchat { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; width: 100%; color: var(--fg); font-size: 15.75px; box-sizing: border-box; }
 .gchat-session[hidden] { display: none; }
 /* One restrained session line sits by the composer: live, working, starting capture, capture disabled or offline. */
 .gchat-session { display: flex; align-items: center; gap: 7px; flex: none; padding: 0 12px 6px; font-size: var(--text-xs); line-height: 1.5; color: var(--fg-2); }
@@ -35,7 +27,7 @@
 @keyframes gchat-working-pulse { 0%, 65%, 100% { opacity:.3; } 30% { opacity:1; } }
 @keyframes gchat-working-glow { 0%, 65%, 100% { opacity:0; } 30% { opacity:1; } }
 @media (prefers-reduced-motion:reduce) { .gchat-working-dots i, .mchat-dots i { animation:none; opacity:.65; } .gchat-working-dots i::after, .mchat-dots i::after { animation:none; } }
-/* Unread marker for a global agent's main chat: the navigation tab and the agent's roster row. */
+/* Unread marker for a global agent's main chat (js/reply-notifications.js): on the phone's Chat button. */
 .chat-unread-dot { display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.45); flex: none; vertical-align: middle; }
 .chat-unread-dot[hidden] { display: none; }
 .gchat-paired-record{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;height:100%;box-sizing:border-box}
@@ -61,8 +53,10 @@
 /* A thread taking over the Chat area: a small header ("‹ Chat", the title, its own actions) over the conversation. */
 .gchat-takeover{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;height:100%;box-sizing:border-box}
 .gchat-takeover-head{flex:none;display:flex;align-items:center;gap:10px;min-height:36px;padding:2px 0 10px}
-.global-agents.agent-nav-overlay-mode .gchat-takeover-head{padding-left:48px}
 .gchat-takeover-back{flex:none;gap:4px;padding-left:7px}
 .gchat-takeover-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-s);font-weight:500;color:var(--fg)}
 .gchat-takeover-body{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .gchat-thread-details{flex:none}
+/* The Watcher's read-only view (`watcher` mount): its owner's one control there, while it is off. */
+.gchat-turn-on{display:flex;flex:none;align-items:center;justify-content:center;gap:12px;padding:8px 12px;font-size:var(--text-s);color:var(--fg-2)}
+.gchat-turn-on[hidden]{display:none}

@@ -3,6 +3,7 @@ Between turns it is that of the last update, so what is shown and what the manag
 from qorqut_operations.contracts import DomainError
 
 from qorqut.managed_runtime import account_errors, state as host_state
+from qorqut.watcher.view import watcher_view
 
 from . import store
 
@@ -70,7 +71,8 @@ def sessions_view(runtime, state='all') -> dict:
     with runtime.database.read() as uow:
         rows = store.listing(uow.connection, states=store.OPEN_STATES if state == 'active' else None)
         rows.sort(key=lambda row: row['state'] not in store.OPEN_STATES)      # stable: each group stays newest first
-        return {'sessions': [row_view(row, store.last_update(uow.connection, row['id']), look(runtime, row)) for row in rows]}
+        return {'sessions': [row_view(row, store.last_update(uow.connection, row['id']), look(runtime, row)) for row in rows],
+                'watcher': watcher_view(runtime, uow.connection)}
 
 
 def is_session(connection, agent_id) -> bool:

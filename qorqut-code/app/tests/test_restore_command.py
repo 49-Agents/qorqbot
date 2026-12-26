@@ -188,7 +188,8 @@ class RestoreCommand(unittest.TestCase):
         result = self.restored(*self.from_backup("new"))
         self.assertTrue(result["new_owner_token"])
         self.assertEqual((result["replaced"], result["kept_private"]), ([], []))
-        self.assertIn("All agents are off. Write to an agent to turn it on again.", result["text"])
+        self.assertIn("All agents are off. Write to an agent to turn it on again. The Watcher takes no message: press Turn on "
+                      "in its view.", result["text"])
         self.assertIn("Check them if you changed them later.", result["text"])
         self.assertIn("- Sign-ins of your connections. Connect each one again.", result["text"])
         self.assertEqual((self.home / "extensions/demo/closed").stat().st_mode & 0o777, 0o500)

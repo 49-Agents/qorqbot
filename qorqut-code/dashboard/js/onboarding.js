@@ -4,16 +4,14 @@ const onboarding = (() => {
   const pane = () => document.querySelector('#agpad');
   // One tour for everyone: Qorqbot runs every agent, and the owner only uses Chat. Ordubashy starts with the first Chat message.
   const allSteps = [
-    // The agent list, Walkthrough and Settings live in the menu under the mark at the top left. Steps marked `menu`
-    // hold that menu open (globalAgentNavHold) while they point into it.
-    {id: 'assistant', title: 'meet ordubashy', menu: true,
+    {id: 'assistant', title: 'meet ordubashy',
       body: 'Ordubashy is your lead agent. Give him a goal. He carries the work forward, hands parts to helpers and brings decisions back to you. Qorqbot runs him for you, and you talk to him in Chat.',
-      hint: 'This menu opens when you point at the mark at the top left. It lists your agents, Walkthrough and Settings.',
-      target: () => agentButton('ordubashy'),
+      hint: 'Settings is the gear at the top right, or top left on a phone. Take this walkthrough again in Settings > About & privacy.',
+      target: () => document.querySelector('.global-agent-session'),
       // terminals-begin
       terminals: {
         body: 'Ordubashy is your lead agent. Give him a goal. He carries the work forward, hands parts to helpers and brings decisions back to you. You start him in his own Terminal, and you talk to him in Chat.',
-        hint: 'This menu opens when you point at the mark at the top left. It lists your agents, Walkthrough, Terminal and Settings.'},
+        hint: 'Settings is the gear at the top right, or top left on a phone, and your own Terminal is the button beside it. Take this walkthrough again in Settings > About & privacy.'},
       // terminals-end
     },
     {id: 'focus', view: 'focus', title: 'focus',
@@ -44,7 +42,7 @@ const onboarding = (() => {
   let root = null, card = null, target = null, index = 0, generation = 0, busy = false;
   let saved = null, writes = Promise.resolve(), observer = null, resize = null, frame = 0, previousFocus = null;
   let targetDescription = null, welcome = false, booted = false, savedInert = false, stepTargetReady = false;
-  // Taking a finished walkthrough again (from Settings or the menu) never changes its saved progress.
+  // Taking a finished walkthrough again (from Settings or the Help menu) never changes its saved progress.
   let replay = false;
   // The agent the first message goes to when a first walkthrough finishes on the hello step; null when the owner types it.
   let greet = null, unanswered = false;
@@ -52,10 +50,8 @@ const onboarding = (() => {
   let hint = null, hintKey = null;
   const HELLO = 'hi, help me get set up';
   const SIGNOFF_HINT = 'Ordubashy is asking for your answer. Click the highlighted signoff to open it. Nothing he asks for happens until you answer.';
-  const holdMenu = hold => { if (typeof globalAgentNavHold === 'function') globalAgentNavHold(hold); };
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
   const findAgent = role => globalAgentProfiles.find(a => globalRosterAgent(a) && (a.role?.id || a.role_id) === role);
-  const agentButton = role => { const id = findAgent(role)?.agent_id; return id ? document.querySelector(`[data-global-agent="${CSS.escape(id)}"]`) : null; };
   const appDialog = () => [...document.querySelectorAll('.overlay,.cmenu')].some(visible);
   const isCurrent = token => root && token === generation;
 
@@ -122,7 +118,6 @@ const onboarding = (() => {
     window.visualViewport?.removeEventListener('resize', schedule);
     document.removeEventListener('keydown', keydown, true); document.removeEventListener('focusin', focusin, true);
     const app = document.querySelector('.app'); if (app) app.inert = savedInert;
-    holdMenu(false);
     document.removeEventListener('click', hintClick, true); hintKey = null;
     root?.remove(); root = card = null; busy = false;
     if (visible(previousFocus)) previousFocus.focus({preventScroll: true});
@@ -141,7 +136,7 @@ const onboarding = (() => {
       // Chat itself shows the rest: words are needed only when nothing can answer there yet.
       if (unanswered) say('Connect Claude Code or Codex under Settings > Agents, then say hello to Ordubashy in Chat.');
     } else if (!again) {
-      say('Walkthrough skipped. Take it anytime from the menu at the top left.');
+      say('Walkthrough skipped. Take it anytime in Settings > About & privacy.');
     }
   }
   // Sends the typed hello when the owner left it as it is; otherwise only focuses the composer for their own first message.
@@ -155,7 +150,7 @@ const onboarding = (() => {
     const button = await waitFor(() => { const b = input.form?.querySelector('.gchat-send'); return b && !b.disabled && b; }, 4000);
     if (input.value === HELLO) input.form.requestSubmit(button);
   }
-  // Esc: the welcome, the menu and a replay close as they are; a first walkthrough keeps its place and offers to continue
+  // Esc: the welcome, the Help menu's card and a replay close as they are; a first walkthrough keeps its place and offers to continue
   // the next time the dashboard opens. Only skip and done record an outcome.
   function pause() {
     if (welcome || replay) { dispose(); return; }
@@ -238,7 +233,7 @@ const onboarding = (() => {
     }
     Object.assign(card.style, {left: px(clampX(cx)), top: px(clampY(cy))});
   }
-  // The card before the first step: a welcome on the first run, a shorter one from Walkthrough in the agent menu. Both work in
+  // The card before the first step: a welcome on the first run, a shorter one from the desktop app's Help menu. Both work in
   // any saved state, so a skipped or finished walkthrough can always be taken again.
   function invitation(resume = 0, menu = false) {
     create(); setWelcome(true); describeTarget(null);
@@ -253,7 +248,7 @@ const onboarding = (() => {
       <p class="onboarding-notice" data-tour-notice role="status"></p>
       ${intro}${menu ? '' : promise}
       <div class="onboarding-welcome-actions"><button type="button" data-tour-skip>${menu ? 'close' : 'skip'}</button>${resume ? '<button type="button" class="btn-line" data-tour-restart>start over</button>' : ''}<button type="button" class="btn-main" data-tour-start>${resume ? 'continue' : menu ? 'start' : 'next'}</button></div>`;
-    // Closing the menu leaves saved progress as it was; only the first-run welcome records a skip.
+    // Closing the Help menu's card leaves saved progress as it was; only the first-run welcome records a skip.
     const close = () => menu ? dispose() : exit();
     card.querySelector('.onboarding-close').onclick = close; card.querySelector('[data-tour-skip]').onclick = close;
     card.querySelector('[data-tour-start]').onclick = () => showStep(resume);
@@ -286,13 +281,12 @@ const onboarding = (() => {
     if (!isCurrent(token)) return;
     const assistant = findAgent('ordubashy');
     if (!assistant) throw new Error('This agent isn’t available yet. You can continue or skip.');
-    // Select only; this never starts anything.
-    const opened = await globalAgentsNavigate(assistant.agent_id, step.view ? {view: step.view} : {});
+    // Select only; this never starts anything. A step without a view shows the main chat.
+    const opened = await globalAgentsNavigate(assistant.agent_id, step.view ? {view: step.view} : {chat: true});
     if (!isCurrent(token)) return;
     if (!opened) throw new Error('This view could not open. Close the walkthrough, finish or close any open edit, then try again.');
     if (opened && step.view && _agpad?.workspaceFrame) await _agpad.workspaceFrame.workspaceReady;
     if (!isCurrent(token)) return;
-    if (step.menu) holdMenu(true);
     await waitFor(() => visible(step.target()) && step.target());
     // The last step asks for the first message. If neither Claude Code nor Codex is connected nothing could answer it, so the step
     // says so and offers Settings instead. On the first walkthrough, while the owner has never written to him, it types the message
@@ -334,7 +328,7 @@ const onboarding = (() => {
     if (!replay) persist('in_progress').catch(() => {});
     const last = steps.length - 1;
     dispose();
-    try { await selectGlobal('settings'); if (typeof settingsShowSection === 'function') settingsShowSection('agents'); } catch (_) { /* Settings opens from the menu too. */ }
+    try { await selectGlobal('settings'); if (typeof settingsShowSection === 'function') settingsShowSection('agents'); } catch (_) { /* The gear opens Settings too. */ }
     say('Connect Claude Code or Codex here. The walkthrough comes back when one is ready.', {at: document.querySelector('.settingspane')});
     stopWatching();
     comeBack = setInterval(async () => {
@@ -360,7 +354,6 @@ const onboarding = (() => {
       if (!isCurrent(token)) return;
     }
     index = Math.max(0, Math.min(next, steps.length-1)); const step = steps[index]; greet = null; unanswered = false;
-    if (!step.menu) holdMenu(false);
     card.style.opacity = '0';
     stepTargetReady = false; setWelcome(false); describeTarget(null);
     persist('in_progress').catch(() => {});
@@ -428,10 +421,10 @@ const onboarding = (() => {
       if (root) dispose();
       index = 0; create(); await showStep(0);
     },
-    // Walkthrough in the agent menu and the desktop app's Help menu. Offers to continue an unfinished walkthrough.
+    // The desktop app's Help menu. Offers to continue an unfinished walkthrough.
     async open() {
       if (agentWorkspaceEmbedded()) return;
-      try { saved = coreData(await api('/root/onboarding')); } catch (_) { /* Open the menu even if progress can't be read. */ }
+      try { saved = coreData(await api('/root/onboarding')); } catch (_) { /* Offer the card even if progress can't be read. */ }
       if (root) dispose();
       invitation(onboardingPlan.resumeIndex(steps, saved), true);
     },

@@ -207,11 +207,6 @@
 .agfocus-dock .conversation-inline-compose{flex:none;margin-top:5px;min-width:0}
 .agfocus-dock .conversation-inline-compose:not(:has(.gchat-composer:not([hidden]))){display:none}
 
-/* The agent status detail (js/agent-fleet.js) still uses this shared detail shell.
-   It is unrelated to the removed Focus record-detail mode. */
-.agfocus-detail{padding:14px;min-width:0}
-@media(max-width:600px){.agfocus-detail{padding:10px}}
-
 @media(max-width:600px){
   .agfocus-surface-bar{gap:8px}
 }

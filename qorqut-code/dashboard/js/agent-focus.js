@@ -313,7 +313,7 @@ function agfocusDesktopFrameFit(detail, display) {
     const frameBox = frame.getBoundingClientRect();
     const bodyBox = body?.getBoundingClientRect() || frameBox;
     const bodyStyle = body ? getComputedStyle(body) : null;
-    const detailStyle = getComputedStyle(detail.host.closest('.agfocus-detail') || detail.host);
+    const detailStyle = getComputedStyle(detail.host);
     const completion = $('.agfocus-desktop-completion', detail.host);
     const footerHeight = completion?.getBoundingClientRect().height || 0;
     const bottomPadding = (parseFloat(bodyStyle?.paddingBottom) || 0) + (parseFloat(detailStyle.paddingBottom) || 0);

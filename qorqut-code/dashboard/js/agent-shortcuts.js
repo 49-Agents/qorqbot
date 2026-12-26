@@ -1,11 +1,7 @@
-// Navigation keys never intercept an editor, a composer with text in it, a terminal or an open dialog.
-// Alt+Up and Alt+Down go to the previous or next agent of the menu; hold Tab and press O for Ordubashy.
+// Hold Tab and press O for Ordubashy. The chord never intercepts an editor, a composer, a terminal or an open dialog.
 (() => {
   let tabHeld=false, chordAllowed=false, navigating=false;
   const typing=target=>target instanceof Element && !!target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,.agentchat,[role="dialog"]');
-  // The keys do nothing in an empty composer, so they may switch agents from there too.
-  const editing=target=>target instanceof Element && !(target.matches('.gchat-composer textarea') && !target.value)
-    && !!target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),.xterm,[role="dialog"]');
   const reset=()=>{tabHeld=false;chordAllowed=false;};
   async function jump(role) {
     if(navigating)return;
@@ -14,21 +10,12 @@
       const agents=await loadGlobalAgentProfiles();
       const agent=agents.find(agent=>agent.role?.id===role && globalRosterAgent(agent));
       if(!agent){say('This agent is not available.',{error:true});return;}
-      ls('ag:scope:global',agent.agent_id);
-      await selectGlobal('agents');
+      await agentsOpen(agent.agent_id);
     } catch(error){say(uiFailure(error, {load: true}),{error:true});}
     finally {navigating=false;}
   }
   document.addEventListener('keydown',event=>{
-    if(event.isComposing || event.ctrlKey || event.metaKey)return;
-    if(event.altKey) {
-      if(event.shiftKey || !['ArrowUp','ArrowDown'].includes(event.key) || editing(event.target) || document.querySelector('.overlay'))return;
-      const agents=document.querySelector('.global-agents');
-      if(!agents?.stepAgent)return;
-      event.preventDefault();event.stopImmediatePropagation();
-      if(!event.repeat)agents.stepAgent(event.key==='ArrowDown'?1:-1);
-      return;
-    }
+    if(event.isComposing || event.altKey || event.ctrlKey || event.metaKey)return;
     if(event.key==='Tab') {
       if(event.repeat)return;
       tabHeld=true;chordAllowed=!event.shiftKey && !typing(event.target) && !document.querySelector('.overlay');return;

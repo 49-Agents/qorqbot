@@ -29,7 +29,10 @@ async function fixture(browser, {width = 390, height = 844, touch = true} = {}) 
   page.on('pageerror', error => errors.push(error.message));
   await page.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
     <body class="agent-workspace-app"><div class="app"><section class="main"><div class="content" id="content">
-      <div class="split global-agents agsplit agent-nav-overlay-mode" style="--ag-chat-fr:.5fr;--ag-pane-fr:.5fr">
+      <div class="split global-agents agsplit" style="--ag-chat-fr:.5fr;--ag-pane-fr:.5fr">
+        <button type="button" class="agents-settings" data-global-settings aria-label="Settings"><svg viewBox="0 0 24 24"></svg></button>
+        <button type="button" class="agents-terminal" aria-label="Terminal" hidden><svg viewBox="0 0 24 24"></svg></button>
+        <button type="button" class="agents-back" hidden>Back to Ordubashy</button>
         <section class="global-agent-session" aria-label="Agent session"><div class="chat agentchat" id="global-agent-chat">
           <textarea aria-label="Message" id="draft"></textarea>
         </div></section>
@@ -44,9 +47,52 @@ async function fixture(browser, {width = 390, height = 844, touch = true} = {}) 
   await page.addScriptTag({path: path.join(root, 'js/phone-workspace.js')});
   await page.evaluate(() => {
     const shell = document.querySelector('.agsplit');
+    // What the agents page provides.
+    window.calls = [];
+    window.watcher = null;
+    window.globalWatcher = () => window.watcher;
+    window.goGlobalTab = tab => calls.push(['settings', tab]);
+    shell.openWatcher = async () => { calls.push(['watcher', shell.classList.contains('phone-show-work') ? 'screens' : 'chat']); return true; };
+    shell.dataset.workspaceAgent = 'ordubashy';
     window.disposePhoneWorkspace = mountPhoneWorkspace(shell);
   });
   return {page, errors};
+}
+
+// Gives the pane a head with tabs; a tab click rebuilds the whole head, as agpadSetView does.
+const paintPane = page => page.evaluate(() => {
+  const paint = view => {
+    const pad = document.querySelector('#agpad');
+    pad.innerHTML = `<div class="thead nott"><div class="ttabs" role="tablist"><div class="tind"></div>${['focus', 'work'].map(v =>
+      `<button class="ttab${v === view ? ' on' : ''}" role="tab" type="button" data-v="${v}" aria-label="${v === 'focus' ? 'Focus' : 'Work'}"><svg data-icon="${v}" viewBox="0 0 24 24"></svg></button>`).join('')}</div></div><div class="tbody" id="agpad-body">${view}</div>`;
+    pad.querySelectorAll('.ttab').forEach(tab => { tab.onclick = () => paint(tab.dataset.v); });
+  };
+  paint('focus');
+});
+
+// The controls of the first row that are on screen do not cover each other or the content, and none leaves the screen.
+async function firstRow(page, label) {
+  const found = await page.evaluate(() => {
+    const box = el => { const r = el.getBoundingClientRect(); return {name: el.className || el.textContent, x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height, cut: el.scrollWidth > el.clientWidth + 1}; };
+    const shown = selector => [...document.querySelectorAll(selector)].filter(el => el.checkVisibility({visibilityProperty: true}));
+    return {
+      buttons: shown('.agsplit > :is(.agents-settings,.agents-terminal,.agents-back), .phone-switch button:not(.ttab)').map(box),
+      content: shown('.agsplit > :is(.global-agent-session,.agpad,.overseer-coming-soon)').map(box),
+      width: document.documentElement.scrollWidth, inner: innerWidth,
+    };
+  });
+  assert.ok(found.width <= found.inner, `${label}: no horizontal page overflow`);
+  assert.equal(found.content.length, 1, `${label}: one surface below the row`);
+  for (const [i, a] of found.buttons.entries()) {
+    assert.ok(a.width >= 44 && a.height >= 44, `${label}: ${a.name} is a full touch target`);
+    assert.ok(a.x >= 0 && a.right <= found.inner + 1, `${label}: ${a.name} is on screen`);
+    assert.ok(!a.cut, `${label}: ${a.name} shows all its words`);
+    assert.ok(a.bottom <= found.content[0].y + 1, `${label}: ${a.name} is above the content`);
+    for (const b of found.buttons.slice(i + 1)) {
+      assert.ok(a.right <= b.x + 1 || b.right <= a.x + 1 || a.bottom <= b.y + 1 || b.bottom <= a.y + 1, `${label}: ${a.name} and ${b.name} overlap`);
+    }
+  }
+  return found.buttons.map(button => button.name);
 }
 
 const browserTest = (name, fn) => test(name, {skip: !available && 'Local Playwright Chromium is unavailable'}, async () => {
@@ -128,30 +174,66 @@ browserTest('phone controls stay out of gated mode and respect the pane-off stat
   }
 });
 
-browserTest('on the Screens side the menu of views replaces the agent menu and lists the pane tabs', async browser => {
+browserTest('Settings, Terminal and Back to Ordubashy keep their places, with or without the switch bar', async browser => {
   const {page, errors} = await fixture(browser);
   try {
-    await page.evaluate(() => {
-      const shell = document.querySelector('.agsplit');
-      shell.insertAdjacentHTML('afterbegin', '<button type="button" class="quiet agent-nav-trigger" data-agent-nav-trigger aria-label="Agent navigation"><svg viewBox="0 0 24 24"></svg></button>');
-      // A tab click rebuilds the whole head, as agpadSetView does.
-      const paint = view => {
-        const pad = document.querySelector('#agpad');
-        pad.innerHTML = `<div class="thead nott"><div class="ttabs" role="tablist"><div class="tind"></div>${['focus', 'work'].map(v =>
-          `<button class="ttab${v === view ? ' on' : ''}" role="tab" type="button" data-v="${v}" aria-label="${v === 'focus' ? 'Focus' : 'Work'}"><svg data-icon="${v}" viewBox="0 0 24 24"></svg></button>`).join('')}</div></div><div class="tbody" id="agpad-body">${view}</div>`;
-        pad.querySelectorAll('.ttab').forEach(tab => { tab.onclick = () => paint(tab.dataset.v); });
-      };
-      paint('focus');
-    });
+    await paintPane(page);
+    const shell = page.locator('.agsplit'), gear = page.locator('.agents-settings');
+    const show = (selector, on) => page.locator(selector).evaluate((el, on) => { el.hidden = !on; }, on);
+    for (const [width, height] of [[320, 568], [390, 844], [844, 390]]) {
+      await page.setViewportSize({width, height});
+      for (const [terminals, away] of [[false, false], [true, false], [false, true], [true, true]]) {
+        await show('.agents-terminal', terminals);
+        await show('.agents-back', away);
+        const label = `${width}x${height}${terminals ? ' terminals' : ''}${away ? ' away' : ''}`;
+        const names = await firstRow(page, label);
+        for (const [name, on] of [['agents-settings', true], ['agents-terminal', terminals], ['agents-back', away]]) {
+          assert.equal(names.includes(name), on, `${label}: ${name}`);
+        }
+        const box = await gear.boundingBox();
+        assert.ok(box.x <= 12 && box.y <= 12, `${label}: Settings is at the top left`);
+      }
+    }
+    await page.setViewportSize({width: 390, height: 844});
+    await show('.agents-terminal', false);
+    // Where the switch bar is hidden (the shell, the pane off, the unavailable Overseer), the buttons stay.
+    for (const state of ['pad-off', 'overseer-gated', 'shell']) {
+      await shell.evaluate((node, state) => {
+        node.classList.toggle('pad-off', state === 'pad-off');
+        node.classList.toggle('overseer-gated', state === 'overseer-gated');
+        node.querySelector('#overseer-coming-soon').hidden = state !== 'overseer-gated';
+        node.querySelector('#global-agent-chat').closest('section').style.display = state === 'overseer-gated' ? 'none' : '';
+        node.querySelector('#agpad').hidden = state === 'shell';
+      }, state);
+      await page.locator('.phone-switch').waitFor({state: 'hidden'});
+      assert.deepEqual(await firstRow(page, state), ['agents-settings', 'agents-back'], state);
+    }
+    await shell.evaluate(node => { node.querySelector('#agpad').hidden = false; });
+    await page.locator('[data-phone-work]').click();
+    assert.equal(await gear.isVisible(), false, 'Screens has its own Settings line');
+    assert.ok((await firstRow(page, 'Screens')).includes('agents-back'), 'the way back stays on Screens');
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => window.disposePhoneWorkspace?.());
+    await page.close();
+  }
+});
+
+browserTest('on the Screens side the menu of views lists the pane tabs, then the Watcher and Settings', async browser => {
+  const {page, errors} = await fixture(browser);
+  try {
+    await paintPane(page);
     const views = page.locator('[data-phone-work-nav]');
-    const trigger = page.locator('[data-agent-nav-trigger]');
+    const gear = page.locator('.agents-settings');
     const name = page.locator('.phone-switch strong');
-    assert.equal(await views.isVisible(), false, 'Chat keeps the agent menu');
-    assert.equal(await trigger.isVisible(), true);
+    const watcher = page.getByRole('button', {name: 'Watcher', exact: true});
+    const settings = page.locator('[data-phone-settings]');
+    assert.equal(await views.isVisible(), false, 'Chat has no views menu');
+    assert.equal(await gear.isVisible(), true);
 
     await page.locator('[data-phone-work]').click();
     assert.equal(await views.isVisible(), true, 'Work shows the work views menu');
-    assert.equal(await trigger.isVisible(), false, 'Work hides the agent menu');
+    assert.equal(await gear.isVisible(), false, 'Work hides the gear');
     assert.equal(await name.isVisible(), false, 'Work hides the agent name');
     assert.equal(await views.locator('svg[data-icon]').getAttribute('data-icon'), 'focus');
     assert.equal(await page.locator('#agpad .ttabs').isVisible(), false, 'the tab row is folded into the menu');
@@ -164,6 +246,8 @@ browserTest('on the Screens side the menu of views replaces the agent menu and l
     assert.equal(await work.isVisible(), true, 'the menu lists every tab');
     const bar = await page.locator('.phone-switch').boundingBox(), item = await work.boundingBox();
     assert.ok(item.y >= bar.y + bar.height - 1, 'the list opens below the bar');
+    assert.equal(await settings.isVisible(), true);
+    assert.equal(await watcher.isVisible(), false, 'no line without a Watcher');
     await work.click();
     assert.equal(await views.getAttribute('aria-expanded'), 'false', 'choosing a view closes the menu');
     assert.equal(await page.locator('#agpad-body').textContent(), 'work');
@@ -177,12 +261,63 @@ browserTest('on the Screens side the menu of views replaces the agent menu and l
     await page.mouse.click(300, 700);
     assert.equal(await views.getAttribute('aria-expanded'), 'false', 'a tap outside closes the menu');
 
+    // The Watcher can appear while the page is open; its line is above Settings.
+    await page.evaluate(() => { window.watcher = {agent_id: 'watcher'}; });
+    await views.click();
+    const above = await watcher.boundingBox(), below = await settings.boundingBox();
+    assert.ok(above.y < below.y, 'Watcher is above Settings');
+    await settings.click();
+    assert.equal(await views.getAttribute('aria-expanded'), 'false');
+    await views.click();
+    await watcher.click();
+    assert.deepEqual(await page.evaluate(() => calls), [['settings', 'settings'], ['watcher', 'chat']]);
+    assert.equal(await page.locator('.global-agent-session').isVisible(), true, 'the Watcher opens on the Chat side');
+    await page.goBack();
+    await views.waitFor({state: 'visible'});
+
     await page.locator('[data-phone-chat]').click();
-    assert.equal(await trigger.isVisible(), true, 'Chat brings back the agent menu');
+    assert.equal(await gear.isVisible(), true, 'Chat brings back the gear');
     assert.equal(await views.isVisible(), false);
     await page.setViewportSize({width: 1280, height: 800});
     await page.locator('.phone-switch').waitFor({state: 'hidden'});
     assert.equal(await page.locator('#agpad .ttabs').isVisible(), true, 'desktop keeps the tab row');
+    assert.equal(await watcher.isVisible(), false, 'the lines belong to the phone menu');
+    assert.equal(await settings.isVisible(), false);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.evaluate(() => window.disposePhoneWorkspace?.());
+    await page.close();
+  }
+});
+
+browserTest('the Chat button marks a reply of the agent whose chat it shows, and a notification opens that chat', async browser => {
+  const {page, errors} = await fixture(browser);
+  try {
+    await page.evaluate(() => {
+      window.coreData = data => data;
+      window.api = async () => ({items: [{id: 'reply', kind: 'global', agent_id: 'applier', chat: true, unread: true}]});
+      window.loadGlobalAgentProfiles = async () => [];
+      window.globalAgentProfile = id => ({agent_id: id});
+      window.primaryAgent = () => true;
+      window.tabHiddenFor = () => false;
+      window.onTabBack = () => {};
+      window.agentsOpen = async (id, options) => { calls.push(['open', id, options]); return true; };
+    });
+    await page.addScriptTag({path: path.join(root, 'js/reply-notifications.js')});
+    const dot = page.locator('[data-phone-chat] .chat-unread-dot');
+    await page.locator('[data-phone-work]').click();
+    await page.evaluate(() => replyNotifications.refresh());
+    assert.equal(await dot.count(), 0, 'another agent replied, not the one on screen');
+    await page.evaluate(() => {
+      const shell = document.querySelector('.agsplit');
+      shell.dataset.workspaceAgent = 'applier';
+      shell.phoneSelect('Learning Applier', true);
+    });
+    assert.equal(await dot.count(), 1);
+    await page.locator('[data-phone-chat]').click();
+    assert.equal(await dot.count(), 0, 'its chat is on screen');
+    await page.evaluate(() => replyNotifications.open({kind: 'global', agent_id: 'applier'}));
+    assert.deepEqual(await page.evaluate(() => calls), [['open', 'applier', {chat: true}]]);
     assert.deepEqual(errors, []);
   } finally {
     await page.evaluate(() => window.disposePhoneWorkspace?.());

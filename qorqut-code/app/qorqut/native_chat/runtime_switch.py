@@ -15,6 +15,7 @@ from qorqut_operations.storage.database import mark_begun
 from qorqut_system import locks, private_files
 
 from qorqut import terminal_support
+from qorqut.agents.roles import WATCHER_ROLE, profile_role
 from qorqut.management.identity import installation_owner
 from qorqut.managed_runtime import mode
 
@@ -138,6 +139,7 @@ class RuntimeSwitch:
                 except (KeyError, TypeError, ValueError):
                     client = None
                 found.append({"agent_id": agent_id, "name": store.profile_label(profile), "client": client,
+                              "watcher": profile_role(profile) == WATCHER_ROLE,
                               "on": chosen is None or chosen.desired_state != "stopped",
                               "resumable": chosen is not None and chosen.provider == "claude"})
         return found
@@ -473,7 +475,9 @@ class RuntimeSwitch:
     def _start_terminals(self) -> str:
         """Returns what is left for the owner to do."""
         backend = self._backend_seam or getattr(self.runtime, "terminal_backend", None)
-        wanted = [item for item in self._agents() if item["on"] and item["resumable"] and item["client"] == "claude"]
+        # Not the Watcher: its runs do not start in a terminal, and the owner's screen has no control for it there.
+        wanted = [item for item in self._agents() if item["on"] and item["resumable"] and item["client"] == "claude"
+                  and not item.get("watcher")]
         if wanted and not self._trusted():
             return ("Claude Code asks once whether to trust each agent's folder, so no agent was started. "
                     "Open each agent's Terminal and run claude there.")

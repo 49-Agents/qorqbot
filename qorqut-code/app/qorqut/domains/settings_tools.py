@@ -8,9 +8,11 @@ from qorqut_operations import local_time
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.records import public_ids
 
 from qorqut import account, agent_trust, connectors, dashboard_preferences, owner_settings
 from qorqut.agents.global_scope import active_global
+from qorqut.agents.roles import require_not_watcher
 from qorqut.browser import setup, sign_in
 from qorqut.extension_setup import CHECK_FAILED, KEY_REFUSED
 from qorqut.managed_runtime import mode, options as stored_options
@@ -148,6 +150,14 @@ class SettingsTools:
             return owner
         raise DomainError("forbidden", "The owner's settings are for the owner and Ordubashy")
 
+    @staticmethod
+    def _require_changeable(ctx, setting, value, uow):
+        """The Watcher's options are the owner's alone. ``value`` is opaque to the call's translation of public ids, so the
+        id is looked up here."""
+        if setting == "agent_options":
+            found = public_ids.resolve(uow.connection, value["agent_id"])
+            require_not_watcher(uow.connection, ctx, found[1] if found else value["agent_id"])
+
     def read(self, ctx, args, options, uow):
         owner = self.caller(ctx, uow)
         result = {name: getattr(self, "_" + name)(owner) for name in args.get("sections") or SECTIONS}
@@ -221,14 +231,17 @@ class SettingsTools:
         value = check_value(setting, args["value"])
         if setting == "extension_key" and value["extension"] not in KEY_FROM_SETTINGS:
             raise DomainError("validation_error", "A key can be set for: " + ", ".join(sorted(KEY_FROM_SETTINGS)))
+        self._require_changeable(ctx, setting, value, uow)
         return PlanBuilder(ctx, "settings_set", args, f"Change the owner's setting {setting}").build()
 
     def external(self, ctx, plan):
         """Makes the change, outside any transaction: the owner's functions take their own locks and may ask a provider."""
+        args = plain(plan.arguments)
+        value = check_value(args["setting"], args["value"])
         with self.runtime.database.read() as uow:
             owner = self.caller(ctx, uow)
-        args = plain(plan.arguments)
-        outcome = getattr(self, "_set_" + args["setting"])(owner, check_value(args["setting"], args["value"]))
+            self._require_changeable(ctx, args["setting"], value, uow)      # the change happens here, not in ``apply``
+        outcome = getattr(self, "_set_" + args["setting"])(owner, value)
         with self.guard:
             self.outcomes[plan.payload_hash] = outcome
             while len(self.outcomes) > 64:  # an outcome whose ``apply`` never ran

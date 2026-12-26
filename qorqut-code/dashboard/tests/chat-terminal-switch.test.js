@@ -130,6 +130,23 @@ test('warm Chat/Terminal toggles preserve views, drafts, scroll and streams; hid
   } finally { await browser.close(); }
 });
 
+test('a read-only view and the main chat open on the Chat side from the Terminal', {skip: !available}, async () => {
+  const browser = await launch();
+  try {
+    const {page, errors} = await fixture(browser, 'terminal');
+    const shown = () => page.evaluate(() => {
+      const visible = selector => [...document.querySelectorAll(selector)].some(node => node.getClientRects().length > 0);
+      return {terminal: visible('.gchat-terminal'), session: visible('.gchat-takeover[data-takeover="session"]'), main: visible('[data-global-chat="agent-1"]')};
+    });
+    assert.equal(await page.evaluate(() => controller.openSession({id: 'session-9', title: 'Draft review'})), true);
+    assert.deepEqual(await shown(), {terminal: false, session: true, main: false});
+    await page.evaluate(() => controller.showTerminal());
+    assert.equal(await page.evaluate(() => controller.showMainChat()), true);
+    assert.deepEqual(await shown(), {terminal: false, session: false, main: true});
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('Terminal-first navigation is lazy and replacing or detaching the agent cleans up both viewers', {skip: !available}, async () => {
   const browser = await launch();
   try {

@@ -68,9 +68,6 @@
    with the session's name and its class, and the shared chat view filling the rest of the column. */
 .xchat { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .xchat-head { display: flex; align-items: baseline; gap: 10px; padding: 0 6px 12px; min-width: 0; }
-/* The app's logo button (the agent menu's mark) is fixed at the top left over this column: the head leaves it the same room
-   the takeover head does (css/global-chat.css), so the session's name never starts under the button. */
-.global-agents.agent-nav-overlay-mode .xchat-head { padding-left: 48px; }
 /* The session's name is the thread head's title (css/global-chat.css); the class is one of its neighbours. */
 .xchat-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 500 13px/1.3 var(--sans); color: var(--fg); }
 .xchat-class { flex: none; font: 400 var(--text-xs)/1.3 var(--sans); color: var(--fg-3); }

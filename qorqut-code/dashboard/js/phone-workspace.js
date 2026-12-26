@@ -5,7 +5,7 @@ function mountPhoneWorkspace(root) {
   const host = root.parentElement;
   const bar = document.createElement('div');
   bar.className = 'phone-switch';
-  // On the Screens side, the menu of the pane's views takes the place of the agent menu and name; its last line opens the agent menu.
+  // On the Screens side, the menu of the pane's views takes the place of the gear and name; its last lines open the Watcher and Settings.
   bar.innerHTML = '<button type="button" class="phone-work-nav" data-phone-work-nav aria-haspopup="true" aria-expanded="false" aria-label="Screens"><span class="phone-work-nav-icon"></span><svg class="phone-work-nav-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><strong></strong><button type="button" data-phone-chat aria-controls="global-agent-chat">Chat</button><button type="button" data-phone-work aria-controls="agpad">Screens</button>';
   root.prepend(bar);
   const chat = bar.querySelector('[data-phone-chat]');
@@ -13,9 +13,7 @@ function mountPhoneWorkspace(root) {
   const views = bar.querySelector('[data-phone-work-nav]');
   const pane = root.querySelector('.agpad');
   const session = root.querySelector('.global-agent-session');
-  const trigger = root.querySelector('[data-agent-nav-trigger]');
-  const agents = root.querySelector('.agent-nav-overlay');
-  const agent = () => trigger?.dataset.selectedAgent || '';
+  const agent = () => root.dataset.workspaceAgent || '';
   let active = history.state?.phoneWork === agent();
   let frame, head, shownView;
   function size() {
@@ -57,13 +55,15 @@ function mountPhoneWorkspace(root) {
       tabsSeen.observe(pane, {childList:true});
       if (head) tabsSeen.observe(head, {subtree:true, attributes:true, attributeFilter:['class', 'data-attention']});
     }
-    if (head && agents && !head.querySelector('[data-phone-agents]')) {
-      const line = document.createElement('button');
-      line.type = 'button'; line.className = 'phone-agents-line'; line.dataset.phoneAgents = '';
-      line.textContent = 'Agents and Settings';
-      line.onclick = () => { openViews(false); if (!agents.matches(':popover-open')) agents.showPopover(); };
-      head.append(line);
+    if (head && !head.querySelector('[data-phone-settings]')) {
+      head.append(listLine('watcher', 'Watcher', () => {
+        // Chat first, so the phone's Back returns to Screens.
+        root.phoneOpenChat();
+        void root.openWatcher();
+      }), listLine('settings', 'Settings', () => goGlobalTab('settings')));
     }
+    const watcher = head?.querySelector('[data-phone-watcher]');
+    if (watcher) watcher.hidden = !globalWatcher();
     const tabs = head ? [...head.querySelectorAll('.ttab')] : [];
     const on = tabs.find(tab => tab.classList.contains('on')) || tabs[0];
     views.hidden = !tabs.length;
@@ -77,8 +77,16 @@ function mountPhoneWorkspace(root) {
     views.querySelector('.phone-work-nav-icon').innerHTML = on?.querySelector('svg')?.outerHTML || '';
     views.setAttribute('aria-label', label ? `Screens, ${label} selected` : 'Screens');
   }
+  function listLine(name, label, run) {
+    const line = document.createElement('button');
+    line.type = 'button'; line.className = 'phone-list-line'; line.setAttribute(`data-phone-${name}`, '');
+    line.textContent = label;
+    line.onclick = () => { openViews(false); run(); };
+    return line;
+  }
   function openViews(value) {
     if (value === root.classList.contains('phone-work-nav-open')) return;
+    if (value) paintViews();
     if (value) root.style.setProperty('--phone-work-nav-top', bar.offsetTop + bar.offsetHeight + 'px');
     else if (head?.contains(document.activeElement)) views.focus({preventScroll:true});
     root.classList.toggle('phone-work-nav-open', value);
@@ -100,7 +108,8 @@ function mountPhoneWorkspace(root) {
   function choose(value) {
     if (value === active) return;
     const hidden = value ? session : pane;
-    if (hidden.contains(document.activeElement) || value && trigger?.contains(document.activeElement)) (value ? work : chat).focus({preventScroll:true});
+    // Screens hides Chat, and with it the gear and the Terminal button beside it.
+    if (hidden.contains(document.activeElement) || value && document.activeElement?.matches('.agents-settings, .agents-terminal')) (value ? work : chat).focus({preventScroll:true});
     active = value;
     render();
     if (typeof replyNotifications !== 'undefined') replyNotifications.paint();
@@ -121,6 +130,8 @@ function mountPhoneWorkspace(root) {
   root.phoneSelect = (name, showWork) => {
     bar.querySelector('strong').textContent = name;
     choose(!!showWork);
+    // Another agent may be on screen now, and the Chat button marks only that one's reply.
+    if (typeof replyNotifications !== 'undefined') replyNotifications.paint();
   };
   root.phoneReveal = choose;
   // For something opened from Chat that shows in Work: goes there and returns the way back, or null when Work is already on screen.

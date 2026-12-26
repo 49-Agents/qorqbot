@@ -33,7 +33,10 @@ _CHANGES = {
     "use-other-product": ("account_switch.use_other_product", (), ("client",)),
     "select": ("select", ("provider", "conversation_id", "expected_generation"), ()),
     "read": ("mark_read", ("sequence",), ()),
+    "turn-on": ("turn_on", (), ()),
 }
+# What writes into a conversation: the Watcher's takes none of these from the owner. Settings needs its other routes.
+_WRITES = frozenset({"messages", "attachments", "answer", "compact", "clear", "select"})
 
 
 def _invalid(message):
@@ -120,8 +123,11 @@ async def _read(runtime, chat, request, run, owned, tail):
 
 async def _change(runtime, chat, request, run, owned, tail):
     from qorqut.sessions.view import require_not_session
+    from qorqut.watcher.view import require_watcher_writable
     if getattr(chat, "database", None) is not None:
         await run(require_not_session, chat.database, owned[1])
+        if len(tail) == 1 and tail[0] in _WRITES:
+            await run(require_watcher_writable, chat.database, owned[1])
     if tail == ["attachments"]:
         return await _upload(chat, request, run, chat.upload, *owned, request.headers.get("x-chat-binding"))
     body = await read_json(request, limit=64 * 1024)

@@ -83,7 +83,6 @@ async function agentWorkspaceRedirect(destination) {
     return false;
   }
   agentWorkspaceRequest = {agentId: agent.agent_id, view: destination.view, route: destination.route || ''};
-  ls('ag:scope:global', agent.agent_id);
   // Replace, not push: Back must not return to the retired URL and redirect again. The outer history entry
   // keeps a small descriptor (never editor contents) so a refresh or Back/Forward reopens the same destination.
   history.replaceState({...(history.state || {}), agentPane: agentWorkspaceRequest}, '', location.pathname + location.search + '#/global/agents');

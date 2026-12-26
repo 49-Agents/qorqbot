@@ -14,7 +14,7 @@ from qorqut_operations.tasks import TaskPorts
 
 from qorqut.agents import attention
 from qorqut.agents.contact import owner_directed_target
-from qorqut.agents.roles import LEARNING_APPLIER_ROLE
+from qorqut.agents.roles import LEARNING_APPLIER_ROLE, is_watcher
 from qorqut.inbox.owner_tasks import ordubashies, tasks as owner_task_rows
 from qorqut.management.identity import configured_ordubashy
 
@@ -37,15 +37,24 @@ def email_reference(identity: str) -> tuple[str, str, str] | None:
 
 
 class HostAssignees:
+    """The owner-only targets: the Learning Applier and the fixed Watcher."""
+
     def protect(self, ctx, identity, uow):
         return None
 
     def owner_directed(self, ctx, identity, uow):
-        return owner_directed_target(ctx, identity, uow)
+        return owner_directed_target(ctx, identity, uow) or self._fixed(ctx, identity, uow)
 
     def worker_excluded(self, ctx, identity, uow):
+        if self._fixed(ctx, identity, uow):
+            return True
         agent = uow.repository("agent_profiles", project_id=None).get(identity) or {}
         return (agent.get("profile_json") or {}).get("role", {}).get("id") == LEARNING_APPLIER_ROLE
+
+    @staticmethod
+    def _fixed(ctx, identity, uow):
+        """An agent gives the Watcher no Task; the owner still can."""
+        return ctx.principal_kind == "agent" and is_watcher(uow.connection, identity)
 
 
 class HostNoteReferences:

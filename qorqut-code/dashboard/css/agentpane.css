@@ -1,25 +1,18 @@
-/* Agent overview: scope the third column to Agents; other .split views keep their layout. The column widths are set by the .global-agents rules below. */
+/* The Agents page: Chat, the divider and the agent pane; other .split views keep their layout. */
 .split.agsplit {
   --ag-chat-fr: 1fr;
   --ag-pane-fr: 1.15fr;
   --ag-divider-width: 12px;
   min-width: 0;
 }
-.split.global-agents.agsplit { grid-template-columns: 114px minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
-.split.global-agents.agsplit.pad-off { grid-template-columns: 114px minmax(0, 1fr) 0; }
-/* Agents share one navigation column; it is a compact icon strip, slightly wider where the screen has room.
-   Narrower screens keep 114px. */
-@media (min-width: 1000px) {
-  .split.global-agents.agsplit { grid-template-columns: 134px minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
-  .split.global-agents.agsplit.pad-off { grid-template-columns: 134px minmax(0, 1fr) 0; }
-}
-/* Testing mode OFF: the roster stays, while the unavailable Overseer replaces the
-   session and right-hand workspace with one centered state. Nothing is mounted
-   behind it and no third/fourth column is reserved. */
-.split.global-agents.agsplit.overseer-gated { grid-template-columns: 114px minmax(0, 1fr); }
-@media (min-width: 1000px) {
-  .split.global-agents.agsplit.overseer-gated { grid-template-columns: 134px minmax(0, 1fr); }
-}
+.split.global-agents.agsplit { grid-template-columns: minmax(0, var(--ag-chat-fr)) var(--ag-divider-width) minmax(0, var(--ag-pane-fr)); }
+/* A closed pane gives its room to the session. Testing mode OFF: the unavailable Overseer replaces both with one centered state,
+   and nothing is mounted behind it. */
+.split.global-agents.agsplit:is(.pad-off, .overseer-gated) { grid-template-columns: minmax(0, 1fr); }
+.global-agents > .global-agent-session { grid-column: 1; grid-row: 1; }
+.global-agents > .agent-pane-divider { grid-column: 2; grid-row: 1; }
+.global-agents > .agpad { grid-column: 3; grid-row: 1; }
+.global-agents > .overseer-coming-soon { grid-column: 1 / -1; grid-row: 1; }
 .overseer-gated > .global-agent-session,
 .overseer-gated > .agent-pane-divider,
 .overseer-gated > .agpad { display: none; }
@@ -67,16 +60,9 @@
 .agent-pane-dragging, .agent-pane-dragging * { user-select: none !important; cursor: col-resize !important; }
 .agent-pane-drag-shield { position: fixed; inset: 0; z-index: 250; cursor: col-resize; }
 
-/* The global session already stacks at this breakpoint. Keep the divider out of
-   that flow; the project pane retains its existing compact three-column layout. */
+/* The global session already stacks at this breakpoint. Keep the divider out of that flow. */
 @media (max-width: 800px) {
   .agent-pane-divider { display: none; }
-  /* The divider disappears from the grid at mobile widths, retaining the
-     pre-divider three-column behavior for both agent layouts. */
-  .split.agsplit { grid-template-columns: 228px minmax(0, var(--ag-chat-fr)) minmax(0, var(--ag-pane-fr)); }
-  .split.global-agents.agsplit { grid-template-columns: 114px minmax(0, var(--ag-chat-fr)) minmax(0, var(--ag-pane-fr)); }
-  .split.agsplit.pad-off { grid-template-columns: 228px minmax(0, 1fr) 0; }
-  .split.global-agents.agsplit.pad-off { grid-template-columns: 114px minmax(0, 1fr) 0; }
 }
 
 /* Content uses the shared .tasks surface, header, tabs, rows, and scrolling body. */

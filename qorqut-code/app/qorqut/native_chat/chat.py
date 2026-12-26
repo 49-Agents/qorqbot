@@ -10,6 +10,8 @@ import uuid
 
 from qorqut_operations.contracts import DomainError, Principal
 from qorqut import account_state
+from qorqut.agents.global_scope import active_role_holder
+from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import BLOCKED_TEXT, block_of
 from qorqut.managed_runtime import mode, options
@@ -861,6 +863,20 @@ class NativeChat:
                 raise
         self.backend.wake()
         return {"closing": closing}
+
+    def turn_on(self, principal_id: str, agent_id: str) -> dict:
+        """The owner's Turn on in the Watcher's read-only view, which takes no message: ``stopped`` becomes ``running``, any
+        other state stays, and nothing is sent."""
+        with self.arbiter.locks(agent_id):
+            with self.database.read() as uow:
+                self._writable(uow, principal_id, agent_id)
+                if agent_id != active_role_holder(uow.connection, WATCHER_ROLE):
+                    raise DomainError("forbidden", "Only the Watcher is turned on this way")
+            turned = self.opener.is_off(agent_id)
+            if turned:
+                self.opener.turn_on(agent_id)
+        self.backend.wake()
+        return {"turned_on": turned}
 
     def attachment_state(self, principal_id: str, agent_id: str) -> dict:
         with self.database.read() as uow:

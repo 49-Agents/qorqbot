@@ -1,10 +1,3 @@
-// Shared agent navigation helpers: the new-tab link and the right-click menu.
-function agentOpenTab(identity) {
-  const url=new URL(location.href);url.searchParams.delete('focus_item');
-  url.searchParams.set('agent',identity);url.hash='/global/agents';
-  window.open(url.href,'_blank','noopener');
-}
-
 // ------------------------------------------------------------------ context menu
 // A hand-rolled right-click menu, one at a time: fixed div in document.body, clamped to the
 // viewport after mount, dismissed on outside mousedown / another contextmenu / scroll / resize / Escape.

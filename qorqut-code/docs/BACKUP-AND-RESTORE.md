@@ -202,7 +202,8 @@ after the day of the backup.
 4. **Connect again** what is not connected. See the list below.
 5. **Write to each agent that should work again.** All agents are off after a
    restore. A message from you turns one on. An agent can then repeat work of its
-   own that it did after the day of the backup.
+   own that it did after the day of the backup. The Watcher takes no message: turn
+   it on with **Turn on** in its view.
 
 Two routines run without an agent and so are not off: the one that extracts
 learnings, which can cost money, and the download of a project's own backups.

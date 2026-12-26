@@ -17,18 +17,18 @@
 .agent-timeline-empty { margin-top: 15px; }
 .agent-timeline-empty button { height: 28px; margin-left: -8px; padding: 0 8px; font-weight: 450; }
 .agent-timeline-list { list-style:none; padding:0 0 0 12px; margin:28px 0 0; }
-/* Shared with the navigation report: date and content sit to the right of the dot. */
-.agent-timeline-row,.agent-nav-events li { position:relative; padding:0 0 20px 18px; border-left:1px solid var(--line-2); }
-.agent-timeline-row::before,.agent-nav-events li::before { content:""; position:absolute; left:-4px; top:5px; width:7px; height:7px; border-radius:50%; background:var(--fg-2); }
+/* Shared with the daily report's timeline: date and content sit to the right of the dot. */
+.agent-timeline-row,.owner-timeline-report-list li { position:relative; padding:0 0 20px 18px; border-left:1px solid var(--line-2); }
+.agent-timeline-row::before,.owner-timeline-report-list li::before { content:""; position:absolute; left:-4px; top:5px; width:7px; height:7px; border-radius:50%; background:var(--fg-2); }
 /* Signoff and Action rows: a 14px icon on the rail where the dot would be (dot centre: x -0.5, y 8.5). The patch hides the line behind it. */
 .agent-timeline-row[data-kind]::before { content:none; }
 .agent-timeline-kind { position:absolute; left:-7.5px; top:1.5px; display:flex; width:14px; height:14px; box-sizing:content-box; padding:2px 0; margin-top:-2px; background:var(--bg); color:var(--fg-2); }
 .agent-timeline-kind svg { width:14px; height:14px; }
 .agent-timeline-row[data-kind]:focus-within .agent-timeline-kind { color:var(--fg); }
 @media (hover:hover) { .agent-timeline-row[data-kind]:hover .agent-timeline-kind { color:var(--fg); } }
-.agent-timeline-row time,.agent-timeline-meta,.agent-nav-events time,.agent-nav-events small { color:var(--fg-2); font-size:12px; }
+.agent-timeline-row time,.agent-timeline-meta,.owner-timeline-report-list time,.owner-timeline-report-list small { color:var(--fg-2); font-size:12px; }
 .agent-timeline-copy { min-width:0; }
-.agent-timeline-text,.agent-nav-events p { margin:5px 0 0; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+.agent-timeline-text,.owner-timeline-report-list p { margin:5px 0 0; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
 .agent-timeline-meta { margin:4px 0 0; line-height:1.5; overflow-wrap:anywhere; }
 .agent-timeline .agent-timeline-entry { min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; }
 .agent-timeline .agent-timeline-entry > summary { display: grid; grid-template-columns: minmax(0, 1fr) 14px; align-items: start; gap: 12px; margin: 0; padding: 0; border: 0; border-radius: 2px; background: none; list-style: none; cursor: pointer; }
@@ -55,9 +55,8 @@
 
 /* The owner's messages: a speech-bubble mark on the rail instead of the action dot. */
 .owner-timeline-row { position:relative; padding:0 0 20px 18px; border-left:1px solid var(--line-2); list-style:none; }
-.owner-timeline-row::before, .agent-nav-events li.owner-timeline-row::before { content:none; }
+.owner-timeline-row::before, .owner-timeline-report-list li.owner-timeline-row::before { content:none; }
 .owner-timeline-icon { position:absolute; left:-9px; top:0; display:flex; align-items:center; justify-content:center; width:17px; height:17px; border-radius:50%; background:var(--bg); color:var(--fg); }
-.agent-nav-timeline .owner-timeline-icon { background:transparent; }
 .owner-timeline-icon svg { width:13px; height:13px; }
 .owner-timeline-row time { color:var(--fg-2); font-size:12px; }
 .owner-timeline-row .owner-timeline-text { margin:5px 0 0; font-size:13px; line-height:1.5; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
@@ -68,7 +67,7 @@
 @media (hover:hover) { .owner-timeline-more > summary:hover { color:var(--fg); } }
 .owner-timeline-more .owner-timeline-text { color:var(--fg); }
 .owner-timeline-then { margin:8px 0 0; padding:0 0 0 12px; border-left:1px solid var(--line); }
-.owner-timeline-then p, .agent-nav-events .owner-timeline-then p { margin:0 0 4px; font-size:12px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; }
+.owner-timeline-then p { margin:0 0 4px; font-size:12px; line-height:1.5; color:var(--fg); overflow-wrap:anywhere; }
 .owner-timeline-then span { color:var(--fg-2); }
 .owner-timeline-toggle { display:inline-flex; align-items:center; gap:7px; height:24px; min-height:0; padding:0 6px; border-radius:5px; color:var(--fg-2); font-size:12px; font-weight:450; }
 @media (hover:hover) { .owner-timeline-toggle:hover { color:var(--fg); } }
@@ -83,5 +82,6 @@
 .owner-timeline-report-head h3 { margin:0; font-size:12px; font-weight:500; color:var(--fg-2); text-transform:none; letter-spacing:0; }
 .owner-timeline-report-status { margin:0 0 10px; font-size:12px; color:var(--fg-2); }
 .owner-timeline-report-list { list-style:none; margin:0; padding:0 0 0 12px; }
+@media (max-height:650px) { .owner-timeline-report-list { max-height:220px; overflow-y:auto; overscroll-behavior:contain; } }
 .agent-timeline-link { cursor: pointer; }
 @media (hover:hover) { .agent-timeline-link:hover .agent-timeline-text { text-decoration: underline; text-underline-offset: 3px; } }

@@ -12,7 +12,7 @@ const root=path.join(__dirname,'..');
 const coreSource=fs.readFileSync(path.join(root,'js','core.js'),'utf8');
 const avatarHelpers=coreSource.slice(0,coreSource.indexOf('// Task/signoff scope identity:'));
 
-async function panelFixture({sessions,theme='dark',clock=false}={}) {
+async function panelFixture({sessions,watcher=null,theme='dark',clock=false}={}) {
   const browser=await chromium.launch({headless:true,executablePath:executable});
   const page=await browser.newPage({viewport:{width:900,height:700},deviceScaleFactor:1});
   if(clock)await page.clock.install();
@@ -22,15 +22,16 @@ async function panelFixture({sessions,theme='dark',clock=false}={}) {
   for(const file of ['app.css','css/theme-light.css','css/chat-view.css','css/workflow-panel.css','css/global-chat.css','css/managed-chat.css'])
     await page.addStyleTag({path:path.join(root,file)});
   await page.addScriptTag({content:avatarHelpers});
-  await page.evaluate(rows=>{
+  await page.evaluate(([rows,watcher])=>{
     window.coreData=value=>value?.data ?? value;
     window.requests=[];
+    window.watcher=watcher;
     window.api=async url=>{
       requests.push(url);
-      if(url==='/root/sessions?state=active')return {data:{sessions:structuredClone(rows)}};
+      if(url==='/root/sessions?state=active')return {data:{sessions:structuredClone(rows),watcher:structuredClone(window.watcher)}};
       return {};
     };
-  },sessions);
+  },[sessions,watcher]);
   await page.addScriptTag({path:path.join(root,'js','workflow-panel.js')});
   await page.evaluate(()=>{
     const composer=document.querySelector('.gchat-composer');
@@ -40,12 +41,12 @@ async function panelFixture({sessions,theme='dark',clock=false}={}) {
     window.opened=[];
     window.panelCtrl=chatSessionsPanelMount(composer,{
       agent:{agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},
-      visible:()=>true,onChange:()=>{},workingTag,openSession:item=>opened.push(item.id),
+      visible:()=>true,onChange:()=>{},workingTag,openSession:item=>opened.push(item),
     });
   });
-  const liveCount=sessions.filter(item=>!['ended','crashed'].includes(item.state)).length;
-  if(liveCount>0){
-    await page.waitForFunction(count=>document.querySelectorAll('.wfpanel-agent').length===count,liveCount);
+  const rowCount=sessions.filter(item=>!['ended','crashed'].includes(item.state)).length+(watcher?1:0);
+  if(rowCount>0){
+    await page.waitForFunction(count=>document.querySelectorAll('.wfpanel-agent').length===count,rowCount);
   }else{
     await page.waitForFunction(()=>document.querySelector('.wfpanel-agents')?.textContent==='No active sessions');
   }
@@ -270,6 +271,46 @@ browserTest('a session with a long name stays on one line, with its marks level'
     assert.ok(Math.abs(rows[0].height-rows[1].height)<1,JSON.stringify(rows));
     for(const row of rows){assert.ok(row.spread<=1,JSON.stringify(row));assert.equal(row.fits,true);}
     assert.match(await page.locator('.wfpanel-session-title').first().getAttribute('title'),/everyone else$/);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('the Watcher is the first row, says its state and last run, and opens as a session does',async()=>{
+  const at=new Date(Date.now()-60000).toISOString();
+  const watcher={id:'w1',title:'Watcher',state:'running',can_turn_on:false,next_run_at:null,
+    last_run:{state:'done',finished_at:at,items:3}};
+  const {browser,page,errors}=await panelFixture({watcher,sessions:[{id:'s1',title:'Draft review',state:'running',created_at:at}]});
+  try {
+    const time=await page.evaluate(iso=>new Date(iso).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),at);
+    const row=page.locator('.wfpanel-agent').first();
+    const title=row.locator('.wfpanel-session-title');
+    assert.deepEqual(await page.locator('.wfpanel-agent').evaluateAll(nodes=>nodes.map(n=>n.dataset.sessionId)),['w1','s1']);
+    assert.equal(await row.locator('.wfpanel-agent-mark svg.qorqbot-watcher').count(),1);
+    assert.equal(await title.textContent(),'Watcher');
+    assert.equal(await row.locator('.mchat-dots').count(),1);
+    assert.equal(await title.getAttribute('title'),`Last run ${time}: 3 items sent`);
+    await title.click();
+    assert.deepEqual(await page.evaluate(()=>opened),[{id:'w1',title:'Watcher',watcher:true}]);
+
+    const shown=async change=>{
+      await page.evaluate(next=>{Object.assign(window.watcher,next);return panelCtrl.refresh(true);},change);
+      return [await row.locator('.wfpanel-session-state').textContent(),await title.getAttribute('title')];
+    };
+    assert.deepEqual(await shown({state:'waiting',next_run_at:at,last_run:{state:'done',finished_at:at,items:0}}),
+      [`next ${time}`,`Last run ${time}: nothing found`]);
+    assert.deepEqual(await shown({state:'queued',next_run_at:null,last_run:{state:'abandoned',finished_at:at,items:0}}),
+      ['starting soon',`Last run ${time}: did not finish`]);
+    assert.deepEqual(await shown({state:'off',can_turn_on:true,last_run:null}),['off','']);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('with no sessions the Watcher row stands above a line that says so',async()=>{
+  const {browser,page,errors}=await panelFixture({sessions:[],
+    watcher:{id:'w1',title:'Watcher',state:'off',can_turn_on:true,next_run_at:null,last_run:null}});
+  try {
+    assert.equal(await page.locator('.wfpanel-agent').count(),1);
+    assert.equal(await page.locator('.wfpanel-none').textContent(),'No other sessions');
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

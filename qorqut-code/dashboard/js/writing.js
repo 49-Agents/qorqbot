@@ -1,7 +1,7 @@
 // Shared writing-view tooltips, dates and activity board.
 // One shared tooltip for data-tip controls. Hover waits 300ms; keyboard focus
 // opens immediately. Position stays inside the viewport and flips below when needed.
-let writingTipEl = null, writingTipT = null;
+let writingTipEl = null, writingTipT = null, writingTipFrame = 0;
 function writingTipEnsure() {
   if (writingTipEl) return writingTipEl;
   writingTipEl = document.createElement("div");
@@ -26,10 +26,11 @@ function writingTipShow(target) {
   el.textContent = label;
   el.classList.remove("on");
   writingTipPosition(target);
-  requestAnimationFrame(() => { writingTipPosition(target); el.classList.add("on"); });
+  writingTipFrame = requestAnimationFrame(() => { writingTipPosition(target); el.classList.add("on"); });
 }
 function writingTipHide() {
   clearTimeout(writingTipT); writingTipT = null;
+  cancelAnimationFrame(writingTipFrame);
   if (writingTipEl) writingTipEl.classList.remove("on");
 }
 document.addEventListener("mouseover", e => {
@@ -51,6 +52,8 @@ document.addEventListener("focusout", e => {
   writingTipHide();
 });
 document.addEventListener("scroll", () => writingTipHide(), true);
+// A click can take the control off the page, and a tap has no pointer that would leave it afterwards.
+document.addEventListener("click", () => writingTipHide(), true);
 
 
 function relativeTime(iso) {
