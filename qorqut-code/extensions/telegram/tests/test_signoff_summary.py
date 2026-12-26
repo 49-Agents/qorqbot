@@ -49,21 +49,20 @@ class SummaryTests(unittest.TestCase):
 
     def test_what_waits_long_is_one_message_and_only_a_card_with_its_notification_on_is_posted(self):
         summary = {"id": "s1", "kind": "summary", "items": [card("a", "Reply to Linden"), card("b", "Book the hall", notify=True),
-                                                            card("c", "Secret text", operation="whatsapp_send")]}
+                                                            card("c", "Send personal WhatsApp message", operation="whatsapp_send")]}
         for _ in range(2):
             self.assertEqual(self.reconcile(summary), ["b"])
         self.assertEqual(list(self.notices), ["summary:s1"])
         text = self.notices["summary:s1"]
         self.assertTrue(text.startswith("Still waiting for you: 3\n• Reply to Linden (Harbor, 3 days)\n• Book the hall"))
-        self.assertIn("And 1 more in the app.", text)
-        self.assertNotIn("Secret text", text)
+        self.assertIn("• Send personal WhatsApp message (Harbor, 3 days)", text)
+        self.assertNotIn("more in the app", text)
 
-    def test_a_private_message_with_its_notification_on_is_announced_once_without_its_text(self):
-        for delivery in ("d1", "d2"):
-            self.assertEqual(self.reconcile({"id": delivery, "kind": "individual",
-                                             "items": [card("c", "Secret text", notify=True, operation="slack_send")]}), [])
-        self.assertEqual(list(self.notices), ["private:c"])
-        self.assertNotIn("Secret text", self.notices["private:c"])
+    def test_a_personal_message_with_its_notification_on_is_posted_like_any_other_card(self):
+        for operation in ("whatsapp_send", "whatsapp_send_file", "slack_send", "imessage_send"):
+            self.assertEqual(self.reconcile({"id": "d1", "kind": "individual",
+                                             "items": [card("c", "Send a message", notify=True, operation=operation)]}), ["c"], operation)
+        self.assertEqual(self.notices, {})
 
 
 if __name__ == "__main__":

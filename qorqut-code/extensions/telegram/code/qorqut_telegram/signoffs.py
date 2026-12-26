@@ -65,16 +65,12 @@ IN_APP = {
 REFUSED_REPLIES = {"too_long": "That reply is longer than 16000 characters, so it was not recorded.",
                    "control_characters": "That reply contains terminal control characters, so it was not recorded.",
                    "empty": "That reply had no text to record."}
-# Their preview holds the recipient and the words of a personal message, which stay in the app.
-PRIVATE_OPERATIONS = ("whatsapp_send", "whatsapp_send_file", "slack_send", "imessage_send")
+# The fields that hold the words of a message, which are shown whole where they fit; and what is not text, so no line shows it.
+WORDS, NOT_TEXT = ("text", "caption"), ("thumbnail",)
 # What a Signoff proposes now, and what a post froze of it.
 _proposed = itemgetter("proposal_revision", "payload_hash", "status_revision")
 _posted = itemgetter("proposal_revision", "payload_hash", "expected_status_revision")
 _FROZEN = "signoff_id=? AND proposal_revision=? AND payload_hash=? AND expected_status_revision=?"
-
-
-def bridgeable(item) -> bool:
-    return item["operation_name"] not in PRIVATE_OPERATIONS
 
 
 def _in_app(form):
@@ -132,9 +128,12 @@ def _exists(uow, sql, *args):
 
 
 class _Budget:
-    """Cuts text to size and remembers in ``truncated`` that something was cut."""
+    """Cuts text to size and remembers in ``truncated`` that something was cut. ``words`` is the room for a message's own words."""
 
     truncated = False
+
+    def __init__(self, words=240):
+        self.words = words
 
     def clip(self, value, limit):
         text = " ".join(str(value).split())
@@ -211,10 +210,12 @@ class SignoffBridge:
         for change in budget.first(preview.get("changes") or [], 6):
             label = (change.get("resource") or {}).get("label", "")
             if change.get("kind") != "text":
-                for field in (change.get("fields") or [])[:8]:
+                fields = [field for field in change.get("fields") or [] if field.get("path") not in NOT_TEXT]
+                for field in budget.first(fields, 12):
                     after = field.get("after")
                     after = local_time.shown(after) if isinstance(after, str) else after
-                    lines.append(f"- {label} {field.get('path')}: {budget.clip(after, 240)}")
+                    lines.append(f"- {label} {field.get('path')}: "
+                                 + budget.clip(after, budget.words if field.get("path") in WORDS else 240))
             elif (change.get("before") or dto.get("operation_name") == "preference_set") and isinstance(change.get("diff"), str):
                 # Without the two lines that name the sides, and without the lines of positions.
                 marked = [line for line in change["diff"].splitlines()[2:] if line.startswith(("+", "-", " "))]
@@ -279,7 +280,7 @@ class SignoffBridge:
         kind = (dto.get("input") or {}).get("kind")
         title = IN_APP[kind][0] if kind in IN_APP else KINDS.get(dto["category"], "Approval")
         for limit in (1600, 800, 300, 0):
-            budget = _Budget()
+            budget = _Budget(words=max(240, limit * 5 // 8))
             body = budget.fit(self._input_lines(dto, budget) if question else self._action_lines(dto, budget), limit)
             facts = [] if question else budget.fit(self._fact_lines(dto, budget), FACTS_BUDGET)
             buttons = form in CARD_BUTTONS and not budget.truncated
@@ -335,10 +336,8 @@ class SignoffBridge:
                     changed.append(self._summary(uow, delivery, now))
                 for item in delivery["items"]:
                     # An item that a summary lists only because it waits long gets no post of its own.
-                    if bridgeable(item) and item["attention"]["notify"]:
+                    if item["attention"]["notify"]:
                         current[item["id"]] = delivery, item
-                    elif delivery["kind"] == "individual":
-                        changed.append(self._private_waits(uow, item))
             for post in self._current_posts(uow):
                 reason = self._retire_reason(uow, post, current, now, ctx.principal_id)
                 if reason:
@@ -360,22 +359,17 @@ class SignoffBridge:
         return any(changed)
 
     def _summary(self, uow, delivery, now):
-        """What is not mirrored here is only counted."""
         waiting = delivery["items"]
-        shown = [item for item in waiting if bridgeable(item)][:SUMMARY_LINES]
+        shown = waiting[:SUMMARY_LINES]
         lines = [f"Still waiting for you: {len(waiting)}"]
         for item in shown:
             days = (store.parse(now) - store.parse(item["created_at"])).days
             since = f", {days} day{'s' * (days != 1)}" if days else ""
             lines.append(f"• {_Budget().clip(item['title'], 120)} ({item.get('project_name') or 'Global'}{since})")
         if len(waiting) > len(shown):
-            lines.append(f"{'And ' if shown else ''}{len(waiting) - len(shown)} more in the app.")
+            lines.append(f"And {len(waiting) - len(shown)} more in the app.")
         lines.append(f"Open the Signoffs view: {self.url({})}")
         return enqueue_notice(self.bridge, uow, "signoffs", "\n".join(lines), f"summary:{delivery['id']}")[2]
-
-    def _private_waits(self, uow, item):
-        text = "A personal message waits for your approval. Its text is only in the app: " + self.url(item)
-        return enqueue_notice(self.bridge, uow, "signoffs", text, f"private:{item['id']}")[2]
 
     @staticmethod
     def _current_posts(uow):
