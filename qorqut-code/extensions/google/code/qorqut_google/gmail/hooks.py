@@ -4,8 +4,8 @@ Each method returns what the matching ``qorqut.extensions.Extension`` hook retur
 ``google`` extension merges them into its own hooks, and calls ``register(runtime)`` from its ``install``. ``host`` is that
 extension and offers three things:
 
-* ``host.connection()`` -> the public connection record plus ``account_id`` (the engine's id of the Gmail account), or None
-  while Gmail is not connected;
+* ``host.connections()`` -> the public record of every connected account plus its ``account_id`` (the engine's id of the Gmail
+  account); empty while Gmail is not connected;
 * ``host.engine()`` -> ``qorqut.mail_engine.client.Engine``;
 * ``host.agent_id()`` -> the bound Global Ordubashy's id, or None.
 

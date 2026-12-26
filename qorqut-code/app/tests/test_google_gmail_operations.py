@@ -637,6 +637,63 @@ class AttachmentTests(Base):
         self.assertEqual(raised.exception.code, "revision_conflict")
 
 
+class SeveralAccountsTests(Base):
+    """Two connected accounts: every call names or implies one, and none is ever guessed."""
+    database = True
+    SECOND, SECOND_ADDRESS = "gfedcba9876543210", "second@example.com"
+
+    def setUp(self):
+        super().setUp()
+        self.host.further = [{"email": self.SECOND_ADDRESS, "account_id": self.SECOND}]
+        identity = {**IDENTITY, "email": self.SECOND_ADDRESS}
+        for (method, route), answer in routes().items():
+            self.engine.routes[(method, route.replace(ACCOUNT, self.SECOND))] = answer
+        self.engine.routes[("GET", f"/accounts/{self.SECOND}/metadata")] = {**CAPABILITIES, "account_id": self.SECOND,
+                                                                           "identities": [identity]}
+
+    def test_a_read_goes_to_the_named_account_and_none_is_guessed(self):
+        listed = self.read("google_gmail_capabilities_get")
+        self.assertEqual([item["account_id"] for item in listed["accounts"]], [ACCOUNT, self.SECOND])
+        self.assertEqual(self.ops.read_outside("google_gmail_capabilities_get", self.context(), {}), listed)
+        self.read("google_gmail_messages_search", {"account_id": self.SECOND, "q": "x"})
+        self.assertEqual(self.engine.calls, [("GET", f"/accounts/{self.SECOND}/messages", {"q": "x"}, None)])
+        for args, code in (({"q": "x"}, "validation_error"), ({"account_id": "gother", "q": "x"}, "google_account_mismatch")):
+            with self.assertRaises(DomainError) as refused:
+                self.read("google_gmail_messages_search", args)
+            self.assertEqual(refused.exception.code, code)
+
+    def test_a_mail_goes_from_the_account_of_its_sender_through_review_job_and_receipt(self):
+        args = {**COMPOSE, "from_address": self.SECOND_ADDRESS}
+        plan = self.build("google_gmail_send", args)
+        with self.uow() as uow:
+            self.ops.validate_targets(self.context(), plan, uow)
+        with self.rt.database.transaction() as uow:
+            job_id = self.ops.apply(self.context(), plan, uow)["job_id"]
+        with self.uow() as uow:
+            self.assertEqual(self.ops.job_account(uow, job_id), self.SECOND)
+        self.engine.calls.clear()
+        self.read("google_gmail_receipt_get", {"request_id": job_id})
+        self.assertEqual(self.engine.calls[0][1], f"/accounts/{self.SECOND}/actions/{job_id}")
+        # An alias is no account's address: the account has to be named.
+        with self.assertRaises(DomainError) as refused:
+            self.build("google_gmail_send", {**COMPOSE, "from_address": "alias@example.com"})
+        self.assertEqual(refused.exception.code, "validation_error")
+        # The job of an account that was disconnected still says what became of it.
+        self.host.further = []
+        self.assertEqual(self.read("google_gmail_receipt_get", {"request_id": job_id})["job"]["state"], "queued")
+
+    def test_the_program_sends_from_the_account_of_the_job(self):
+        control = Control([], arguments={**COMPOSE, "account_id": self.SECOND})
+        control.args["account_id"] = self.SECOND
+        self.engine.routes[("POST", f"/accounts/{self.SECOND}/actions")] = lambda params, body: {
+            "request_id": body["request_id"], "account_id": self.SECOND, "action": body["action"], "state": "completed",
+            "updated_at": "t", "digest": digest_of(body), "result": {}}
+        program = GmailMutationProgram(self.ops)
+        program._authorize = lambda *args: None
+        program.run(control, control.args)
+        self.assertEqual([call[1] for call in self.engine.posts()], [f"/accounts/{self.SECOND}/actions"])
+
+
 class WhatBecameOfAMailTests(Base):
     """The shared rules are tested with Fastmail; here that the Gmail tools are wired to them, old job names included."""
     database = True

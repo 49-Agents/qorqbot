@@ -5,7 +5,7 @@ from types import ModuleType
 from typing import NamedTuple
 import unittest
 
-from test_google_gmail_support import ADDRESS, FakeEngine, FakeHost, path
+from test_google_gmail_support import ACCOUNT, ADDRESS, FakeEngine, FakeHost, path
 
 from qorqut_google.gmail.client import GmailClient
 from qorqut_google.gmail.contacts import newest_mail
@@ -82,6 +82,17 @@ class ContactTimesTest(unittest.TestCase):
         reads = [params for _, route, params, _ in self.engine.calls if route != path("messages")]
         self.assertEqual(reads, [{"body": "false"}] * 2)                   # never a body, and no more than needed
         self.assertEqual(self.engine.calls[0][2], {"correspondent": AN.value, "after": "2026-01-01T00:00:00Z", "limit": 2})
+
+    def test_the_newest_mail_of_every_connected_account_counts(self):
+        first, second = Mailbox(), Mailbox()
+        first.mail(1, "an@example.com")
+        second.mail(4, "an@example.com")
+        engine = first.engine()
+        engine.routes.update({(method, route.replace(ACCOUNT, "gsecond")): answer
+                              for (method, route), answer in second.engine().routes.items()})
+        host = FakeHost(engine)
+        host.further = [{"email": "second@example.com", "account_id": "gsecond"}]
+        self.assertEqual(newest_mail(GmailClient(host), [AN], SINCE), [ContactTime(AN, day(4))])
 
     def test_a_lookalike_address_and_a_mailing_do_not_count(self):
         mailbox = Mailbox()

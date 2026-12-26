@@ -20,8 +20,11 @@ Call `google_setup` with action `status`.
 - `not_set_up`: ask the owner (below).
 - `approved` or `waiting_for_google`: set-up is open. Follow the `next` text
   `status` returns.
-- `needs_attention`: Google no longer accepts the saved access. Disconnect,
-  then set it up again.
+- `needs_attention`: Google no longer accepts the saved access. Set that
+  account up again; the new access replaces the old one.
+
+`accounts` names the connected accounts when there are several. Another account
+is added by the same steps, in a Google app of its own; the others go on.
 
 ## Connecting
 
@@ -56,4 +59,5 @@ Signoff; never say a message was sent until the outcome says so.
 
 ## Disconnecting
 
-Call `google_setup` with action `disconnect` when the owner asks.
+Call `google_setup` with action `disconnect` when the owner asks, with `email`
+when several accounts are connected.

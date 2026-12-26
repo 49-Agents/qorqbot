@@ -1,11 +1,13 @@
-"""The one Google key of this installation, kept in the extension's private folder.
+"""The Google keys of this installation, one for each connected account, kept in the extension's private folder.
 
 ``runtime.extension_private("google")`` is ``<instance>/private/extensions/google/`` (0700 folders, 0600 files, no symlinks;
-see ``qorqut.extension_private``). Three files live there:
+see ``qorqut.extension_private``). These files live there:
 
-* ``connection.json``: the connected account, ``{email, client_id, client_secret, refresh_token, scopes, agent_id,
+* ``connection.json``: the first connected account, ``{email, client_id, client_secret, refresh_token, scopes, agent_id,
   connected_at}``. It is the only place the Google app id, the app secret and the lasting refresh key are kept; the email
   engine holds them in memory only and Qorqbot hands them over after every engine start.
+* ``more-connections.json``: ``{"connections": [...]}``, the same record for every further account. An account stays in the file
+  it was saved in, also when the first one is disconnected: the calendar connection ``google`` never comes to mean another one.
 * ``pending.json``: a connect in progress (the same app id and secret, the PKCE verifier, the ``state``, the loopback port
   and the expiry), written by ``google_setup connect`` and removed when it ends.
 * ``approval.json``: the owner's one approval of the set-up (``google_setup_start``), unused until a connection is saved.
@@ -25,6 +27,7 @@ import json
 from qorqut_operations.contracts import DomainError
 
 CONNECTION, PENDING, APPROVAL, CALENDAR_ONLY = "connection.json", "pending.json", "approval.json", "calendar-only.json"
+MORE = "more-connections.json"
 KEYS = ("email", "client_id", "client_secret", "refresh_token", "scopes", "agent_id", "connected_at")
 SECRETS = ("client_secret", "refresh_token")
 PENDING_KEYS = ("client_id", "client_secret", "verifier", "state", "port", "expires_at", "agent_id")
@@ -50,6 +53,15 @@ def _valid_connection(record) -> bool:
     return (isinstance(record, dict) and set(record) == set(KEYS)
             and all(_text(record[key]) for key in KEYS if key != "scopes")
             and isinstance(record["scopes"], list) and bool(record["scopes"]) and all(_text(item) for item in record["scopes"]))
+
+
+def _same(record, address) -> bool:
+    return account_id(record["email"]) == account_id(address)
+
+
+def _valid_more(value) -> bool:
+    return (isinstance(value, dict) and set(value) == {"connections"} and isinstance(value["connections"], list)
+            and bool(value["connections"]) and all(_valid_connection(record) for record in value["connections"]))
 
 
 def _valid_pending(record) -> bool:
@@ -83,21 +95,51 @@ def _write(folder, name, record, valid, what):
     folder.write(name, json.dumps(record, sort_keys=True).encode())
 
 
-# -- the connection ------------------------------------------------------------------------------------------------------
+# -- the connections -----------------------------------------------------------------------------------------------------
 
 def load(folder) -> dict | None:
-    """The saved connection, or None when nothing is connected."""
+    """The first account's saved connection (``connection.json``), or None."""
     return _read(folder, CONNECTION, _valid_connection, "connection")
 
 
+def _more(folder) -> list:
+    saved = _read(folder, MORE, _valid_more, "connection")
+    return saved["connections"] if saved is not None else []
+
+
+def load_all(folder) -> list:
+    """Every saved connection, the first account's first; empty when nothing is connected."""
+    first = load(folder)
+    return [*([first] if first is not None else []), *_more(folder)]
+
+
 def save(folder, record) -> None:
-    """Replace the connection atomically (the folder's temporary file, rename and sync)."""
-    _write(folder, CONNECTION, record, _valid_connection, "connection")
+    """Save the connection of one account, each file replaced atomically (the folder's temporary file, rename and sync). An
+    account that is already saved gets its new key in its place."""
+    if not _valid_connection(record):
+        raise _invalid("connection")
+    first, more = load(folder), _more(folder)
+    if first is None and not more or first is not None and _same(first, record["email"]):
+        _write(folder, CONNECTION, record, _valid_connection, "connection")
+        return
+    kept = [record if _same(item, record["email"]) else item for item in more]
+    _write(folder, MORE, {"connections": kept if record in kept else [*kept, record]}, _valid_more, "connection")
 
 
-def forget(folder) -> None:
-    """Remove the saved connection; none saved is not an error."""
-    folder.remove(CONNECTION)
+def forget(folder, address=None) -> None:
+    """Remove the saved connection of ``address``, or every one without it; none saved is not an error."""
+    if address is None:
+        folder.remove(CONNECTION)
+        folder.remove(MORE)
+        return
+    first, more = load(folder), _more(folder)
+    if first is not None and _same(first, address):
+        folder.remove(CONNECTION)
+    kept = [item for item in more if not _same(item, address)]
+    if not kept:
+        folder.remove(MORE)
+    elif kept != more:
+        _write(folder, MORE, {"connections": kept}, _valid_more, "connection")
 
 
 def public(record) -> dict:

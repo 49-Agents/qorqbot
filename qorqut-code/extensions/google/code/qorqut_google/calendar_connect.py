@@ -83,7 +83,7 @@ def mark_calendar_only(instance_root):
     file of Google's private folder cannot be used. Never undoes the connection that was just saved."""
     try:
         folder = PrivateFolder(instance_root, "google")
-        if store.load(folder) is None:
+        if not store.load_all(folder):
             store.save_calendar_only(folder)
     except DomainError:
         pass

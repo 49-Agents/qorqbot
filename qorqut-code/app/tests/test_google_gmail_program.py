@@ -226,7 +226,7 @@ class ConnectionTests(Base):
 
         with self.assertRaises(DomainError) as raised:
             self.run_program(self.control())
-        self.assertIn("not the one this was approved for", raised.exception.message)
+        self.assertIn("this was approved for is not connected", raised.exception.message)
         self.assertEqual(self.events, [])
 
     def test_after_the_intent_a_missing_connection_stays_pending_then_unconfirmed(self):

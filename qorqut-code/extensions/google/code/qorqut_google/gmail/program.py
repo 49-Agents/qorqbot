@@ -6,7 +6,7 @@ a timeout or a lost response never posts the action again (a send is never retri
 ``prepared`` or ``uncertain`` state keeps the job pending; after a bounded number of attempts the job ends as
 ``external_unconfirmed`` for the owner to inspect, never as a guess of success or failure.
 
-Before the intent is recorded, a disconnected Gmail or a connection to another account ends the job at once as a plain,
+Every engine call is for the account the job was approved for. Before the intent is recorded, a disconnected account ends the job at once as a plain,
 definite refusal: nothing was sent."""
 
 from __future__ import annotations
@@ -58,12 +58,12 @@ class GmailMutationProgram:
         action = ACTIONS[operation]
         with control.service.database.read() as uow:
             self._authorize(control, args, uow)
-        client = self.operations.gmail
+        client = self.operations.gmail.at(account_id)
         intent = control.saved("dispatch_intent")
         connection = client.connection()
-        if connection is None or connection["account_id"] != account_id:
+        if connection is None:
             if intent is None:
-                raise self._not_sent(connection is not None)
+                raise self._not_sent(bool(client.connections()))
             return self._pending(control, "Gmail is not connected to the approved account")
         if intent is not None:
             recover = True
@@ -140,7 +140,7 @@ class GmailMutationProgram:
     @staticmethod
     def _not_sent(connected):
         """Nothing was dispatched yet and nothing can be: a definite, plain refusal rather than an unconfirmed outcome."""
-        return DomainError("operation_unavailable", ("The connected Gmail account is not the one this was approved for"
+        return DomainError("operation_unavailable", ("The Gmail account this was approved for is not connected"
                                                     if connected else NOT_CONNECTED) + "; nothing was sent", retryable=False)
 
     def _receipt_result(self, control, operation, receipt):
