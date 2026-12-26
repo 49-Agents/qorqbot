@@ -247,6 +247,19 @@
     "additionalProperties": false,
     "description": "The one receipt shape: ``inbox_resolve``, Task progress updates and the Watcher report.\n\nFor a Task progress update (``tasks_update`` with ``evidence``, v2) the entries name outcomes and ``event_state``\nsummarizes the Task's outcomes: handled only when every outcome is settled (verified, owner-confirmed or waived);\nblocked when one is blocked; partial when some evidence or settlement exists and something remains; otherwise\nopen. Its ``saved`` entries are {outcome, kind: result, id: the evidence ID}. For the\nWatcher report the entries are its items by position, ``event_state`` is handled and ``run_state`` done.",
     "properties": {
+      "also_pending": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Other messages that wait for the same chat reply.",
+        "title": "Also Pending"
+      },
       "conflicts": {
         "items": {
           "$ref": "#/$defs/ConflictItem"
@@ -264,6 +277,19 @@
         ],
         "title": "Event State",
         "type": "string"
+      },
+      "lasting_rule": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Words of the owner that read as a lasting rule.",
+        "title": "Lasting Rule"
       },
       "missing": {
         "items": {
@@ -339,6 +365,19 @@
         "default": 2,
         "title": "Schema Version",
         "type": "integer"
+      },
+      "untold": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The results and blockers the owner has not been told of.",
+        "title": "Untold"
       }
     },
     "required": [
@@ -966,6 +1005,19 @@
     "additionalProperties": false,
     "description": "The ``response_detail=full`` variant: every saved entry also carries its full stable key.",
     "properties": {
+      "also_pending": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Other messages that wait for the same chat reply.",
+        "title": "Also Pending"
+      },
       "conflicts": {
         "items": {
           "$ref": "#/$defs/ConflictItem"
@@ -983,6 +1035,19 @@
         ],
         "title": "Event State",
         "type": "string"
+      },
+      "lasting_rule": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Words of the owner that read as a lasting rule.",
+        "title": "Lasting Rule"
       },
       "missing": {
         "items": {
@@ -1058,6 +1123,19 @@
         "default": 2,
         "title": "Schema Version",
         "type": "integer"
+      },
+      "untold": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The results and blockers the owner has not been told of.",
+        "title": "Untold"
       }
     },
     "required": [
@@ -1504,6 +1582,30 @@
   },
   "inbox_list_response": {
     "$defs": {
+      "IdleItem": {
+        "additionalProperties": false,
+        "description": "v2.7: an open Task the owner asked for that nothing will bring up again.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "IdleItem",
+        "type": "object"
+      },
       "InboxListRow": {
         "additionalProperties": false,
         "description": "One compact row: the event's stable ID and state, its source version and submission, never owner text.\n\n``kind`` is always present: one of the four owner kinds, or ``notification`` for an event with no owner input (an\nagent message, a dispatch, a Watcher report); ``event_type`` says which. An owner note on a record is\n``owner_note``, not ``notification``, even when its inbox source_type is the record. ``notification`` is a row\nvalue only; the resolve request's ``source`` union keeps the four owner kinds, and a notification resolves by\n``event_id``.",
@@ -1605,7 +1707,7 @@
       },
       "InboxStatus": {
         "additionalProperties": false,
-        "description": "v2: the counts that tell \"nothing new\", \"nothing needs you\" and \"everything is accounted for\" apart.\n\n``new`` is always present. The other four are present only for the current Ordubashy, and absent, never 0, for\nevery other caller (v2.3).",
+        "description": "v2: the counts that tell \"nothing new\", \"nothing needs you\" and \"everything is accounted for\" apart.\n\n``new`` is always present. The others are present only for the current Ordubashy, and absent, never 0, for\nevery other caller (v2.3). The oldest few ``untold`` and ``idle_work`` items are listed when there are any (v2.7).",
         "properties": {
           "blank_acknowledged": {
             "anyOf": [
@@ -1619,6 +1721,35 @@
             ],
             "default": null,
             "title": "Blank Acknowledged"
+          },
+          "idle_work": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Idle Work"
+          },
+          "idle_work_oldest": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/IdleItem"
+                },
+                "maxItems": 5,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Idle Work Oldest"
           },
           "needs_attention": {
             "anyOf": [
@@ -1663,12 +1794,84 @@
             ],
             "default": null,
             "title": "Unaccounted"
+          },
+          "untold": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Untold"
+          },
+          "untold_oldest": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/UntoldItem"
+                },
+                "maxItems": 5,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Untold Oldest"
           }
         },
         "required": [
           "new"
         ],
         "title": "InboxStatus",
+        "type": "object"
+      },
+      "UntoldItem": {
+        "additionalProperties": false,
+        "description": "v2.7: a result or blocker the owner was not told of, named as ``inbox_resolve`` takes it with ``source``.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "signoff_submission",
+              "owner_note",
+              "owner_thread",
+              "owner_chat"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "title": {
+            "description": "A clause label in the agent's words (1..200, stored whole).",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "clause",
+          "title"
+        ],
+        "title": "UntoldItem",
         "type": "object"
       }
     },
@@ -1857,6 +2060,43 @@
             "default": null,
             "title": "Reply Id"
           },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "same_reply": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The other messages the same chat reply covers, by event_id or source id; without this a reply awaited for several messages counts for none of them.",
+            "title": "Same Reply"
+          },
           "text": {
             "anyOf": [
               {
@@ -1946,6 +2186,19 @@
             "title": "Next Check At",
             "type": "string"
           },
+          "not_needed": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Not Needed"
+          },
           "outcome_key": {
             "anyOf": [
               {
@@ -1959,6 +2212,70 @@
             ],
             "default": null,
             "title": "Outcome Key"
+          },
+          "pending_reply": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pending Reply"
+          },
+          "reply_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reply Id"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "same_reply": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The other messages the same chat reply covers, by event_id or source id; without this a reply awaited for several messages counts for none of them.",
+            "title": "Same Reply"
           },
           "task": {
             "anyOf": [
@@ -2122,6 +2439,17 @@
           "ref": {
             "$ref": "#/$defs/Ref"
           },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "task": {
             "anyOf": [
               {
@@ -2221,6 +2549,17 @@
             "const": "information",
             "title": "Kind",
             "type": "string"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "text": {
             "anyOf": [
@@ -2468,6 +2807,83 @@
             "title": "Kind",
             "type": "string"
           },
+          "not_needed": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Not Needed"
+          },
+          "pending_reply": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pending Reply"
+          },
+          "reply_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reply Id"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "same_reply": {
+            "anyOf": [
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The other messages the same chat reply covers, by event_id or source id; without this a reply awaited for several messages counts for none of them.",
+            "title": "Same Reply"
+          },
           "text": {
             "anyOf": [
               {
@@ -2490,6 +2906,41 @@
           "evidence"
         ],
         "title": "ResultItem",
+        "type": "object"
+      },
+      "Rule": {
+        "additionalProperties": false,
+        "description": "Where the lasting rule an ask holds went: exactly one of the ID of what was filed, or ``one_time``.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "one_time": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "One Time"
+          }
+        },
+        "title": "Rule",
         "type": "object"
       },
       "SignoffSubmissionSource": {
@@ -2588,6 +3039,17 @@
             ],
             "default": null,
             "title": "Outcome Key"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rule"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "task": {
             "anyOf": [
@@ -2797,6 +3259,19 @@
         "additionalProperties": false,
         "description": "The one receipt shape: ``inbox_resolve``, Task progress updates and the Watcher report.\n\nFor a Task progress update (``tasks_update`` with ``evidence``, v2) the entries name outcomes and ``event_state``\nsummarizes the Task's outcomes: handled only when every outcome is settled (verified, owner-confirmed or waived);\nblocked when one is blocked; partial when some evidence or settlement exists and something remains; otherwise\nopen. Its ``saved`` entries are {outcome, kind: result, id: the evidence ID}. For the\nWatcher report the entries are its items by position, ``event_state`` is handled and ``run_state`` done.",
         "properties": {
+          "also_pending": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Other messages that wait for the same chat reply.",
+            "title": "Also Pending"
+          },
           "conflicts": {
             "items": {
               "$ref": "#/$defs/ConflictItem"
@@ -2814,6 +3289,19 @@
             ],
             "title": "Event State",
             "type": "string"
+          },
+          "lasting_rule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Words of the owner that read as a lasting rule.",
+            "title": "Lasting Rule"
           },
           "missing": {
             "items": {
@@ -2889,6 +3377,19 @@
             "default": 2,
             "title": "Schema Version",
             "type": "integer"
+          },
+          "untold": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The results and blockers the owner has not been told of.",
+            "title": "Untold"
           }
         },
         "required": [

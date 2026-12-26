@@ -58,6 +58,9 @@ CONNECTION_TIMEOUT = 30.0
 MAX_CONNECTIONS = 32
 MAX_EVENT_BYTES = 64 * 1024
 DEFAULT_IDLE_SECONDS = 900
+# While background commands or helpers run, a quiet session is closed only after this long: their end wakes it, and closing
+# ends them. Some take a good part of an hour; a server left running does not keep the process for ever.
+BACKGROUND_IDLE_SECONDS = 3600
 DEFAULT_EVENT_LIMIT = 2000
 DEFAULT_CLOSE_SECONDS = 20.0
 DEFAULT_READY_SECONDS = 0.4
@@ -615,6 +618,8 @@ class ManagedHost:
 
     def _idle_due(self) -> bool:
         seconds = self.launch["idle_seconds"]
+        if seconds > 0 and self.background:
+            seconds = max(seconds, BACKGROUND_IDLE_SECONDS)
         return seconds > 0 and self._resting() and time.monotonic() - self.last_activity_mono >= seconds
 
     def _resting(self) -> bool:

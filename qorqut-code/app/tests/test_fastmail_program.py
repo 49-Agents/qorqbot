@@ -63,7 +63,7 @@ class Control:
 
     def request(self):
         """What the engine is posted: the typed fields with the engine's own id for the account."""
-        return {**ops.native_payload(self.args["operation"], self.args["arguments"]), "account_id": ACCOUNT}
+        return {**ops.native_payload(self.args["arguments"]), "account_id": ACCOUNT}
 
     def receipt(self, state="completed", **fields):
         action = ops.ACTIONS[self.args["operation"]]

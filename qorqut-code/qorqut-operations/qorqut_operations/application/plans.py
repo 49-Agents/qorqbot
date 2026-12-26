@@ -200,10 +200,11 @@ class PlanBuilder:
     def policy_effect(self, resource, operation, description):
         self.changes.append(PreparedChange("record", resource, "policy_effect", {"description": description}, operation_name=operation))
 
-    def fact(self, label, text, at=None):
+    def fact(self, label, text, at=None, *, answer=False):
         """One line the owner's card shows below the change: who it reaches, what came before, how many. The program reads it
-        itself; it is no part of what is carried out. ``at`` is the instant of what it tells, shown in the owner's zone."""
-        self.facts.append({"label": label, "text": text, **({"at": at} if at else {})})
+        itself; it is no part of what is carried out. ``at`` is the instant of what it tells, shown in the owner's zone. With
+        ``answer`` the one who proposes is told it too, as a warning of the answer that says the proposal waits."""
+        self.facts.append({"label": label, "text": text, **({"at": at} if at else {}), **({"answer": True} if answer else {})})
 
     def build(self):
         scope = self.affected_scope

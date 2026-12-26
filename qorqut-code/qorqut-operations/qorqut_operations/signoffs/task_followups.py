@@ -117,7 +117,7 @@ class SubmissionTaskFollowups:
         self.context(ctx, args, uow)
         link = self.binding(uow, args['submission_id'], args['clause_id'])
         if link:
-            linked_task(self.service.app, ctx, link['task_id'], uow).read(uow)
+            linked_task(self.service.app, ctx, link['task_id'], uow, submission_id=args['submission_id']).read(uow)
 
     def local_effect(self, ctx, name, args, uow):
         """Compose only installed Task record operations under their actual policy.
@@ -154,7 +154,8 @@ class SubmissionTaskFollowups:
         """``(link, Task view)`` of the open Task ``task_id``, or of a new one with these ``fields``. ``source`` names the
         owner input and its clause; the owner's own text is never copied."""
         if task_id:
-            target = linked_task(self.service.app, ctx, task_id, uow)
+            answer = source.partition('#')[0].partition(':')[2]  # of ``source()``; other inputs have no card links
+            target = linked_task(self.service.app, ctx, task_id, uow, submission_id=answer)
             task = target.read(uow)
             # A pending Signoff masks the stored state in the projected view; use
             # the underlying work status when the view exposes it.
@@ -203,7 +204,8 @@ class SubmissionTaskFollowups:
         args = plain(plan.arguments)
         ctx, submission, clause, existing = self.check(ctx, args, uow)
         if existing:
-            return {'followup': existing, 'task': linked_task(self.service.app, ctx, existing['task_id'], uow).read(uow),
+            return {'followup': existing, 'task': linked_task(self.service.app, ctx, existing['task_id'], uow,
+                                                              submission_id=submission['id']).read(uow),
                     'submission': self.service.submissions.view({'id': submission['signoff_id']}, uow, submission['id'])}
         source = self.source(submission, clause)
         target, task = self.task(ctx, source, clause, uow, task_id=args.get('task_id'), fields={'title': args['title'],
@@ -224,7 +226,8 @@ class SubmissionTaskFollowups:
         link = SubmissionTaskFollowups.binding(uow, submission_id, clause['id'])
         if link:
             expected = {'clause_id': clause['id'], 'kind': 'tracked', 'ref': {'type': 'task', 'id': link['task_id']}}
-            if disposition != expected:
+            # Where the clause's lasting rule went says nothing about the work.
+            if {key: value for key, value in disposition.items() if key != 'rule'} != expected:
                 raise DomainError('submission_unresolved', 'kind/ref: use tracked and the Task from signoffs_submission_track '
                                   '(ref.type=task, ref.id=followup.task_id); omit reply_id and reason')
         elif disposition['kind'] == 'tracked':

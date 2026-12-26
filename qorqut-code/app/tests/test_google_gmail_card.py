@@ -26,6 +26,7 @@ const box = {
   sgEqual: eq,
 };
 box.sgEmailTextHtml = (subject, body) => `<i data-s>${box.esc(subject)}</i><b data-b>${box.esc(body)}</b>`;
+box.sgMailFiles = (extension, files) => files && files.length ? `<ul data-x="${extension}">${files.map(f => `<li>${box.esc(f.filename)}</li>`).join('')}</ul>` : '';
 box.sgFrozenFields = (preview, type) => {
   const changes = (preview && Array.isArray(preview.changes) ? preview.changes : []).filter(c => c && c.kind === 'structured' && c.resource && c.resource.resource_type === type);
   if (changes.length !== 1 || !Array.isArray(changes[0].fields)) return null;

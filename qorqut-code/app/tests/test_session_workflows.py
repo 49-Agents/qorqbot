@@ -54,6 +54,16 @@ class SessionWorkflowTests(RunCase):
             self.assertIn(name, opened['text'])
         self.assertEqual((self.session_row(view['id'])['state'], self.run_of(view['id'])['state']), ('running', 'running'))
 
+    def test_the_kickoff_of_a_run_holds_its_tasks_inside_the_workflow_tag(self):
+        task_id = report_task(self.runtime, new_id())['id']
+        self.start_run(task_ids=[task_id])
+        self.sessions.step()
+        self.workflows.step()
+        self.tickle()
+        opened, = self.chat.opened
+        self.assertIn(f'Task {task_id} "', opened['text'].split('</qorqut-workflow>')[0])
+        self.assertTrue(opened['text'].rstrip().endswith('</qorqut-workflow>'))
+
     def test_arguments_without_a_workflow_and_neither_brief_nor_workflow_are_refused(self):
         self.refused('sessions_start', {'title': 'T', 'brief': 'B', 'arguments': {'a': 1}}, ctx=self.manager, says='workflow')
         self.refused('sessions_start', {'title': 'T'}, ctx=self.manager, says='brief')
@@ -97,6 +107,30 @@ class SessionWorkflowTests(RunCase):
         record = json.loads((folder.real(self.runtime.paths, self.session_row(run_id)) / folder.RECORD_FILE).read_text())
         self.assertEqual((record['state'], record['end_reason']), ('ended', 'cancelled'))
         self.assertIn(run_id, forgotten)
+
+    def working_on(self, run_id, title):
+        """A "working" Task with this session as its only worker."""
+        task_id = report_task(self.runtime, new_id())['id']
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE tasks SET title=?,status='working',worker_ids_json=? WHERE id=?",
+                                   (title, json.dumps([run_id]), task_id))
+
+    def test_a_cancelled_run_names_the_tasks_its_session_leaves_to_the_manager(self):
+        first, second = self.start_run()['id'], self.start_run(title='Second run')['id']
+        self.tickle(2)
+        self.working_on(first, 'Left by the first')
+        self.working_on(second, 'Left by the second')
+        # Cancelled by the manager: the answer says it. By someone else: an event does.
+        answer = self.ok('workflow_run_cancel', {'run_id': first}, ctx=self.manager)
+        self.assertEqual([item['title'] for item in answer['unattended_tasks']], ['Left by the first'])
+        self.assertEqual(self.events('workflow_run_cancelled'), [])
+        answer = self.ok('workflow_run_cancel', {'run_id': second}, ctx=self.owner_ctx)
+        self.assertNotIn('unattended_tasks', answer)
+        (_, _, to), = self.events('workflow_run_cancelled')
+        self.assertEqual(to, [(self.manager.principal_id, 1)])
+        with self.runtime.database.read() as uow:
+            kept = uow.connection.execute("SELECT visibility_json FROM inbox_events WHERE event_type='workflow_run_cancelled'").fetchone()
+        self.assertEqual([item['title'] for item in json.loads(kept[0])['unattended_tasks']], ['Left by the second'])
 
     def done_all(self, run_id):
         for step in ('first', 'second'):

@@ -19,12 +19,14 @@ own operation, the old name, because the program's frozen definition (what a que
 from __future__ import annotations
 
 import base64
-import binascii
-import hashlib
+from functools import cached_property
 import json
 import re
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
+from qorqut.outbound_files.mail import (MAX_GMAIL_BYTES, Outbox, attachments_schema, check_size, complete_attachment_sources,
+                                        job_files, refuse_inline)
+from qorqut.signoffs.mail_state import mail_job, mail_result, repeat_facts
 from qorqut.signoffs.recipients import mail_facts
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records, prepare_job, schema
@@ -39,7 +41,6 @@ from .readable import FORMATS, readable
 CAPABILITY = "manage_gmail"
 PROGRAM = "gmail.account_mutation"
 QUEUE = "google"
-MAX_INLINE_ATTACHMENT_BASE64 = 1 * 1024 * 1024          # below the 2 MiB MCP request ceiling; no separate upload protocol
 MAX_RESULT_BYTES = 12 * 1024 * 1024
 # One fixed refusal while the background worker of the send program is missing (set-up registers it); it names no caller data.
 NO_WORKER = ("Gmail sending is not ready on this host. When the owner asks for it, run google_setup (action status) "
@@ -49,19 +50,11 @@ _ACCOUNT = {"type": "string", "minLength": 1, "maxLength": 255, "pattern": r"^[A
 _REF = {"type": "string", "minLength": 1, "maxLength": 255, "pattern": r"^[A-Za-z0-9_.:@/-]+$"}
 _KEYWORDS = {"type": "array", "maxItems": 20, "uniqueItems": True,
              "items": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": r"^\$?[A-Za-z0-9_-]+$"}}
-# Address, file name and media type patterns are checked in code (``check_addresses``, ``check_attachments``) with fixed
-# messages, not in the schemas: a schema is loaded into every agent start, and these would repeat in five compose tools.
+# Addresses are checked in code (``check_addresses``) with a fixed message, not in the schemas: a schema is loaded into every
+# agent start, and the pattern would repeat in five compose tools.
 _ADDRESS = {"type": "string", "minLength": 3, "maxLength": 254}
 _ADDRESS_PATTERN = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9.-]+$")
-_FILENAME_PATTERN = re.compile(r"^[^/\\\x00\r\n]+$")
-_MEDIA_TYPE_PATTERN = re.compile(r"^[A-Za-z0-9!#$&^_.+\-]+/[A-Za-z0-9!#$&^_.+\-]+$")
 _EXPECTED = {"expected_state": {"type": "string", "minLength": 1, "maxLength": 200}}
-_ATTACHMENT = schema({
-    "filename": {"type": "string", "minLength": 1, "maxLength": 255},
-    "content_base64": {"type": "string", "maxLength": MAX_INLINE_ATTACHMENT_BASE64},
-    "content_type": {"type": "string", "minLength": 3, "maxLength": 150},
-    "sha256": {"type": "string", "description": "Hex SHA-256 of the decoded bytes."}},
-    ("filename", "content_base64", "content_type", "sha256"))
 # ``account_id`` is optional everywhere: there is one connected account, and the host fills it in.
 _COMPOSE_FIELDS = {
     "account_id": _ACCOUNT,
@@ -72,8 +65,7 @@ _COMPOSE_FIELDS = {
     "bcc": {"type": "array", "maxItems": 50, "items": _ADDRESS},
     "subject": {"type": "string", "minLength": 1, "maxLength": 998},
     "body": {"type": "string", "minLength": 1, "maxLength": 50_000},
-    "attachments": {"type": "array", "maxItems": 10, "items": _ATTACHMENT,
-                    "description": "Inline data, 1 MiB of base64 in all."}}
+    "attachments": attachments_schema("About 18 MiB together at most, forwarded files included.")}
 _COMPOSE_REQUIRED = ("identity_id", "from_address", "to", "subject", "body")
 
 # An agent reads the words of a message; ``source`` returns the body exactly as the provider holds it.
@@ -102,7 +94,8 @@ READS = {
                                      "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ATTACHMENT_CHUNK}},
                                     ("attachment_id", "message_id")),
                              "Read one attachment range as base64, at most 5 MiB; continue at next_offset."),
-    "google_gmail_receipt_get": (schema({"request_id": _REF}, ("request_id",)), "The outcome of a change by its job_id."),
+    "google_gmail_receipt_get": (schema({"request_id": _REF}, ("request_id",)), "The outcome of a change by its job_id. For a mail, `mail` says: draft saved, queued, sent (sent_id), "
+                                 "failed, cancelled or not known."),
 }
 # operation -> (arguments, engine action, description)
 MUTATIONS = {
@@ -167,13 +160,13 @@ def catalog_entries() -> tuple[CatalogEntry, ...]:
               for name in MUTATIONS))
 
 
-def native_payload(operation: str, payload: dict) -> dict:
-    """The typed engine action fields: the tool names inline attachment data ``content_base64``, the engine ``data_base64``."""
+def native_payload(payload: dict, attachments=()) -> dict:
+    """The typed engine action fields. The tool names each attached file by its source; ``attachments`` are those files'
+    fixed copies as the engine takes them."""
     result = dict(payload)
     result.pop("account_id", None)
-    if "attachments" in result:
-        result["attachments"] = [{**{key: value for key, value in item.items() if key != "content_base64"},
-                                  "data_base64": item["content_base64"]} for item in result["attachments"]]
+    if result.get("attachments"):
+        result["attachments"] = list(attachments)
     return result
 
 
@@ -213,22 +206,6 @@ def check_addresses(args) -> None:
                 raise DomainError("validation_error", "A sender or recipient address is not valid")
 
 
-def check_attachments(attachments) -> None:
-    total = 0
-    for item in attachments or ():
-        if not _FILENAME_PATTERN.fullmatch(item["filename"]) or not _MEDIA_TYPE_PATTERN.fullmatch(item["content_type"]):
-            raise DomainError("validation_error", "An attachment has an invalid file name or content type")
-        total += len(item["content_base64"])
-        try:
-            content = base64.b64decode(item["content_base64"], validate=True)
-        except (binascii.Error, ValueError):
-            raise DomainError("validation_error", f"Attachment {item['filename']} is not valid base64") from None
-        if hashlib.sha256(content).hexdigest() != item["sha256"]:
-            raise DomainError("validation_error", f"Attachment {item['filename']} does not match its sha256")
-    if total > MAX_INLINE_ATTACHMENT_BASE64:
-        raise DomainError("validation_error", "Combined inline attachment data exceeds the 1 MiB base64 limit")
-
-
 class GmailOperations:
     """Registers the descriptors on the open registry and serves their handlers through the lazily asked engine client."""
 
@@ -236,6 +213,10 @@ class GmailOperations:
         self.runtime, self.host = runtime, host
         self.programs = runtime.programs
         self.gmail = GmailClient(host)
+
+    @cached_property
+    def outbox(self):
+        return Outbox.of(self.runtime, "google")
 
     # -- access ----------------------------------------------------------------------------------------------------
     def access(self, ctx, uow):
@@ -310,6 +291,7 @@ class GmailOperations:
                 resolve_namespace=lambda c, a: "global", global_capability=CAPABILITY, default_mode="signoff" if name in SENDING else "allow",
                 editable_fields=("subject", "body") if name in SENDING else (),
                 revise=self.revise if name in SENDING else None, sends=name in SENDING, description=text,
+                complete_references=complete_attachment_sources if name in COMPOSING else None,
                 prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
                 apply=self.apply, validate_targets=self.validate_targets))
 
@@ -329,9 +311,11 @@ class GmailOperations:
         with self.runtime.database.read() as uow:
             self.access(ctx, uow)
             client = self.client()
-            job = self.job_state(uow, args["request_id"]) if op == "google_gmail_receipt_get" else None
-        if op == "google_gmail_receipt_get":
-            return self.checked(self.receipt_outside(client, args["request_id"], job))
+            receipted = op == "google_gmail_receipt_get"
+            job = self.job_state(uow, args["request_id"]) if receipted else None
+            row = mail_job(uow, PROGRAM, args["request_id"]) if receipted else None
+        if receipted:
+            return self.checked(self.receipt_outside(client, args["request_id"], job, row))
         return self.checked(self.fetch(op, ctx, args, client))
 
     def fetch(self, op, ctx, args, client):
@@ -374,15 +358,15 @@ class GmailOperations:
                 "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
     def receipt(self, client, request_id, uow):
-        return self.receipt_result(self.job_state(uow, request_id), request_id, client)
+        return self.receipt_result(self.job_state(uow, request_id), mail_job(uow, PROGRAM, request_id), request_id, client)
 
-    def receipt_outside(self, client, request_id, job):
+    def receipt_outside(self, client, request_id, job, row):
         """``receipt`` for the outside handler: the job row was read in the check's short unit; the engine is asked after
         it."""
-        return self.receipt_result(job, request_id, client)
+        return self.receipt_result(job, row, request_id, client)
 
     @staticmethod
-    def receipt_result(job, request_id, client):
+    def receipt_result(job, row, request_id, client):
         try:
             receipt = client.receipt(request_id)
         except DomainError as exc:
@@ -391,7 +375,9 @@ class GmailOperations:
             receipt = None          # the engine cannot be asked now; the job's own state is still worth reporting
         if receipt is None and job is None:
             raise DomainError("not_found", "The engine has no receipt for this request id")
-        return {"request_id": request_id, "receipt": receipt, "job": job}
+        operation = canonical((job or {}).get("operation"))
+        words = mail_result(row, operation, receipt, tool="google_gmail") if operation in COMPOSING else {}
+        return {**words, "request_id": request_id, "receipt": receipt, "job": job}
 
     @staticmethod
     def attachment(client, args):
@@ -421,7 +407,8 @@ class GmailOperations:
         except DomainError:
             raise DomainError("operation_unavailable", NO_WORKER) from None
 
-    def builder(self, op, ctx, args, options, uow):
+    def builder(self, op, ctx, args, options, uow, files=None):
+        """``files`` are the fixed copies an earlier proposal of this mail made; without them the files are copied now."""
         name, op = op, canonical(op)           # a plan keeps the name it is made under; its tool is what decides
         self.access(ctx, uow)
         if op in SENDING and ctx.principal_kind != "agent":
@@ -429,7 +416,6 @@ class GmailOperations:
         if args.get("reply_message_id") and args.get("forward_message_id"):
             raise DomainError("validation_error", "A compose action cannot be both a reply and a forward")
         check_addresses(args)
-        check_attachments(args.get("attachments"))
         if op in SENDING and ('\x00' in args['body'] or not args['body'].strip()
                               or not args['subject'].strip() or any(c in args['subject'] for c in '\r\n\x00')):
             raise DomainError('validation_error', 'Email requires a single-line subject and a nonempty body')
@@ -444,24 +430,36 @@ class GmailOperations:
             raise DomainError("operation_unavailable", "The connected Gmail account does not advertise the requested capability")
         if op in COMPOSING:
             check_sender(capabilities.get("identities") or [], args["identity_id"], args["from_address"])
+        source = forward_source(client, args['forward_message_id']) if op == 'google_gmail_forward' else None
+        if files is None:
+            files = []
+            if args.get("attachments"):
+                self.outbox.prune(uow, PROGRAM)
+                files = self.outbox.freeze(ctx, args["attachments"], uow)
+        elif files:
+            self.outbox.verify(files)
+        if op in COMPOSING:
+            quoted = source["body"]["content"] if source else ""
+            check_size(files, [item.get("size") for item in (source or {}).get("attachments", ())], args["body"] + quoted,
+                       assembled_limit=MAX_GMAIL_BYTES)
         builder = PlanBuilder(ctx, name, args, TITLES[op], namespace="global", affected_scope={"kind": "global"})
         label = PreviewResource("gmail_account", account_id, name)
         builder.resources.append(label)
         shown = {"account_id": account_id, **{key: value for key, value in args.items() if key not in {"attachments"} and (op in SENDING or key != "body")}}
         if "attachments" in args:
-            shown["attachments"] = [{key: item[key] for key in ("filename", "content_type", "sha256")} for item in args["attachments"]]
+            shown["attachments"] = files
         job = {"scope": "global", "account_id": account_id, "operation": job_operation(name), "arguments": args}
         warning = unconfirmed_send_fields(uow, PROGRAM, job) if op in SENDING else ()
         builder.previews.append(StructuredPreview(label, (*warning, *(FieldChange(key, None, value) for key, value in shown.items()))))
-        if op == 'google_gmail_forward':
-            source = forward_source(client, args['forward_message_id'])
+        if source is not None:
             job['source_digest'] = canonical_hash(source)
             sender = (source.get('from') or {}).get('emailAddress', {}).get('address', '')
             builder.effects.extend([
                 'Source body:\n' + f"From: {sender}\nSubject: {source.get('subject') or ''}\n\n" + source['body']['content'],
                 'Source attachments: ' + (', '.join(item.get('name', 'attachment') for item in source['attachments']) or 'None')])
         shown_lengths = (len(builder.resources), len(builder.previews), len(builder.effects))
-        prepare_job(builder, uow, PROGRAM, job, programs=self.programs, definition_extra={"gmail_operation": job_operation(name)})
+        prepare_job(builder, uow, PROGRAM, job, programs=self.programs,
+                    definition_extra={"gmail_operation": job_operation(name), **({"mail_files": files} if files else {})})
         if op in SENDING:
             # Keep the queued job in the frozen plan, without exposing its machinery as a second email preview.
             del builder.resources[shown_lengths[0]:], builder.previews[shown_lengths[1]:], builder.effects[shown_lengths[2]:]
@@ -474,8 +472,12 @@ class GmailOperations:
         builder = self.builder(op, ctx, args, options, uow)
         if canonical(op) in SENDING:
             client = self.client()
-            for fact in mail_facts(client, args, self.account_view(client, args.get("account_id"), uow), readable):
+            account = self.account_view(client, args.get("account_id"), uow)
+            for fact in mail_facts(client, args, account, readable):
                 builder.fact(*fact)
+            for label, text, at in repeat_facts(uow, client, account, args, program=PROGRAM, operations=sorted(SENDING),
+                                                replaces=getattr(options, "supersedes_signoff_id", None)):
+                builder.fact(label, text, at, answer=True)
         return builder.build()
 
     def validate_targets(self, ctx, plan, uow):
@@ -483,6 +485,7 @@ class GmailOperations:
         op = canonical(plan.operation_name)
         if op in SENDING:
             args = plain(plan.arguments)
+            refuse_inline(args)
             self.runtime.registry.bind_arguments(op, args)
             jobs = [c for c in plan.changes if c.resource.resource_type == 'jobs']
             if len(jobs) != 1:
@@ -497,14 +500,20 @@ class GmailOperations:
                 expected['source_digest'] = canonical_hash(forward_source(self.client(), args['forward_message_id']))
             if plain(jobs[0].values.get('arguments_json')) != expected:
                 raise DomainError('invalid_plan', 'Email job differs from the reviewed content')
+            if args.get('attachments'):
+                self.outbox.verify(job_files(plain(jobs[0].values), args))
 
     def revise(self, ctx, original, changes, uow):
         self.validate_targets(ctx, original, uow)
         args = {**plain(original.arguments), **changes}
         self.runtime.registry.bind_arguments(canonical(original.operation_name), args)
-        return self.builder(original.operation_name, ctx, args, None, uow).build()
+        job = next(change for change in original.changes if change.resource.resource_type == "jobs")
+        files = job_files(plain(job.values), args)
+        return self.builder(original.operation_name, ctx, args, None, uow, files=files).build()
 
     @staticmethod
     def apply(ctx, plan, uow):
         apply_records(ctx, plan, uow)
-        return {"job_id": next(change.resource.resource_id for change in plan.changes if change.resource.resource_type == "jobs")}
+        job_id = next(change.resource.resource_id for change in plan.changes if change.resource.resource_type == "jobs")
+        # A draft is not saved yet when this answers: google_gmail_receipt_get says when it is.
+        return {"job_id": job_id, **({"state": "queued"} if canonical(plan.operation_name) in COMPOSING else {})}

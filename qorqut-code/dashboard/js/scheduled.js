@@ -292,6 +292,12 @@ function scheduledLastProblem(item) {
   return outcome === 'abandoned' ? 'last run abandoned' : '';
 }
 
+// A linked Task: its title and id, and that it is closed.
+function scheduledTaskWords(task) {
+  const closed = ['done', 'cancelled', 'archived'].includes(task.status) ? `, ${task.status}` : '';
+  return task.title ? `${task.title} (${task.id}${closed})` : task.id;
+}
+
 // What one opened row says, as label and value pairs. Everything the row itself leaves out is here.
 function scheduledItemDetails(item, zoneName, now) {
   const words = scheduledWhenWords(item, zoneName);
@@ -305,6 +311,7 @@ function scheduledItemDetails(item, zoneName, now) {
     ['Last run', scheduledFormatLastWords(item, zoneName, now).replace(/^last (?=\S)/, '')],
     ['Status', status ? [item.status, item.status_reason].filter(Boolean).join(', ') : ''],
     ['For', (item.who || []).map(w => w?.name).filter(Boolean).join(', ')],
+    ['Tasks', (item.when_raw?.tasks || []).map(scheduledTaskWords).join(' · ')],
     ['Project', item.project?.name ? `${item.project.name}${item.project.archived ? ' (archived)' : ''}` : ''],
     ['Created by', item.created_by && item.created_by !== 'unknown' ? item.created_by : ''],
     ['Approved by', item.approved_by || ''],

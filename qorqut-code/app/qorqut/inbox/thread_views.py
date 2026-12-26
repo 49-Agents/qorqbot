@@ -125,6 +125,8 @@ def related(service, ctx, args, uow):
           UNION ALL SELECT 'signoff',s.id,s.review_project_id,l.created_at FROM signoff_source_links l
             JOIN signoffs s ON s.id=l.signoff_id
             WHERE l.source_type=:kind AND l.source_id=:id AND l.source_project_id IS :project
+          UNION ALL SELECT 'signoff',s.id,s.review_project_id,l.created_at FROM signoff_about_tasks l
+            JOIN signoffs s ON s.id=l.signoff_id WHERE :kind='task' AND l.task_id=:id
           UNION ALL SELECT from_type,from_id,project_id,created_at FROM relationships
             WHERE project_id IS :project AND to_type=:kind AND to_id=:id AND role='concerns'
           UNION ALL SELECT 'task',id,project_id,created_at FROM tasks

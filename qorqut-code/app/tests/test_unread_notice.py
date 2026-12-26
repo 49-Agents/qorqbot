@@ -38,7 +38,8 @@ class UnreadNoticeTests(unittest.TestCase):
 
         self.minutes = 0
         self.database = SimpleNamespace(read=work, transaction=work)
-        everything = SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows})
+        everything = SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows},
+                                     given=lambda *_: set(), urgent=lambda *_: set())
         self.engine = InboxNudges(self.database, everything, clock=self.clock)
 
     def clock(self):

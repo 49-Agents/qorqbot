@@ -139,7 +139,7 @@ time, who, its kind, an id in brackets and its text:
 - `owner_interrupt` to Ordubashy: one line.
 - Ordubashy's tool calls that change something, one line each, 200: a `tool_call` whose operation is in the catalog
   with an `effect_kind` other than `read`, so also what he writes to the context or a timeline, except names starting
-  with `inbox_`, `signoffs_` or `compaction_`, and `sessions_wait`, which only waits. `operations_batch` is opened from
+  with `inbox_`, `signoffs_` or `compaction_`, and `sessions_wait`, which only reads session updates. `operations_batch` is opened from
   its body, one line for each call inside it under the same rule: a call that did not run is left out, a failed or
   uncertain one is marked, and a card it raised is a `signoff_raised` entry. The batch's own line shows only when its
   body cannot be read.

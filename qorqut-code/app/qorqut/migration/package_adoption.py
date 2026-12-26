@@ -26,6 +26,8 @@ ownership, so a running service refuses them. ``apply`` does exactly what the ow
 5. give Ordubashy the plugins in ``ENSURED`` (the agent-control tools) when his profile has none, with an empty config;
 6. create the Watcher when the installation has no active holder of the ``watcher`` role (``qorqut.watcher.seed.ensure_watcher``,
    the function the fresh installation seeds it with);
+7. give Ordubashy the current assignment when the saved one is, word for word, the one an earlier release gave him. Any
+   other text is the owner's and is never rewritten; an assignment that names a removed tool is only named in the result.
 
 Every active agent is built at the start and at the end. One that cannot be built at the end refuses the step with its name
 and the reason, unless it could not be built at the start either, for the same reason and not because of its role. That one is
@@ -39,13 +41,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
+from qorqut_agentic.behavior.seeds import runtime_text
 from qorqut_operations.contracts import DomainError, InvocationOptions
 
-from qorqut.agents.roles import WATCHER_ROLE
+from qorqut.agents.roles import ORDUBASHY_ROLE, WATCHER_ROLE
 from qorqut.migration import role_adoption
+from qorqut.retired_operations import REMOVED
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.watcher.seed import ensure_watcher, holder
 
@@ -54,6 +59,23 @@ from qorqut.watcher.seed import ensure_watcher, holder
 ENSURED = {}
 # Capabilities that were retired (``agents.models.RETIRED_GLOBAL_CAPABILITIES``) and that this release takes out of stored profiles.
 DROPPED_CAPABILITIES = ("manage_delegated_assignments",)
+# Every assignment an earlier release gave Ordubashy (``initial-ordubashy-assignment``), word for word. A change of that
+# text adds the one it replaces here.
+_MANAGE = "Manage operational records, useful context, attention and secretary work directly. "
+_ON_A_BRIEF = " Delegate only to a permanent worker the owner selects on that brief, within the approved handover."
+EARLIER_ASSIGNMENTS = frozenset({
+    "Coordinate the owner's work across projects and register workers when asked.",
+    "Coordinate the owner's work, maintain operational records and useful context, and delegate independent execution to "
+    "permanent agents. Create more workers when useful for parallel work.",
+    "Coordinate the owner's work, maintain operational records and useful context, and send other work to the owner as a "
+    "brief and delegate it to a permanent agent only when the owner authorizes the assignment.",
+    "Manage records, attention and secretary work directly. Brief the owner on the Task for other new work. Delegate only "
+    "to a worker the owner selects on that brief, within the approved handover.",
+    _MANAGE + "Brief the owner on the Task for other new work." + _ON_A_BRIEF,
+    _MANAGE + "Prefer existing permanent workers for read-only questions. Run independent questions in parallel. Workers can "
+    "also handle established routines. Submit new deliverables as owner briefs.",
+    _MANAGE + "Use sessions for new work that needs an agent. Keep existing permanent workers' work current until retirement.",
+})
 
 
 def _key(version):
@@ -101,7 +123,16 @@ def profile_changes(profile, refs):
             changes["scope"] = {**scope, "global_capabilities": [name for name in scope["global_capabilities"]
                                                                   if name not in DROPPED_CAPABILITIES]}
             notes.extend(f"capability {name} removed" for name in held)
+    if role["id"] == ORDUBASHY_ROLE and profile.get("assignment_brief", "").strip() in EARLIER_ASSIGNMENTS:
+        changes["assignment_brief"] = runtime_text("initial-ordubashy-assignment").strip()
+        notes.append("assignment of an earlier release replaced with the current one")
     return changes, notes
+
+
+def removed_tools(assignment, registry):
+    """The removed tools an assignment names. One that an installed extension provides again is an ordinary tool."""
+    known = getattr(registry, "known", None)
+    return sorted(name for name in set(re.findall(r"\w+", assignment)) & REMOVED if not (callable(known) and known(name)))
 
 
 def watcher_step(connection, refs):
@@ -114,7 +145,8 @@ def watcher_step(connection, refs):
 
 def plan(runtime, workspace, paths):
     """Read-only: what ``apply`` would do. Returns ``{"packages": [...], "profiles": [...], "conflicts": [...], "carried"?,
-    "watcher"?}``; ``carried`` are the release's roles with an owner's changes."""
+    "watcher"?, "assignments"?}``; ``carried`` are the release's roles with an owner's changes, ``assignments`` one line for
+    each agent whose assignment names a removed tool."""
     from qorqut.catalog.packages import load_package
     from qorqut.catalog.sources import load_sources
     from qorqut.management.identity import configured_ordubashy
@@ -146,7 +178,7 @@ def plan(runtime, workspace, paths):
         # a project keeps its restrictions.
         first = uow.connection.execute("SELECT 1 FROM projects LIMIT 1").fetchone() is None
         configured = configured_ordubashy(uow) if first else None
-        profiles = []
+        profiles, assignments = [], []
         for row, stored in agents:
             carried = roles.target(stored["role"])
             if carried is None:
@@ -164,6 +196,10 @@ def plan(runtime, workspace, paths):
                 changes["scope"] = {**scope, "global_capabilities": [*scope.get("global_capabilities", ()),
                                                                      "coordinate_projects"]}
                 notes.append("capability coordinate_projects granted")
+            gone = removed_tools(changes.get("assignment_brief") or stored.get("assignment_brief", ""), runtime.registry)
+            if gone:
+                assignments.append(f"agent {row['name']}: the assignment names {', '.join(gone)}, which no longer exists; "
+                                   "it stays as written")
             if changes:
                 profiles.append({"agent_id": row["agent_id"], "name": row["name"], "revision": row["revision"],
                                  "changes": changes, "summary": notes})
@@ -173,6 +209,8 @@ def plan(runtime, workspace, paths):
         result["carried"] = roles.carries
     if watcher is not None:
         result["watcher"] = watcher
+    if assignments:
+        result["assignments"] = assignments
     return result
 
 

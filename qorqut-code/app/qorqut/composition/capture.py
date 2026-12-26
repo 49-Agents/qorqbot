@@ -25,6 +25,7 @@ def _crm(table: str):
 CAPTURED = {
     "signoff_source_links": (("id", "source_type", "source_id", "source_project_id", "signoff_id"), ("insert", "update", "delete")),
     "signoff_report_tasks": (("signoff_id", "task_id", "task_project_id"), ("insert", "update", "delete")),
+    "signoff_about_tasks": (("id", "signoff_id", "task_id"), ("insert", "update", "delete")),
     "timeline_entries": (("project_id", "item_type", "item_id"), ("insert", "update")),
     "timeline_questions": (("project_id", "item_type", "item_id"), ("insert", "update")),
     "tasks": (("project_id", "id"), ("insert", "update", "delete")),

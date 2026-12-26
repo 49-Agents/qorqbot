@@ -136,7 +136,8 @@ class _Reads:
             return None
         if self.link_task is not None:
             try:
-                return _task_view(self.link_task(self.app, self.ctx, task_id, self.uow).read(self.uow))
+                return _task_view(self.link_task(self.app, self.ctx, task_id, self.uow,
+                                                 submission_id=self.input and self.input.source_id).read(self.uow))
             except DomainError:  # any refusal to link or read leaves the item unproven
                 return None
         return self.task_in(self.scope, task_id)
@@ -341,6 +342,38 @@ def _named(identity, prefix):
     return rest if head == prefix and rest else None
 
 
+def _written_at(reads, reply_id) -> str | None:
+    """When ``reply_id``, a reply the owner can see, was written: a Chat reply of Ordubashy as ``reply:<id>``, or an answer
+    ``_unanswered`` takes. ``None`` for anything else."""
+    reply = _named(reply_id, "reply")
+    if reply is not None and reads.reads_owner_conversations():
+        row = reads.connection.execute("SELECT completed_at FROM native_replies WHERE agent_id=? AND id=?",
+                                       (configured_ordubashy(reads.uow), reply)).fetchone()
+        if row is not None:
+            return row[0]
+    if _unanswered(reads, reply_id):
+        return None
+    row = reads.connection.execute(" UNION ALL ".join(
+        f"SELECT created_at FROM {table} WHERE id=:id" for table in ("owner_conversation_messages", "thread_messages",
+        "signoff_notes", "signoffs", "focus_notes")), {"id": reply_id.removeprefix("thread:")}).fetchone()
+    return row and row[0]
+
+
+def _proof_time(reads, evidence) -> str | None:
+    """When the proof of a result was recorded."""
+    identity = evidence["id"]
+    if evidence["kind"] == "receipt":
+        found = resolve_receipt_id(reads.connection, reads.app.registry, identity)
+        return found and found.saved_at
+    if evidence["kind"] == "action":
+        action = reads.action(identity)
+        return action and action["created_at"]
+    outcome = evidence["kind"] == "outcome" and reads.outcome(identity)
+    row = outcome and reads.connection.execute("SELECT created_at FROM task_outcome_evidence WHERE id=?",
+                                               (outcome["evidence_id"],)).fetchone()
+    return row and row[0] or None
+
+
 # ----- what a request is about ---------------------------------------------------------------------------------------
 
 
@@ -422,10 +455,11 @@ def _subject(reads, task_id) -> _Subject:
 
 
 def _card_tasks(connection, card):
-    """The Tasks a card waits for or reports on."""
+    """The Tasks a card waits for, is about or reports on."""
     return {task for task, in connection.execute(
         "SELECT source_id FROM signoff_source_links WHERE signoff_id=? AND source_type='task' "
-        "UNION SELECT task_id FROM signoff_report_tasks WHERE signoff_id=?", (card, card))}
+        "UNION SELECT task_id FROM signoff_report_tasks WHERE signoff_id=? "
+        "UNION SELECT task_id FROM signoff_about_tasks WHERE signoff_id=?", (card, card, card))}
 
 
 def _card_belongs(reads, subject, card):
@@ -650,6 +684,15 @@ class ClauseRules:
 
     def __init__(self, service, ctx, record, uow, *, link_task=None):
         self.reads = _Reads(service, ctx, uow, _adapt(record, uow), link_task)
+
+    def told(self, reply_id, evidence=None) -> str | None:
+        """Why ``reply_id`` did not tell the owner of a result or blocker, or ``None`` when it did: a reply he can see,
+        written after the proof of the result, or after his message when there is none."""
+        written = _written_at(self.reads, reply_id)
+        if written is None:
+            return "reply_id names no reply the owner can see"
+        since = evidence and _proof_time(self.reads, evidence) or self.reads.input.input_at
+        return "reply_id was written before what it tells of" if _older(written, since) else None
 
     def waits_on(self, item) -> bool:
         """Whether ``item.ref`` alone is a valid thing to wait on: the rule for an agent that links no Task."""

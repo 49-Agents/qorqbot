@@ -3,6 +3,7 @@
 Every agent runs as a managed session, so a message that cannot be delivered now speaks of its session, never of a terminal. The worker is exercised with stand-in bridge and store objects; nothing here reaches Telegram or an agent.
 """
 from types import SimpleNamespace as NS
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
 from qorqut.native_chat.contracts import InputResult, RESULT_DEFERRED, RESULT_REJECTED, STATE_SUBMITTED, STATE_UNCERTAIN
-from qorqut_telegram import owner_input
+from qorqut_telegram import evidence_source, owner_input
 from qorqut_telegram.owner_input import DEFERRALS, NOTICE_REASONS, OwnerInputs
 
 
@@ -68,6 +69,20 @@ class ManagedOwnerInputTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 outcome = OwnerInputs._outcome(InputResult(state=RESULT_DEFERRED, reason=reason))
                 self.assertEqual((outcome.status, outcome.reason), ("deferred", reason))
+
+    def test_the_notices_wait_behind_an_input_still_being_tried_and_behind_no_other(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE telegram_owner_inputs(agent_id,state,deferral_reason,next_attempt_at,updated_at)")
+        rows = {"tried": ("queued", "session_starting", "2026-01-01T00:00:05Z", "2026-01-01T00:00:00Z"),
+                "being typed": ("submitting", None, None, "2026-01-01T00:00:00Z"),
+                "broken": ("queued", "internal_error", "2026-01-01T00:00:05Z", "2026-01-01T00:00:00Z"),
+                "left": ("queued", "composer_busy", "2025-12-31T00:00:00Z", "2025-12-31T00:00:00Z"),
+                "typed": ("submitted", None, None, "2026-01-01T00:00:00Z")}
+        for agent, row in rows.items():
+            conn.execute("INSERT INTO telegram_owner_inputs VALUES (?,?,?,?,?)", (agent, *row))
+        waiting = [agent for agent in rows if evidence_source.queued(NS(connection=conn), agent, "2025-12-31T23:59:00Z")]
+        self.assertEqual(waiting, ["tried", "being typed"])
 
     def test_a_submitted_input_is_submitted_and_keeps_its_receipt(self):
         receipt = {"adapter": "managed", "client": "claude", "transport": "managed", "message_uuid": "u1", "queued": True}

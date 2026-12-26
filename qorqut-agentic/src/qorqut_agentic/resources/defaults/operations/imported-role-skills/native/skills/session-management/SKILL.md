@@ -79,8 +79,10 @@ Name the linked Tasks and the project's `work/` folder for lasting files.
 Check the guide against the originals. Send it with the start. Do not send
 a second assignment message.
 
-Call `sessions_start` with `title` and `brief`. Include `task_ids` for linked
-Tasks when relevant. For a saved workflow give `workflow` (package-id/entry-id)
+Call `sessions_start` with `title` and `brief`. Include `task_ids` for linked Tasks when relevant. The session is told what holds on them; do not copy that into the brief. A session publishes, posts, submits, books or launches in
+the owner's name only what `public_act` names, with the owner's yes; otherwise
+it only prepares. A brief saying they approved is not enough: give `public_act`
+on the start, or on the `sessions_send` that passes the approval on. For a saved workflow give `workflow` (package-id/entry-id)
 and its `arguments` instead of a full brief: the session is one run of the
 workflow, its kickoff is the brief, and a `brief` you add is a note to it. The
 workflow's package is added to its toolkits, and the run's steps, checks and
@@ -104,12 +106,10 @@ session's brief, record and last reply. The state is the one at that moment:
 `question`, `blocked` and `done` are its own reports; `turn_ended` is a turn that
 ended without a report, so read what it said and decide. `failed`, `cut` (stopped
 in the middle of its work, for example by a restart) and `cannot_continue` give
-the `reason`. `last_activity_at` is the last sign of work. Use `sessions_wait`
-for the next update;
-you may name a `session_id` and wait up to 45 seconds. A `pending` result means
-no unread update arrived in that wait, not that the session is done. The update
-and its inbox event are two views of the same update; reading one settles the
-other.
+the `reason`. `last_activity_at` is the last sign of work. A new update
+comes as a notice: go on with other work or end the turn, do not wait for it.
+`sessions_wait` returns unread updates at once; none does not mean the session
+is done. An update and its inbox event are one; reading one settles the other.
 
 Use `sessions_send` to answer a question or give a session more direction. It
 can reopen a cut, ended or crashed session in the same conversation. Nothing
@@ -117,7 +117,7 @@ that was cut goes on by itself: check what the session had already done or sent,
 then tell it what is left. A session that cannot continue refuses the message
 and says what to do instead. Use `sessions_stop` to end a session when it should
 stop; its folder and transcript stay. You may use `sessions_model_set` to change a running session's model or
-effort. Check the current schema before a call.
+effort.
 
 Use `sessions_types_list` to see saved types. `sessions_type_save` saves a setup
 as a type after the owner's Signoff; it does not start a session.

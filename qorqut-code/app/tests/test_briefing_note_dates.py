@@ -1,9 +1,8 @@
-"""notes_list pages by the note's own date; the briefing's notes section follows the same order before its cap.
+"""notes_list pages by the note's own date.
 
 A note's recency is its note date (front matter ``date``), not the time it was created, registered or edited: the
 backfill registers old notes late, and a late edit of an old note must not displace a note with a newer date of its
-own. ``notes_list`` selects its page by that key, and the briefing sorts the page by the same key before it shows the
-few newest, so a cap applied earlier cannot hide the December notes the backfill brings in."""
+own."""
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import hashlib
@@ -13,7 +12,6 @@ import unittest
 
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
-from qorqut.domains.project_briefing import ProjectBriefing, _Briefing
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import InvocationContext, Principal, PolicyDecision, new_id
@@ -53,7 +51,6 @@ class NoteDatesFixture(unittest.TestCase):
             document_root=lambda project, path: cls.root)
         cls.sources = DocumentSources(cls.store, SourceLibrary(cls.store))
         cls.sources.register(cls.registry, cls.app)
-        ProjectBriefing(cls.app).register(cls.registry)
         cls.notes = {'alpha': [], 'beta': []}
         with cls.database.transaction() as uow:
             uow.repository('principals').insert({'id': cls.owner_id, 'kind': 'human', 'display_name': 'Owner'})
@@ -105,10 +102,6 @@ class NoteDatesFixture(unittest.TestCase):
         with self.database.read() as uow:
             return self.sources.read('notes_list', self.context(project_id), args, uow)
 
-    def briefing_notes(self, project_id):
-        with self.database.read() as uow:
-            return _Briefing(self.app, self.context(project_id), uow, datetime(2026, 12, 11, tzinfo=UTC)).notes()
-
 
 class NoteListOrderTests(NoteDatesFixture):
     def test_sixty_notes_newest_by_date_created_last_fill_the_page_in_date_order(self):
@@ -134,21 +127,6 @@ class NoteListOrderTests(NoteDatesFixture):
         self.assertNotIn(oldest, selected, 'the oldest-dated note is the one the cap drops')
         expected = sorted(self.notes['beta'], key=lambda note: (note['date'], note['id']), reverse=True)[:50]
         self.assertEqual([row['id'] for row in page['items']], [note['id'] for note in expected])
-
-
-class BriefingNotesTests(NoteDatesFixture):
-    def test_the_briefing_lists_the_newest_notes_by_date(self):
-        section = self.briefing_notes(self.alpha)
-        expected = sorted(self.notes['alpha'], key=lambda note: (note['date'], note['id']), reverse=True)[:4]
-        self.assertEqual([item['title'] for item in section['items']], [note['title'] for note in expected])
-
-    def test_a_late_edit_of_an_old_note_does_not_hide_the_december_notes(self):
-        """The beta notes edited last are the old ones: the section still shows the newest dates, not the newest edits."""
-        section = self.briefing_notes(self.beta)
-        expected = sorted(self.notes['beta'], key=lambda note: (note['date'], note['id']), reverse=True)[:4]
-        self.assertEqual([item['title'] for item in section['items']],
-                         ['December 10', 'December 9', 'December 8', 'December 7'])
-        self.assertEqual([item['title'] for item in section['items']], [note['title'] for note in expected])
 
 
 if __name__ == '__main__':

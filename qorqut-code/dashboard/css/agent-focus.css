@@ -287,6 +287,17 @@
 .focus-queue-row .attention-signoff svg{width:15px;height:15px}
 .focus-queue-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:var(--text-xs);letter-spacing:0}
+/* What a row's Approve would do, in two lines inside the row's height: the name with the files beside it, then copies, send time and
+   how the text begins. The name and age keep at least the Approve button's width, so the button does not lie on those lines. */
+.focus-queue-text{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+.focus-queue-head,.focus-queue-line{display:flex;gap:8px;min-width:0;white-space:nowrap}
+.focus-queue-head .focus-queue-title{flex:none;max-width:100%}
+.focus-queue-head .focus-queue-title:not(:only-child){max-width:60%}
+.focus-queue-line{color:var(--fg-2);font-size:var(--text-xs);line-height:1.35;letter-spacing:0}
+.focus-queue-files,.focus-queue-said{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.focus-queue-marks{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;color:var(--fg)}
+.focus-queue-marks:only-child{max-width:100%}
+.focus-queue-text~.focus-queue-meta{min-width:72px;text-align:right}
 /* A message, email, session start or session schedule row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
 .focus-queue-meta,.focus-queue-dot{transition:opacity .18s ease}
 .focus-queue-item{position:relative;min-width:0}
@@ -305,6 +316,7 @@
   .agfocus .focus-queue-list .focus-queue-row{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:3px 12px;padding:9px 12px}
   .focus-queue-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
   .focus-queue-meta{grid-column:2;grid-row:2;max-width:none}
+  .focus-queue-text~.focus-queue-meta{min-width:0;text-align:left}
   .agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:static;flex:none;height:36px;transform:none;opacity:1;pointer-events:auto}
   .agfocus .focus-queue-list .focus-queue-item .focus-queue-answer{display:none}
   .focus-queue-item .focus-queue-meta,.focus-queue-item .focus-queue-dot{opacity:1!important}

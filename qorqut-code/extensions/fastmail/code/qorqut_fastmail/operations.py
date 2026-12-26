@@ -15,11 +15,13 @@ from __future__ import annotations
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import base64
-import binascii
-import hashlib
+from functools import cached_property
 import json
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
+from qorqut.outbound_files.mail import (Outbox, attachments_schema, check_size, complete_attachment_sources, job_files,
+                                        refuse_inline)
+from qorqut.signoffs.mail_state import mail_job, mail_result, repeat_facts
 from qorqut.signoffs.recipients import mail_facts
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records, prepare_job, schema
@@ -30,7 +32,6 @@ from .readable import FORMATS, readable
 
 CAPABILITY = "manage_fastmail"
 PROGRAM = "fastmail.account_mutation"
-MAX_INLINE_ATTACHMENT_BASE64 = 1 * 1024 * 1024          # below the 2 MiB MCP request ceiling; no separate upload protocol
 MAX_RESULT_BYTES = 12 * 1024 * 1024
 MAX_ATTACHMENT_CHUNK = 5 * 1024 * 1024
 
@@ -41,12 +42,6 @@ _KEYWORDS = {"type": "array", "maxItems": 20, "uniqueItems": True,
              "items": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": r"^\$?[A-Za-z0-9_-]+$"}}
 _ADDRESS = {"type": "string", "minLength": 3, "maxLength": 254, "pattern": r"^[A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9.-]+$"}
 _EXPECTED = {"expected_state": {"type": "string", "minLength": 1, "maxLength": 200}}
-_ATTACHMENT = schema({
-    "filename": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": r"^[^/\\\x00\r\n]+$"},
-    "content_base64": {"type": "string", "maxLength": MAX_INLINE_ATTACHMENT_BASE64},
-    "content_type": {"type": "string", "minLength": 3, "maxLength": 150,
-                     "pattern": r"^[A-Za-z0-9!#$&^_.+\-]+/[A-Za-z0-9!#$&^_.+\-]+$"},
-    "sha256": {"type": "string", "pattern": r"^[a-f0-9]{64}$"}}, ("filename", "content_base64", "content_type", "sha256"))
 _COMPOSE_FIELDS = {
     "account_id": _ACCOUNT,
     "identity_id": {**_REF, "description": instruction_text('operations-an-identity-id-from-fastmail-identities-list-its')},
@@ -56,8 +51,7 @@ _COMPOSE_FIELDS = {
     "bcc": {"type": "array", "maxItems": 50, "items": _ADDRESS},
     "subject": {"type": "string", "minLength": 1, "maxLength": 998},
     "body": {"type": "string", "minLength": 1, "maxLength": 50_000},
-    "attachments": {"type": "array", "maxItems": 10, "items": _ATTACHMENT,
-                    "description": instruction_text('operations-inline-attachment-data-is-limited-to-1-mib')}}
+    "attachments": attachments_schema("At most 20 MiB together, forwarded files included.")}
 _COMPOSE_REQUIRED = ("account_id", "identity_id", "from_address", "to", "subject", "body")
 _VACATION = schema({"id": _REF, "isEnabled": {"type": "boolean"}, "fromDate": TEXT, "toDate": TEXT,
                     "subject": {"type": "string", "maxLength": 998}, "textBody": {"type": "string", "maxLength": 50_000}})
@@ -89,7 +83,8 @@ READS = {
                                        ("attachment_id", "message_id")),
                                 instruction_text('operations-read-one-attachment-range-at-most-5-mib')),
     "fastmail_receipt_get": (schema({"request_id": _REF}, ("request_id",)),
-                             instruction_text('operations-look-up-a-mutation-by-its-request-id')),
+                             instruction_text('operations-look-up-a-mutation-by-its-request-id')
+                             + " For a mail, `mail` says: draft saved, queued, sent (sent_id), failed, cancelled or not known."),
 }
 MUTATIONS = {
     "fastmail_message_update": (schema({
@@ -142,13 +137,13 @@ def catalog_entries() -> tuple[CatalogEntry, ...]:
               for name in MUTATIONS))
 
 
-def native_payload(operation: str, payload: dict) -> dict:
-    """The typed engine action fields: the tool names inline attachment data ``content_base64``, the engine ``data_base64``."""
+def native_payload(payload: dict, attachments=()) -> dict:
+    """The typed engine action fields. The tool names each attached file by its source; ``attachments`` are those files'
+    fixed copies as the engine takes them."""
     result = dict(payload)
     result.pop("account_id", None)
-    if "attachments" in result:
-        result["attachments"] = [{**{key: value for key, value in item.items() if key != "content_base64"},
-                                  "data_base64": item["content_base64"]} for item in result["attachments"]]
+    if result.get("attachments"):
+        result["attachments"] = list(attachments)
     return result
 
 
@@ -203,26 +198,16 @@ def check_sender(identities, identity_id: str, from_address: str) -> dict:
     return identity
 
 
-def check_attachments(attachments) -> None:
-    total = 0
-    for item in attachments or ():
-        total += len(item["content_base64"])
-        try:
-            content = base64.b64decode(item["content_base64"], validate=True)
-        except (binascii.Error, ValueError):
-            raise DomainError("validation_error", f"Attachment {item['filename']} is not valid base64") from None
-        if hashlib.sha256(content).hexdigest() != item["sha256"]:
-            raise DomainError("validation_error", f"Attachment {item['filename']} does not match its sha256")
-    if total > MAX_INLINE_ATTACHMENT_BASE64:
-        raise DomainError("validation_error", "Combined inline attachment data exceeds the 1 MiB base64 limit")
-
-
 class FastmailOperations:
     """Registers the descriptors on the open registry and serves their handlers through the lazily built engine client."""
 
     def __init__(self, runtime, provider):
         self.runtime, self.provider = runtime, provider
         self.programs = runtime.programs
+
+    @cached_property
+    def outbox(self):
+        return Outbox.of(self.runtime, "fastmail")
 
     # -- access ----------------------------------------------------------------------------------------------------
     def access(self, ctx, uow):
@@ -274,6 +259,7 @@ class FastmailOperations:
                 resolve_namespace=lambda c, a: "global", global_capability=CAPABILITY, default_mode="signoff" if name in SENDING else "allow",
                 editable_fields=("subject", "body") if name in SENDING else (),
                 revise=self.revise if name in SENDING else None, sends=name in SENDING,
+                complete_references=complete_attachment_sources if name in COMPOSING else None,
                 description=text + instruction_text('operations-queues-one-named-job-for-the-engine-read')
                             + (instruction_text('operations-sending-requires-owner-approval-of-the-exact-recipients')
                              if name in SENDING else instruction_text('operations-this-mutation-does-not-send-email')),
@@ -346,7 +332,9 @@ class FastmailOperations:
             receipt = None          # the engine cannot be asked now; the job's own state is still worth reporting
         if receipt is None and job is None:
             raise DomainError("not_found", "The engine has no receipt for this request id")
-        return {"request_id": request_id, "receipt": receipt, "job": job}
+        operation = (job or {}).get("operation")
+        words = mail_result(mail_job(uow, PROGRAM, request_id), operation, receipt, tool="fastmail") if operation in COMPOSING else {}
+        return {**words, "request_id": request_id, "receipt": receipt, "job": job}
 
     @staticmethod
     def attachment(client, args):
@@ -365,13 +353,13 @@ class FastmailOperations:
                 "next_offset": offset + len(chunk["content"]), "content_base64": base64.b64encode(chunk["content"]).decode()}
 
     # -- mutations -------------------------------------------------------------------------------------------------
-    def builder(self, op, ctx, args, options, uow):
+    def builder(self, op, ctx, args, options, uow, files=None):
+        """``files`` are the fixed copies an earlier proposal of this mail made; without them the files are copied now."""
         self.access(ctx, uow)
         if op in SENDING and ctx.principal_kind != "agent":
             raise DomainError("forbidden", "Ask an authorized agent to propose the email, then approve its Signoff")
         if args.get("reply_message_id") and args.get("forward_message_id"):
             raise DomainError("validation_error", "A compose action cannot be both a reply and a forward")
-        check_attachments(args.get("attachments"))
         if op in SENDING and ('\x00' in args['body'] or not args['body'].strip()
                 or not args['subject'].strip() or any(c in args['subject'] for c in '\r\n\x00')):
             raise DomainError('validation_error', 'Email requires a single-line subject and a nonempty body')
@@ -384,24 +372,34 @@ class FastmailOperations:
         if op in COMPOSING:
             check_sender(capabilities.get("identities") or [], args["identity_id"], args["from_address"])
         title = {'fastmail_send': 'Send email', 'fastmail_reply': 'Reply by email', 'fastmail_forward': 'Forward email'}.get(op, op.replace('_', ' ').title())
+        source = forward_source(client, args['forward_message_id']) if op == 'fastmail_forward' else None
+        if files is None:
+            files = []
+            if args.get("attachments"):
+                self.outbox.prune(uow, PROGRAM)
+                files = self.outbox.freeze(ctx, args["attachments"], uow)
+        elif files:
+            self.outbox.verify(files)
+        if op in COMPOSING:
+            check_size(files, [item.get("size") for item in (source or {}).get("attachments", ())], args["body"])
         builder = PlanBuilder(ctx, op, args, title, namespace="global", affected_scope={"kind": "global"})
         label = PreviewResource("fastmail_account", args["account_id"], op)
         builder.resources.append(label)
         shown = {key: value for key, value in plain(args).items() if key not in {"attachments", "vacation", "masked_email"} and (op in SENDING or key != "body")}
         if "attachments" in args:
-            shown["attachments"] = [{key: item[key] for key in ("filename", "content_type", "sha256")} for item in args["attachments"]]
+            shown["attachments"] = files
         job = {"scope": "global", "account_id": args["account_id"], "operation": op, "arguments": plain(args)}
         warning = unconfirmed_send_fields(uow, PROGRAM, job, account=client.engine_account) if op in SENDING else ()
         builder.previews.append(StructuredPreview(label, (*warning, *(FieldChange(key, None, value) for key, value in shown.items()))))
-        if op == 'fastmail_forward':
-            source = forward_source(client, args['forward_message_id'])
+        if source is not None:
             job['source_digest'] = canonical_hash(source)
             sender = (source.get('from') or {}).get('emailAddress', {}).get('address', '')
             builder.effects.extend([
                 'Source body:\n' + f"From: {sender}\nSubject: {source.get('subject') or ''}\n\n" + source['body']['content'],
                 'Source attachments: ' + (', '.join(item.get('name', 'attachment') for item in source['attachments']) or 'None')])
         shown_lengths = (len(builder.resources), len(builder.previews), len(builder.effects))
-        prepare_job(builder, uow, PROGRAM, job, programs=self.programs, definition_extra={"fastmail_operation": op})
+        prepare_job(builder, uow, PROGRAM, job, programs=self.programs,
+                    definition_extra={"fastmail_operation": op, **({"mail_files": files} if files else {})})
         if op in SENDING:
             # Keep the queued job in the frozen plan, without exposing its machinery as a second email preview.
             del builder.resources[shown_lengths[0]:], builder.previews[shown_lengths[1]:], builder.effects[shown_lengths[2]:]
@@ -414,14 +412,19 @@ class FastmailOperations:
         builder = self.builder(op, ctx, args, options, uow)
         if op in SENDING:
             client = self.client()
-            for fact in mail_facts(client, args, self.account_view(client, args["account_id"], uow), readable):
+            account = self.account_view(client, args["account_id"], uow)
+            for fact in mail_facts(client, args, account, readable):
                 builder.fact(*fact)
+            for label, text, at in repeat_facts(uow, client, account, args, program=PROGRAM, operations=sorted(SENDING),
+                                                replaces=getattr(options, "supersedes_signoff_id", None)):
+                builder.fact(label, text, at, answer=True)
         return builder.build()
 
     def validate_targets(self, ctx, plan, uow):
         self.access(ctx, uow)
         if plan.operation_name in SENDING:
             args = plain(plan.arguments)
+            refuse_inline(args)
             self.runtime.registry.bind_arguments(plan.operation_name, args)
             capabilities = self.account_view(self.client(), args['account_id'], uow)
             check_sender(capabilities.get('identities') or [], args['identity_id'], args['from_address'])
@@ -431,14 +434,20 @@ class FastmailOperations:
                 expected['source_digest'] = canonical_hash(forward_source(self.client(), args['forward_message_id']))
             if len(jobs) != 1 or plain(jobs[0].values.get('arguments_json')) != expected:
                 raise DomainError('invalid_plan', 'Email job differs from the reviewed content')
+            if args.get('attachments'):
+                self.outbox.verify(job_files(plain(jobs[0].values), args))
 
     def revise(self, ctx, original, changes, uow):
         self.validate_targets(ctx, original, uow)
         args = {**plain(original.arguments), **changes}
         self.runtime.registry.bind_arguments(original.operation_name, args)
-        return self.builder(original.operation_name, ctx, args, None, uow).build()
+        job = next(change for change in original.changes if change.resource.resource_type == "jobs")
+        files = job_files(plain(job.values), args)
+        return self.builder(original.operation_name, ctx, args, None, uow, files=files).build()
 
     @staticmethod
     def apply(ctx, plan, uow):
         apply_records(ctx, plan, uow)
-        return {"job_id": next(change.resource.resource_id for change in plan.changes if change.resource.resource_type == "jobs")}
+        job_id = next(change.resource.resource_id for change in plan.changes if change.resource.resource_type == "jobs")
+        # A draft is not saved yet when this answers: fastmail_receipt_get says when it is.
+        return {"job_id": job_id, **({"state": "queued"} if plan.operation_name in COMPOSING else {})}

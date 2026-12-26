@@ -952,6 +952,19 @@ class LifecycleTest(ManagedTestCase):
         self.assertFalse(layout.lock_held(self.state / layout.LOCK_FILE))
         self.assertTrue(FakeSession.last._child.poll() is not None)
 
+    def test_background_work_keeps_a_quiet_session_open_until_its_own_limit(self):
+        with mock.patch.object(host_module, "BACKGROUND_IDLE_SECONDS", 2.0):
+            running = InProcessHost(self, idle_seconds=0.4)
+            client = running.ready()
+            client.send("start it", new_uuid())
+            wait_for(lambda: client.status()["last_turn_status"], message="the turn")
+            FakeSession.last._emit("background_tasks", count=1)
+            wait_for(lambda: client.status()["background"], message="background work")
+            time.sleep(1.0)                                                 # well past the ordinary idle close
+            self.assertEqual(client.status()["phase"], "idle")
+            self.assertEqual(running.join(), layout.EXIT_STOPPED)           # a server left running does not stay for ever
+        self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "idle")
+
     def test_a_running_turn_or_a_pending_request_is_never_idle(self):
         running = InProcessHost(self, idle_seconds=0.4)
         client = running.ready()

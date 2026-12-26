@@ -1,6 +1,6 @@
 schema_version: 1
 id: session
-version: 1.0.6
+version: 1.0.7
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/session/BRIEF.md

@@ -52,8 +52,11 @@ class HandoffBoundsTests(unittest.TestCase):
         (directory / 'reg.json').write_text(json.dumps({'registration_id': 'reg', 'session_id': session, 'owner': owner,
             'runtime': 'codex', 'generation': 1, 'desired_state': 'running', 'registration_path': str(self.path)}))
 
-    def episode(self, session, owner):
-        return recovery.record(self.registration, session, 'codex', 'bootstrap_pending', owner=owner)
+    def episode(self, session, owner, *, told=True):
+        episode = recovery.record(self.registration, session, 'codex', 'bootstrap_pending', owner=owner)
+        if told:
+            recovery.mark_told(self.registration, session)
+        return episode
 
     # Bounded scan
 
@@ -84,6 +87,9 @@ class HandoffBoundsTests(unittest.TestCase):
             supervisor.reconcile_followups()
             supervisor.reconcile_followups()  # no episode yet: looked at again
             self.assertEqual(reads.count(current), 2)
+            self.episode('current', LIVE, told=False)
+            supervisor.reconcile_followups()  # the session was never shown this failure: no wake for it
+            self.assertNotIn('wake_queued', original(current))
             self.episode('current', LIVE)
             supervisor.reconcile_followups()  # queues the wake and records it in the slot
             self.assertTrue(original(current)['wake_queued'])

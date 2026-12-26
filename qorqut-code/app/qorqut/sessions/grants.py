@@ -16,7 +16,7 @@ import re
 from qorqut_operations.contracts import DomainError
 
 # Tools of the session role itself; the manager holds none of them, and they are not compared.
-OWN_OPERATIONS = frozenset({'session_report'})
+OWN_OPERATIONS = frozenset({'session_report', 'public_act_check'})
 MODE_RANK = {'deny': 0, 'signoff': 1, 'allow': 2}
 RANK_MODE = {0: 'deny', 1: 'signoff'}
 # Capabilities of the manager that a session never receives (as a worker never does).

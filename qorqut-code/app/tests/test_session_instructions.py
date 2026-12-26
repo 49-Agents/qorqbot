@@ -30,7 +30,7 @@ class SessionPackageTest(unittest.TestCase):
         self.assertEqual(policy.get("browser_turn"), "allow")
         self.assertFalse(any(name.startswith(("signoffs_", "todo_", "reminders_", "schedules_message_", "attention_"))
                              or name == "tasks_complete" for name in policy))
-        self.assertEqual((session["id"], session["version"]), ("session", "1.0.6"))
+        self.assertEqual((session["id"], session["version"]), ("session", "1.0.7"))
         self.assertNotIn("reminders", {skill["id"] for skill in session["skills"]})
         for skill in session["skills"]:
             self.assertTrue((ROOT / skill["path"]).is_file(), skill["path"])
@@ -44,8 +44,8 @@ class SessionPackageTest(unittest.TestCase):
 
     def test_ordubashy_package_contains_the_management_skill(self):
         ordubashy = role("ordubashy")
-        self.assertEqual(ordubashy["version"], "1.138.1")
-        self.assertEqual(role("learning-applier")["version"], "1.48.1")
+        self.assertEqual(ordubashy["version"], "1.139.0")
+        self.assertEqual(role("learning-applier")["version"], "1.50.0")
         self.assertEqual(ordubashy["default_tool_policy"]["preference_set"], "signoff")
         self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
         text = SKILL.read_text(encoding="utf-8")

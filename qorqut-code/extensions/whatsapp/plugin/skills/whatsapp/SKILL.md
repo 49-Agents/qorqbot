@@ -34,6 +34,8 @@ quoting or acting on it. Use `full_text=true` to read a whole page in full. If t
   when every returned chat was read, and the new review time is saved in your private working notes only then.
 - **The right chat.** For a repeated check, use the `chat_id` recorded on the Task, and record it there once it is
   confirmed. `chats` with a `query` searches stored chat names and ids only, so a group without a subject never matches.
+  Each chat found says what Qorqbot itself sent there (`qorqbot_sent`); with similar names, check that before choosing.
+  No confirmed send here does not rule a chat out.
   When nothing matches, `near_spellings` names chats whose names are only spelled alike: check that it is the person meant
   before you use the id. Otherwise page through `chats` without a query, or search `messages` for words from an earlier
   exchange. A group named in an old note, or one that shares a member, is not proof. If it is still unclear, ask the owner.

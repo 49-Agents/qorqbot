@@ -139,8 +139,7 @@ class RunCase(ExperienceCase):
                             handle=lambda agent: chat.managed.handle(agent) or applier_handle(agent))
         self.runtime.native_chat.arbiter, self.runtime.native_chat.locks = chat.arbiter, chat.locks
         self.sessions = Sessions(self.runtime, clock=lambda: self.now, monotonic=lambda: self.tick,
-                                 spawn=lambda target, *args: target(*args), sleep=lambda seconds: setattr(self, 'tick', self.tick + seconds),
-                                 step_seconds=0).register()
+                                 spawn=lambda target, *args: target(*args), step_seconds=0).register()
         self.manager = self.runtime.coordinator
         known = {ctx.principal_id: ctx for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker, self.applier)}
         previous = self.runtime.application.policy.context_for

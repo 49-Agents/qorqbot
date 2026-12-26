@@ -87,6 +87,10 @@ conversation, across all earlier cycles; deferred, failed, unavailable and stale
   another, after Chat inputs, replies, elapsed time or an agent saying it will look later.
 * Eligible events are combined into one bounded notice per agent. 60 s between effective notices is kept: events arriving
   meanwhile stay pending and go out together when it expires. Deferred/failed/unavailable attempts retry on bounded backoff.
+* One exception, for Ordubashy: a card answer of the owner's that is not a plain approval, a note or an edit waits 5 s from the
+  first of its kind instead of the 60 s, so a burst is one notice (`URGENT_GATHER_SECONDS`).
+* An owner input a source typed to the agent itself (Telegram) names its inbox event, and the event counts as told to that
+  conversation (`native_chat/direct_inputs.py`). A notice also waits while such an input is still to be typed.
 * The same conversation reattached by a new process, or seen again after a backend restart, is not told again; a genuinely new
   conversation gets a notice for the outstanding eligible events.
 * An uncertain notice is never replayed and suppresses only its own events; a newer event is still announced.

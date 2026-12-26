@@ -47,6 +47,8 @@ record's type and id, and its project is found from the id. A Project source nam
 `id`. Source and Signoff keep their own scopes. Omit source for a standalone question.
 Link an existing pending approval with `signoffs_source_link` instead of creating another
 question. Call it again for each additional dependent source. Repeated links are idempotent.
+A card that only concerns a Task names it in `about_tasks`; use `source` only when the Task waits for
+the answer.
 Only an explicit pending dependency produces Needs your input; contextual `concerns` links,
 owner worker assignment, discussion and old free-form task statuses do not. Never manually
 set `status: needs_input`. The original work status is preserved while the indicator is shown.
@@ -125,9 +127,7 @@ either as: do not ask it again until the owner raises it, and note on the Task t
 the question is open.
 
 The owner edits everything locally, then clicks one **Send** button. There is no
-saved partial response, no automatic submission, and no per-question notification.
-Local edits survive polling and switching dashboard surfaces, but not a full
-browser reload. Until the whole submission succeeds, the Signoff and its linked
+saved partial response, no automatic submission, and no per-question notification. Until the whole submission succeeds, the Signoff and its linked
 work remain pending.
 
 After `state: answered`, read the complete `signoffs_get` evidence:
@@ -137,9 +137,6 @@ order. Each answer has `question_id`, `selected_choices`, verbatim `notes`,
 selections and notes; a written alternative can differ from the suggested options.
 Only the final decision is the response record. One response event covers the
 whole form. It grants no authority to execute a prepared action.
-
-Discover the installed `signoffs_input_create` schema before using this variant.
-Existing draft reviews and single-question Signoffs continue to work unchanged.
 
 ## Editable draft review
 
@@ -168,8 +165,8 @@ belong to you in the same scope. Keep the existing Task/thread association and
 present the review there using its typed Signoff reference.
 
 Returning a draft gives you content and feedback. It does not authorize sending
-the email, publishing, activating a campaign or setting its schedule. Obtain
-the appropriate separate action approval when needed.
+the email, publishing, activating a campaign or setting its schedule. The yes
+comes on its own card, as below; for a session, name that card in `public_act`.
 
 A draft is internal (the default) or external. Set `form.audience: external` for
 text someone outside Qorqbot will read: a message, email, post, form answer, or a
@@ -177,16 +174,22 @@ brief for an outside person. Its fields are plain text for that reader:
 
 - No links to Tasks, Signoffs, files or tables; the server refuses them. Instead
   of pointing to a Task, say in plain words what the owner asked for.
-- Make no decision the owner has not made or told you to make. Put each open
-  point in [brackets] for him to fill in.
+- Settle wording and small choices yourself and look up what can be looked up.
+  [Brackets] are only for what the owner alone knows or may decide (money,
+  dates, promises, personal facts): never decide those.
 
 The explanation above the fields is for the owner and may keep its links.
 
-Any text the owner will post or send himself (a post, a comment, a message, a form
-answer) goes to him as an external draft_review card with the full, final text in one editable
-field, ready to copy. Never put it in an acknowledge card or a file, and never give
-him notes or a fact sheet to write from. A site's own rules (for example a ban on
-AI-written text) do not change this: say nothing about them unless he asks.
+Anything sent or posted in the owner's name needs their yes: on the send's own
+card or, where none exists, on a choice card with the final text whose yes
+plainly means it goes out ("Post it" / "Not yet"). Then send it yourself, by
+tool or session. The owner
+gets a text to send or post themselves only if they asked for a draft or said
+they will, or no tool or session can; the card then says why. Give it as an
+external draft_review with the full, final text in one editable field, ready to
+copy: not an acknowledge card or a file, never notes or a fact sheet. A site's
+own rules (say, a ban on AI-written text) change nothing here: do not mention
+them unless asked.
 
 ## Read and acknowledge
 
@@ -226,8 +229,7 @@ yet, so a recurring report keeps one key. One the owner already acknowledged is
 kept as it is.
 
 After the owner acknowledges, the Signoff is `state: answered` with
-`decision_state: acknowledged`; `decision.by` and `decision.at` say who and when. There
-are no choices. The owner may attach one optional comment: it is in `decision.notes`
+`decision_state: acknowledged`; `decision.by` and `decision.at` say who and when. The owner may attach one optional comment: it is in `decision.notes`
 and its id is `decision.message_id` (both empty for a blank acknowledgement). A
 comment arrives in the same single `response_submitted` inbox event, never in a
 second `note_added` event, and `decision_state` is `acknowledged` either way, so
@@ -246,8 +248,12 @@ conversation messages are read through their own tools. A note on a Signoff coun
 exactly as a chat message from the owner: record and handle every instruction and
 question in it, whatever button he pressed. Call `inbox_resolve` with the event’s
 `source_version` as `expected_version`, one item per ask (`result`, `answer`, `track`,
-`dependency`, `blocker` or `information`), and `complete: true`. A plain approval
-with nothing else to act on is one `information` item.
+`dependency`, `blocker` or `information`), and `complete: true`.
+A `result` or `blocker` also says how the owner was told: `reply_id`,
+`pending_reply: true` or `not_needed: true`. The item of an ask that holds a lasting rule
+says where you filed it: `rule: {id}` of the `preference_set` card or the Project or Task
+decision, or `rule: {one_time: true}`. A plain approval with nothing else to act on is one
+`information` item.
 
 The evidence of a `result` must belong to the request. Work done elsewhere, such as on
 a website or in a repository, you record with `actions_record`, naming the request’s
@@ -335,7 +341,6 @@ New substantive owner work is an explicitly owner-assigned task of
 `kind=request_to_owner`, with ordinary dependencies, snooze and completion. Keep
 existing request Signoffs operable; do not duplicate a live request. Small login
 help uses a configured desktop Reference; collect its owner response through an owner-only
-Signoff linked to the Reference. Questions remain
-input Signoffs with explicit answers. Use `signoffs_comment` for ordinary scoped
+Signoff linked to the Reference. Use `signoffs_comment` for ordinary scoped
 discussion before or after a decision. Comments neither answer nor approve.
 Keep the encompassing parent Task association when escalating coherent work.

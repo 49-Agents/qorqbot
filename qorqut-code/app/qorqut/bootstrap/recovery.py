@@ -67,12 +67,24 @@ def record(registration, session, runtime, code, *, owner=None, details=None):
             value = {**(prior if same else {}), 'registration_id': registration['registration_id'], 'runtime': runtime,
                 'code': code, 'owner': owner,
                 'failure_id': prior['failure_id'] if same else str(uuid.uuid4())}
+            if prior and prior.get('told'):
+                value['told'] = True
             if isinstance(details,dict) and isinstance(details.get('reason'),str) and re.fullmatch('[a-z_]{1,80}',details['reason']):
                 value['last_request'] = {'code':code,'reason':details['reason']}
                 if type(details.get('elapsed_ms')) in (int,float):
                     value['last_request']['elapsed_ms'] = details['elapsed_ms']
             write_json_private(path, value)
             return value
+
+
+def mark_told(registration, session):
+    """The conversation was shown this failure, so its end is worth one line."""
+    path = state_path(registration, session)
+    if path:
+        with locked(registration, session):
+            current = read(registration, session)
+            if current and not current.get('told'):
+                write_json_private(path, {**current, 'told': True})
 
 
 def clear(registration, session, *, failure_id=None):

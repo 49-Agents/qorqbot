@@ -28,10 +28,6 @@ except ImportError:          # Windows takes the installed layer's lock, the sam
 PROC_ROOT = Path('/proc')
 FOLDER_FLAGS = getattr(os, 'O_DIRECTORY', 0)   # a folder opened by its handle; Windows has no such flag
 CONNECTOR_TIMEOUT = 20
-# Leave room within the native three-second timeout for process startup, local
-# recording, output, and a durable receipt. All attention requests share this.
-ATTENTION_SECONDS = 2.0
-OUTPUT_RESERVE = .1
 PHASES = {'SessionStart':'idle','UserPromptSubmit':'running','PreToolUse':'running',
     'PostToolUse':'running','PostToolUseFailure':'running','PermissionRequest':'idle',
     'Stop':'idle','Interrupt':'idle','SessionEnd':'offline'}
@@ -536,67 +532,6 @@ def checkpoint_receipt(path):
     if not isinstance(receipt, dict):
         raise ValueError('invalid checkpoint receipt')
     return receipt
-
-
-def emit_attention(hook, registration_path, runtime, output, stream, *, deadline=None):
-    """Compose a reminder with the complete existing hook response, best effort."""
-    def plain():
-        stream.write(json.dumps(output, separators=(',', ':')) + '\n')
-        stream.flush()
-        return True
-    if (hook.get('hook_event_name') not in {'PostToolUse', 'PostToolUseFailure'}
-            or hook.get('agent_id') or hook.get('parent_session_id')):
-        return plain()
-    if deadline is None:
-        deadline = time.monotonic() + ATTENTION_SECONDS
-    try:
-        registration = json.loads(registration_path.read_text())
-        session = str(uuid.UUID(hook['session_id']))
-        if not session_owner(runtime, session):
-            return plain()
-        base = {'registration_id': registration['registration_id'], 'session_id': session}
-        def post(action, claim=None):
-            remaining = deadline - time.monotonic() - OUTPUT_RESERVE
-            if remaining <= 0:
-                raise TimeoutError('attention hook budget exhausted')
-            body = {**base, 'action': action}
-            if claim is not None:
-                body['claim'] = claim
-            return checkpoint_post(registration, body, route='/api/agent/attention-hook',
-                                   timeout=min(1, remaining))['result']
-        claim = post('claim')
-        if not isinstance(claim, dict) or not isinstance(claim.get('text'), str):
-            return plain()
-        occurrence, token = str(uuid.UUID(claim['id'])), str(uuid.UUID(claim['claim_token']))
-        combined = dict(output)
-        specific = dict(combined.get('hookSpecificOutput') or {})
-        if specific.get('hookEventName') not in (None, hook['hook_event_name']):
-            return plain()
-        specific['hookEventName'] = hook['hook_event_name']
-        specific['additionalContext'] = '\n\n'.join(filter(None, [specific.get('additionalContext'), claim['text']]))
-        combined['hookSpecificOutput'] = specific
-        if post('begin', claim) is not True:
-            return plain()
-    except Exception:
-        # A lost begin response leaves the host's begun claim uncertain, and no
-        # attention bytes are emitted. Existing recovery output still survives.
-        return plain()
-    try:
-        try:
-            from qorqut.bootstrap.activity_context import emit_claimed_output
-        except ImportError:
-            from activity_context import emit_claimed_output
-        from datetime import datetime, timezone
-        receipt = {key: claim[key] for key in ('id', 'claim_token', 'claim_consumer_id',
-            'claim_binding_generation', 'focus_generation', 'registration_id')}
-        path = Path(registration['workspace']) / '.qorqut' / 'attention-receipts' / (occurrence + '-' + token + '.json')
-        emit_claimed_output(combined, stream, path, receipt, begin=lambda: True,
-            settle=lambda saved: post('settle', claim), clock=lambda: datetime.now(timezone.utc).isoformat())
-        return True
-    except Exception:
-        # Never print a second response after a partial write or failed flush.
-        # The host quarantines a begun emission and later recovers its receipt.
-        return False
 
 
 def continuing_claude_session(previous, registration, session_id, runtime, owner, boot_id, pid_namespace):
@@ -1316,8 +1251,13 @@ def handoff_closes(hook):
     return False
 
 
+def reply(output):
+    """The hook's one answer to its harness."""
+    sys.stdout.write(json.dumps(output, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+
+
 def main():
-    deadline = time.monotonic() + ATTENTION_SECONDS
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--registration',type=Path,required=True)
     parser.add_argument('--runtime',choices=('claude-code','codex'),required=True)
@@ -1344,12 +1284,12 @@ def main():
         specific=output.get('hookSpecificOutput') if isinstance(output,dict) else None
         if isinstance(specific,dict) and specific.get('permissionDecision')=='deny':
             # A refusal outranks a pending background delivery, which stays for the next event.
-            emit_attention(hook,args.registration,args.runtime,output,sys.stdout,deadline=deadline)
+            reply(output)
             return
         if args.runtime=='claude-code' and handoff_closes(hook):
-            # The turn ends here, without another request (Codex would go on). A pending reminder or background delivery
-            # is not spent on a conversation that is over: it stays for the next one.
-            sys.stdout.write(json.dumps({'continue':False,'stopReason':'Handoff filed'},separators=(',',':'))+'\n')
+            # The turn ends here (Codex would go on). A pending background delivery is not spent on a conversation that
+            # is over: it stays for the next one.
+            reply({'continue':False,'stopReason':'Handoff filed'})
             return
         if os.environ.get('QORQUT_INSTALLATION_CONFIG'):  # Without it ``emit`` has nothing to deliver.
             try:
@@ -1357,13 +1297,11 @@ def main():
             except ImportError:
                 pass  # Historical standalone installs still record activity.
             else:
-                if emit(hook, args.registration, args.runtime, output, sys.stdout,
-                        deliver=lambda value, stream: emit_attention(hook, args.registration, args.runtime, value, stream,
-                                                                     deadline=deadline)):
+                if emit(hook, args.registration, args.runtime, output, sys.stdout):
                     return
     except (OSError,ValueError,KeyError,TypeError,AttributeError):
         pass  # Hook bookkeeping is best-effort for the user's work.
-    emit_attention(hook, args.registration, args.runtime, output, sys.stdout, deadline=deadline)
+    reply(output)
 
 
 if __name__=='__main__':

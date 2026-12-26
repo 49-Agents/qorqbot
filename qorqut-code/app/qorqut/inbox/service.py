@@ -14,6 +14,7 @@ from qorqut_operations.inbox import InboxService as OperationsInboxService
 from qorqut_operations.inbox.events import source_summary
 from qorqut.agents.roles import is_watcher
 from qorqut.extensions import NO_SOURCES
+from qorqut.management.identity import configured_ordubashy
 from .events import ITEM_TYPES
 from .messages import Messages
 
@@ -110,7 +111,15 @@ class HostInbox:
                 item['reminder'] = pointer(payload)
 
     def decorate_after_extensions(self, ctx, row, item, uow):
-        return None
+        # A decision or an outcome, as the coordinator alone is shown it: where each Task of the card stands, so that he can
+        # correct it at once. It is read here, for this reader, and never stored in the event others receive.
+        signoffs = self.inbox.app.signoffs
+        if (row['source_type'] == 'signoffs' and signoffs is not None
+                and {'response_submitted', 'action_outcome'} & set(row['event_type'].split(','))
+                and ctx.principal_id == configured_ordubashy(uow)):
+            found = signoffs.about.standing(ctx, row['source_id'], uow)
+            if found:
+                item['linked_tasks'] = found
 
     def owner_thread_message(self, row, uow):
         if row['event_type'] != 'private_message':

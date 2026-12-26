@@ -66,7 +66,9 @@ class ExtensionTest(unittest.TestCase):
         registry = builtin_registry(selection)
         self.assertEqual(selection.global_capabilities, frozenset({"manage_gmail"}))
         owner_routes = selection.routes()[0]
-        self.assertEqual([key for key in owner_routes if key[1][:3] == ("root", "extensions", "google")], [])   # the card's own route serves it
+        # Set-up is served by the card's own route; the one route of the extension opens a waiting mail's file.
+        self.assertEqual([key for key in owner_routes if key[1][:3] == ("root", "extensions", "google")],
+                         [("GET", ("root", "extensions", "google", "file"))])
         self.assertIn(text.START_TOOL, registry.extension_global_discovery)
         # both set-up tools are registered on the open registry by install
         extension.install(NS(paths=NS(instance_root=Path(tempfile.gettempdir())), registry=registry, programs=ProgramRegistry(),

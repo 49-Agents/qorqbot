@@ -668,6 +668,17 @@ class OwnerInputsTests(unittest.TestCase):
         self.write("UPDATE owner_conversations SET peer_agent_id=? WHERE source_id=?", (self.worker, open_chat["id"]))
         self.assertEqual([item["source"]["id"] for item in self.read({"channels": ["thread"]})["items"]], [answered["id"]])
 
+    def test_the_text_of_a_named_message_is_read_for_the_coordinators_record_of_it(self):
+        identity, _ = self.turn(self.worker, "From now on, send one summary.", at(12))
+        service = OwnerInputs(self.runtime, clock=lambda: NOW)
+        with self.runtime.database.read() as uow:
+            self.assertEqual(service.said(self.runtime.coordinator, "owner_chat", identity, uow), "From now on, send one summary.")
+        self.archives.clear()
+        service = OwnerInputs(self.runtime, clock=lambda: NOW)
+        self.runtime.native_chat = None
+        with self.runtime.database.read() as uow:
+            self.assertIsNone(service.said(self.runtime.coordinator, "owner_chat", identity, uow))
+
     def test_the_owners_message_to_the_inbox_is_read_by_its_id_alone(self):
         owner, agent = self.runtime.owner.principal_id, self.runtime.coordinator.principal_id
         for identity, sender in (("sent", owner), ("theirs", self.worker)):

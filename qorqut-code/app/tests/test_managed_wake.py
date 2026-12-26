@@ -679,7 +679,8 @@ class SourceTests(WakeCase):
         instructions = SimpleNamespace(render=lambda name, **_: "You have new inbox events." if name == "inbox-nudge" else name)
         self.runtime.resolver = SimpleNamespace(
             require_agentic_view=lambda: SimpleNamespace(runtime_instructions=lambda: instructions))
-        engine = InboxNudges(self.db, SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows}))
+        engine = InboxNudges(self.db, SimpleNamespace(authorized=lambda uow, agent_id, rows: {row["id"] for row in rows},
+                                                      given=lambda *_: set(), urgent=lambda *_: set()))
         backend = nudges.NudgeBackend(self.runtime, engine, self.probe, self.registry, self.arbiter, self.locks, opener=self.opener)
         self.owner_row()
         self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")

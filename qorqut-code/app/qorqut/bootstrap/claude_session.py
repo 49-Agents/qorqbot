@@ -144,9 +144,12 @@ def owner_rules_context(response, workspace, session_id, is_prompt, runtime, cli
                         holds = current
             if line or text or record.damaged or holds != told:
                 client.owner_rules_delivery = (path, {'rules': keep, **({'preferences': holds} if holds else {})})
+            client.owner_rules_pending = (rules is not None and keep != rules
+                                          or preferences is not None and holds != preferences[0])
             if line and runtime == 'claude-code':
                 client.owner_rules_gate = (workspace, session_id, changed)
     except (OSError, ValueError, TypeError, RecursionError):
+        client.owner_rules_pending = True
         return ''
     return '\n\n'.join(filter(None, (line, text)))
 
@@ -194,16 +197,25 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         snapshot_transcript(hook, registration_path, runtime=runtime)
     client = client_factory(registration)
     client.native = native
-    from . import handoff, recovery
+    from . import handoff, notice_check, recovery
+    if event == "SessionStart":
+        notice_check.keep(registration, session_id, None)  # A new or compacted conversation holds nothing yet.
     # An open recovery episode means this session still lacks its context: ask for all of it and skip no part.
     recovering = bool(recovery.read(registration, session_id))
     body = {
         "registration_id": registration["registration_id"], "session_id": session_id,
         "event": lifecycle, "last_effective_config_id": None if recovering else last_id, "runtime": runtime,
     }
-    prepared = handoff.request(registration_path, registration, native, body)
+    # A system notice asks first whether the preparation this conversation holds still stands.
+    notice = (event == "UserPromptSubmit" and opening is None
+              and notice_check.system_notice(hook.get("prompt"), runtime))
+    held = (notice_check.confirmed(client, registration, session_id, runtime, native, last_id)
+            if notice and native and not recovering else None)
+    prepared = None if held else handoff.request(registration_path, registration, native, body, reuse=not notice)
     client.handoff = prepared[1] if prepared else None
-    if prepared:
+    if held:
+        response = held
+    elif prepared:
         response = prepared[0]
     else:
         response = prepare_with_retry(client, body)
@@ -223,7 +235,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
             register(registration_path,native,response)
         except (OSError,ValueError,DomainError):
             binding_error = 'inbox_delivery_unavailable'
-    elif not prepared and native:
+    elif not prepared and not held and native:
         # The response is final and there is no binding to record: the pending repair queued above would never be serviced.
         from .binding import clear_pending
         clear_pending(registration_path,native)
@@ -310,6 +322,9 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         output = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
         if runtime == "claude-code":
             output["hookSpecificOutput"]["reloadSkills"] = bool(response.get("reload_skills", True))
+    if not held:
+        undelivered = binding_error or getattr(client, "owner_rules_pending", False)
+        client.preparation = None if undelivered else response
     if is_prompt and not changed:
         return output, None, client
     from qorqut_operations.contracts import utc_now
@@ -342,7 +357,7 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
         try:
             from .recovery import read
             episode = read(load_registration(registration_path), hook.get('session_id'))
-            if episode:
+            if episode and episode.get('told'):  # Its end is news only to a conversation that was shown the failure.
                 specific = output.setdefault('hookSpecificOutput', {'hookEventName': hook['hook_event_name']})
                 specific['additionalContext'] = (specific.get('additionalContext', '') +
                     from_prepared(registration_path).render("startup-recovered")).strip()
@@ -374,7 +389,11 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
                 with delivery_record(path):
                     write_state(path, delivered)
             except (OSError, ValueError, TypeError, RecursionError):
+                client.preparation = None
                 diagnostics.write('Preference delivery could not be recorded.\n')
+        if hasattr(client, 'preparation'):
+            from . import notice_check
+            notice_check.keep(registration, hook['session_id'], client.preparation)
         if opening:
             try:
                 compaction_opening.publish(registration["workspace"], opening["handoff"], hook["session_id"])
@@ -455,6 +474,14 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
         except (OSError, ValueError, DomainError):
             diagnostics.write('Preparation recovery state could not be recorded.\n')
         diagnostics.write(reason + "\n")
+
+        def shown():
+            try:
+                from .recovery import mark_told
+                mark_told(load_registration(registration_path), hook.get('session_id'))
+            except (OSError, ValueError, DomainError):
+                diagnostics.write('Preparation recovery state could not be recorded.\n')
+
         replacement, marker = False, None
         if (hook.get("hook_event_name") == "UserPromptSubmit" and registration
                 and registration.get("runtime_mode") != "terminal"):
@@ -476,6 +503,7 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
                 result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": reason}}
                 stream.write(json.dumps(result, separators=(",", ":")) + "\n")
                 stream.flush()
+                shown()
                 try:
                     compaction_opening.publish(registration["workspace"], marker["handoff"], hook["session_id"])
                 except (OSError, ValueError):
@@ -488,6 +516,8 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
             result = {"hookSpecificOutput": {"hookEventName": hook.get("hook_event_name", "SessionStart"), "additionalContext": reason}}
         stream.write(json.dumps(result, separators=(",", ":")) + "\n")
         stream.flush()
+        if "hookSpecificOutput" in result:  # A block is shown to the person, not to the conversation.
+            shown()
         return 0
 
 

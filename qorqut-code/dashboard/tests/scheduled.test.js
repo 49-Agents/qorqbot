@@ -205,6 +205,13 @@ test('Upcoming lists every waiting item once, by day, with due reminders first',
   assert.equal(loaded.scheduledRenderSections(twice, { view: 'upcoming', now: NOW }).match(/data-id="rem-due"/g).length, 1);
 });
 
+test('a schedule linked to Tasks lists them when opened, and says which are closed', () => {
+  const loaded = load();
+  const tasks = [{ id: 'ab12cd', title: 'Weekly report', status: 'open' }, { id: 'ef34gh', title: 'Old launch', status: 'done' }];
+  const pairs = Object.fromEntries(loaded.scheduledItemDetails({ kind: 'session', when_raw: { tasks } }, 'UTC', NOW));
+  assert.equal(pairs.Tasks, 'Weekly report (ab12cd) · Old launch (ef34gh, done)');
+});
+
 test('repeats are worded in the owner\'s time zone, not the schedule\'s', () => {
   const loaded = load();
   const words = (when_words, timezone, zone, next_at = '2026-12-22T04:43:00Z') => loaded.scheduledWhenWords({ when_words, timezone, next_at }, zone);

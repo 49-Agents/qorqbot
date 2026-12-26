@@ -227,8 +227,9 @@ class FreshTest(GoogleCase):
         self.assertEqual(sorted(statuses), sorted(["google_account_mismatch", "google_request_conflict", "google_sender_identity_denied",
                                                    "google_reconnect_required", "google_api_not_enabled", "google_scope_missing"]))
         self.assertTrue(all(code.startswith("google_") for code in statuses))
-        self.assertEqual(extension.owner_routes(), ())
-        self.assertFalse([key for key in self.selection.routes()[0] if key[1][:3] == ("root", "extensions", "google")])
+        self.assertEqual([(route.method, route.path[-1]) for route in extension.owner_routes()], [("GET", "file")])
+        self.assertEqual([key for key in self.selection.routes()[0] if key[1][:3] == ("root", "extensions", "google")],
+                         [("GET", ("root", "extensions", "google", "file"))])
         self.assertIsNotNone(extension.assets())
 
     def test_what_the_extension_gives_the_host_reaches_the_registry_after_a_successful_install(self):

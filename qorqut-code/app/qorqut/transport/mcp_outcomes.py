@@ -239,7 +239,8 @@ def receipt_result(value, *, operation=None):
     data = dict(facts["data"])
     raw_data = value.get("data")
     if isinstance(raw_data, dict) and raw_data.get("timeline_omitted"):
-        data["timeline_omitted"] = True
+        mark = raw_data["timeline_omitted"]
+        data["timeline_omitted"] = mark if isinstance(mark, str) else True
     if data:
         kept["data"] = data
         if len(serialize(kept)) > RESULT_CHARACTER_BUDGET:
@@ -336,7 +337,7 @@ def _has_timeline(row):
 
 def _timeline_not_read(row):
     data = row.get("result", {}).get("data")
-    return row.get("timeline_omitted") is True or (isinstance(data, dict) and bool(data.get("timeline_omitted")))
+    return bool(row.get("timeline_omitted")) or (isinstance(data, dict) and bool(data.get("timeline_omitted")))
 
 
 def _receipt(row):
@@ -358,7 +359,8 @@ def _receipt(row):
     if facts["data"]:
         kept["data"] = facts["data"]
     return {**row, "result": kept, "detail_omitted": True,
-            **({"timeline_omitted": True} if _has_timeline(row) or _timeline_not_read(row) else {})}
+            **({"timeline_omitted": row.get("timeline_omitted") or True}
+               if _has_timeline(row) or _timeline_not_read(row) else {})}
 
 
 def batch_receipts(wire):
@@ -554,8 +556,8 @@ def compact_error(wire):
     if any(row["status"] == "uncertain" for row in wire["operation_statuses"]):
         note += " For unclear browser actions inspect the page, and for unclear writes verify the effect before any same-key retry."
     if any(map(_has_timeline, rows)):
-        note += (" For rows marked timeline_omitted, use timeline_get for the Task and its ancestor Tasks and Projects; "
-                 "repeating tasks_get may report unchanged.")
+        note += (" A timeline cut from this text does not count as read: tasks_get sends it again, and timeline_get reads "
+                 "the Task and its ancestor Tasks and Projects.")
     preview = {**wire, "data": {**wire["data"], "results": rows},
                "result_cut": {"note": note}}
     size = len(serialize(preview))

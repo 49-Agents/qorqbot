@@ -44,7 +44,7 @@ from qorqut.schedules.timing import first_slot_with_grace, interval_period, next
 from qorqut.workflow_runs import access
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 from qorqut_operations.project_lifecycle import is_archived_project
-from qorqut.sessions import store as session_store, types as session_types
+from qorqut.sessions import public_acts, store as session_store, task_context, types as session_types
 from qorqut.workflow_runs.engine import Engine
 from qorqut.workflow_runs.runs import WorkflowRuns
 
@@ -64,8 +64,9 @@ ARGUMENTS = {
     "maxProperties": 50,
     "description": "The values the workflow takes, by argument name. Each is the value itself, or a record {value, note?, confirmed?}.",
 }
-# The saved start: the arguments of ``sessions_start`` a schedule keeps (never ``task_ids``: a schedule is not for a Task).
-START_FIELDS = ("title", "brief", "type", "workflow", "arguments", "toolkits", "client", "model", "effort")
+TASK_IDS = {"type": "array", "maxItems": 20, "items": IDENTITY}
+# The saved start: the arguments of ``sessions_start`` a schedule keeps.
+START_FIELDS = ("title", "brief", "type", "workflow", "arguments", "toolkits", "client", "model", "effort", "public_act", "task_ids")
 START_PROPERTIES = {
     "title": {"type": "string", "minLength": 1, "maxLength": 120},
     "brief": {"type": "string", "minLength": 1, "maxLength": 20000},
@@ -76,6 +77,8 @@ START_PROPERTIES = {
     "model": {"type": "string", "maxLength": 100},
     "client": {"enum": ["claude", "codex"]},
     "effort": {"enum": list(session_types.EFFORTS)},
+    "public_act": public_acts.SCHEDULE_FIELD,
+    "task_ids": TASK_IDS,
 }
 WHEN = {
     "type": "object",
@@ -118,10 +121,15 @@ DESCRIPTIONS = {
     "schedules_session_set": (
         "Create or replace a schedule whose runs are sessions. The saved start is what sessions_start takes: title, a brief or a "
         "workflow with its arguments (a run of a saved workflow), type (default general), toolkits (only what you hold), client "
-        "or model, effort. Each run is a new session, started with no Signoff; a run is skipped while the schedule's previous "
+        "or model, effort, task_ids (the Tasks its runs work for; left out on an edit, the links stay). Each run is a new "
+        "session, started with no Signoff; a run is skipped while the schedule's previous "
         "session has not ended. Trigger kind is cron, interval or once; timezone defaults to the owner's operational timezone. "
         "Edits name schedule_id and expected_revision. For Ordubashy, creates an owner approval card that shows the type, the "
-        "brief or workflow, its inputs, toolkits, model and when."
+        "brief or workflow, its inputs, Tasks, toolkits, model and when."
+    ),
+    "schedules_tasks_set": (
+        "Set the Tasks a session schedule is linked to: the full list, [] for none, naming expected_revision. No card; it changes "
+        "nothing else of the schedule."
     ),
     "schedules_message_set": (
         "Create or edit a message schedule; shape says which (default broadcast). shape broadcast: an inbox message to 1-500 agents (message, "
@@ -310,11 +318,22 @@ def _start_words(action: dict) -> str:
 
 def _schedule_summary(name: str, action: dict, when: dict) -> str:
     args_text = json.dumps(action.get("arguments"), sort_keys=True) if action.get("arguments") else "none"
-    return f"{name}: {_start_words(action)}, {_when_in_words(when)}, inputs {args_text}"
+    tasks = f", Tasks {', '.join(action['task_ids'])}" if action.get("task_ids") else ""
+    return f"{name}: {_start_words(action)}, {_when_in_words(when)}, inputs {args_text}{tasks}"
+
+
+def _task_words(tasks: list[dict]) -> list[str]:
+    """Linked Tasks on a card: id and title, and that one is closed."""
+    words = []
+    for item in tasks:
+        text = f"{item['id']} · {item['title']}" if item.get("title") else item["id"]
+        closed = item.get("status") in (*task_context.CLOSED, "archived")
+        words.append(f"{text} ({item['status']})" if closed else text)
+    return words
 
 
 def _preview_effects(*, name: str, action: dict, composed: dict, description: str, when: dict, now: datetime,
-                     owner_zone: str, before: dict | None) -> list[str]:
+                     owner_zone: str, before: dict | None, tasks: list[str]) -> list[str]:
     slots = preview_slots(when, now, owner_zone)
     slots_text = ", ".join(slots) if slots else "none scheduled"
     args_text = json.dumps(action.get("arguments"), sort_keys=True) if action.get("arguments") else "none"
@@ -335,6 +354,12 @@ def _preview_effects(*, name: str, action: dict, composed: dict, description: st
     ]
     if composed["missing_tools"]:
         effects.append("The workflow uses tools its sessions are not given: " + "; ".join(composed["missing_tools"]))
+    act = action.get("public_act")
+    if act:
+        yes = "as you already approved" if act.get("approval") else "approving this schedule allows it"
+        effects.append(f"Each run may do in your name: {act['what']} ({yes})")
+    if tasks:
+        effects.append("Tasks: " + ", ".join(tasks))
     if before is not None:
         effects.append(f"Change: {_schedule_summary(before['name'], before['action_ref_json'], before['when_json'])} -> "
                        f"{_schedule_summary(name, action, when)}")
@@ -488,6 +513,13 @@ class ScheduleOperations:
             apply=self.session_set_apply,
             validate_targets=self.session_set_validate_targets,
             **base,
+        ))
+        registry.register(OperationDescriptor(
+            "schedules_tasks_set",
+            schema({**GLOBAL, "schedule_id": IDENTITY, "task_ids": TASK_IDS,
+                    "expected_revision": {"type": "integer", "minimum": 1}}, ("schedule_id", "task_ids")),
+            description=DESCRIPTIONS["schedules_tasks_set"], effect_kind="records", supports_signoff=False,
+            prepare=self.tasks_set_prepare, apply=self.tasks_set_apply, **base,
         ))
         registry.register(OperationDescriptor(
             "schedules_message_set",
@@ -923,10 +955,17 @@ class ScheduleOperations:
             require_revision(before, expected)
         identity = before["id"] if before else new_id()
         action = self._start_of(args)
+        if action.get("public_act"):
+            action["public_act"] = self.runtime.sessions.acts.saved_start(ctx, action["public_act"], uow)
+        linked = (before["action_ref_json"].get("task_ids") or []) if before else []
+        task_ids = list(dict.fromkeys(action.pop("task_ids", linked)))
+        if task_ids:
+            action["task_ids"] = task_ids
 
         # ``prepare`` runs inside a WAL read unit (no SQLite write lock held), so taking the catalog's shared
         # authoring lock here does not block catalog writers or invert write-transaction lock order.
         composed = self._compose(uow, action, check_workflow=True)
+        tasks = _task_words(self._linkable(ctx, uow, task_ids, linked))
         description = ""
         if action.get("workflow"):
             selection = self.runtime.sessions.manager_selection(uow.connection, self._manager(uow))
@@ -962,7 +1001,7 @@ class ScheduleOperations:
                 legacy_ref=None,
             )
         builder.effects.extend(_preview_effects(name=name, action=action, composed=composed, description=description, when=when,
-                                                now=now_dt, owner_zone=owner_zone, before=before))
+                                                now=now_dt, owner_zone=owner_zone, before=before, tasks=tasks))
         builder.record(SCHEDULES, identity, before, values, label=f"Session schedule: {name}",
                        project_id=before["project_id"] if before else None)
         if before is None:
@@ -976,7 +1015,9 @@ class ScheduleOperations:
                 ("model", composed["model"]),
                 ("effort", composed["effort"]),
                 ("arguments", action.get("arguments")),
+                ("tasks", tasks),
                 ("when", _when_in_words(when)),
+                ("public_act", (action.get("public_act") or {}).get("what")),
                 ("brief", action.get("brief") or ""),
             )
             builder.resources[-1] = resource
@@ -998,14 +1039,45 @@ class ScheduleOperations:
                 raise DomainError("revision_conflict", "Schedule no longer exists or has ended")
 
     def session_set_apply(self, ctx, plan, uow):
-        access.requester(self.app, ctx, uow)
+        reader, _ = access.requester(self.app, ctx, uow)
         change = plan.changes[0]
         approval = _approval_from_uow(uow, plan, change.resource.resource_id)
         updated_plan = replace(
             plan,
             changes=(replace(change, values={**plain(change.values), "approval_json": approval}),),
         )
-        return {"schedule": self.detail(uow, apply_records(ctx, updated_plan, uow)[0])}
+        return {"schedule": self.detail(uow, apply_records(ctx, updated_plan, uow)[0], reader)}
+
+    # ----- schedules_tasks_set ----------------------------------------------------------------------------------------
+
+    def _linkable(self, ctx, uow, task_ids: list, linked: list) -> list[dict]:
+        """``task_ids`` as the caller may see them. A newly linked one must be a Task the caller can read; the ones already linked
+        stay, whatever became of them."""
+        shown = task_context.named(self.runtime, ctx, uow, task_ids)
+        for item in shown:
+            if item.get("readable") is False and item["id"] not in linked:
+                raise DomainError("validation_error", f"No Task {item['id']}")
+        return shown
+
+    def tasks_set_prepare(self, ctx, args, options, uow):
+        """Only the links: the saved start, the timing, the status and the approval stay as they are."""
+        ctx, _ = access.requester(self.app, ctx, uow)
+        before = self.schedule(uow, args["schedule_id"], action_kind="session", include_ended=False)
+        require_revision(before, args["expected_revision"] if args.get("expected_revision") is not None else options.expected_revision)
+        task_ids = list(dict.fromkeys(args["task_ids"]))
+        self._linkable(ctx, uow, task_ids, before["action_ref_json"].get("task_ids") or [])
+        action = {key: value for key, value in before["action_ref_json"].items() if key != "task_ids"}
+        if task_ids:
+            action["task_ids"] = task_ids
+        builder = self.builder(ctx, "schedules_tasks_set", args, f"Set the Tasks of session schedule: {before['name']}")
+        builder.record(SCHEDULES, before["id"], before,
+                       {"action_ref_json": action, "updated_by": ctx.principal_id, "updated_at": builder.at},
+                       label=f"Session schedule: {before['name']}", project_id=before["project_id"])
+        return builder.build()
+
+    def tasks_set_apply(self, ctx, plan, uow):
+        reader, _ = access.requester(self.app, ctx, uow)
+        return {"schedule": self.detail(uow, apply_records(ctx, plan, uow)[0], reader)}
 
     def _broadcast_prepare(self, ctx, args, options, uow):
         ctx, _ = self.requester(ctx, uow, args)
@@ -1266,6 +1338,8 @@ class ScheduleOperations:
         derivation (scheduled, due, paused, dismissed, cancelled). With the reading caller's ``ctx`` the linked item is shown, with its
         label, only while that caller can read it now; otherwise ``linked_item`` is null and ``link_available`` false."""
         view = schedule_detail_view(row)
+        if row["action_kind"] == "session" and ctx is not None and row["action_ref_json"].get("task_ids"):
+            view["tasks"] = task_context.named(self.runtime, ctx, uow, row["action_ref_json"]["task_ids"])
         if row["action_kind"] == "script" and ctx is not None:
             view["routine"] = script_adapter.routine_view(self.runtime, uow, ctx, row)
         reminder_id = self.reminder_id_of(row) if row["action_kind"] == "message" else None

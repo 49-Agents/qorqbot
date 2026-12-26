@@ -226,7 +226,7 @@ class Submissions:
         if not reply_id:
             raise DomainError('validation_error','reply_id: supply the exact owner-visible answer ID on ref')
         if reference['type']=='task':
-            target = linked_task(self.service.app,ctx,reference['id'],uow)
+            target = linked_task(self.service.app,ctx,reference['id'],uow,submission_id=submission.get('id'))
             reply = uow.connection.execute("SELECT created_at,recorder_id AS author FROM thread_messages WHERE project_id IS ? "
                 "AND item_type='task' AND item_id=? AND id=? AND kind='comment' "
                 "AND json_extract(attribution_json,'$.audience')='owner' "
@@ -281,7 +281,7 @@ class Submissions:
         # Tracked work already has an exact, source-bound Task ref. Check access before inspecting any reply. A Task may be in
         # another scope where the caller may link it (``linked_task``); the stored ref then holds its stored id.
         if ref is not None and ref['type'] == 'task':
-            target = linked_task(self.service.app, ctx, ref['id'], uow)
+            target = linked_task(self.service.app, ctx, ref['id'], uow, submission_id=submission['id'])
             target.read(uow)
             disposition['ref'] = {'type': 'task', 'id': target.task_id}
         else:
@@ -301,7 +301,9 @@ class Submissions:
         # A decision accepted earlier stays as it was: after a missed clause is appended or a waited-on target ends, only
         # new and reopened clauses are judged again. Tracked entries are written by signoffs_submission_track before the
         # first handle, so they are always judged against their binding instead.
-        accepted = {entry['clause_id']: entry for entry in submission['processing']['dispositions'] or []
+        # Where a record says its lasting rule went (``inbox_resolve``) is kept by ``finish`` and is not sent back here.
+        accepted = {entry['clause_id']: {key: value for key, value in entry.items() if key != 'rule'}
+                    for entry in submission['processing']['dispositions'] or []
                     if entry['kind'] not in (REOPENED, 'tracked')}
         by_id = {clause['id']: [] for clause in clauses}
         unknown = []
@@ -429,6 +431,10 @@ class Submissions:
     def finish(self, submission, dispositions, uow):
         """The one handled step: the dispositions, the state and the received deliveries together."""
         now = self.service.clock()
+        rules = {entry['clause_id']: entry['rule'] for entry in submission['processing']['dispositions'] or []
+                 if 'rule' in entry}
+        dispositions = [{**entry, 'rule': rules[entry['clause_id']]} if entry['clause_id'] in rules else entry
+                        for entry in dispositions]
         uow.connection.execute("UPDATE signoff_submission_state SET status='handled',dispositions_json=?,handled_at=?,lease_until=NULL WHERE submission_id=?",
                                (json.dumps(dispositions),now,submission['id']))
         # Receipt can arrive before handling. Until now acknowledged_at stayed NULL

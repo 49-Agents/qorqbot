@@ -92,7 +92,8 @@ class Bridge:
         self.connection = sqlite3.connect(':memory:', isolation_level=None)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript('''
-        CREATE TABLE inbox_events(id INTEGER PRIMARY KEY,project_id TEXT,source_type TEXT,source_id TEXT,actor_id TEXT,event_type TEXT);
+        CREATE TABLE inbox_events(id INTEGER PRIMARY KEY,project_id TEXT,source_type TEXT,source_id TEXT,actor_id TEXT,event_type TEXT,
+          visibility_json TEXT NOT NULL DEFAULT '{}');
         CREATE TABLE inbox_deliveries(agent_id TEXT,event_id INTEGER,acknowledged_at TEXT,PRIMARY KEY(agent_id,event_id));
         CREATE TABLE agent_messages(id TEXT PRIMARY KEY,event_id INTEGER,sender_id TEXT,recipient_id TEXT,current_sender_id TEXT,current_recipient_id TEXT,body TEXT);
         CREATE TABLE signoff_notes(id TEXT,signoff_id TEXT,body TEXT);
@@ -108,7 +109,7 @@ class Bridge:
           attempt INTEGER NOT NULL DEFAULT 1,request_hash TEXT NOT NULL,principal_id TEXT,body TEXT,sensitive INTEGER NOT NULL DEFAULT 0,
           state TEXT NOT NULL,reason TEXT,evidence_json TEXT NOT NULL DEFAULT '{}',UNIQUE(agent_id,source_key,attempt));
         ''')
-        self.connection.execute("INSERT INTO inbox_events VALUES (7,NULL,'agent_messages','message-1','owner','direct_message')")
+        self.connection.execute("INSERT INTO inbox_events VALUES (7,NULL,'agent_messages','message-1','owner','direct_message','{}')")
         self.connection.execute("INSERT INTO inbox_deliveries VALUES ('agent',7,NULL)")
         self.connection.execute("INSERT INTO agent_messages VALUES ('message-1',7,'owner','agent','owner','agent',?)", (BODY,))
         self.connection.execute("INSERT INTO telegram_messages VALUES ('tg-1','ordubashy')")
@@ -143,6 +144,7 @@ class OwnerInputInboxAcknowledgedTests(unittest.TestCase):
         self.addCleanup(self.bridge.connection.close)
         self._authorize = lambda _uow, _row: {'profile': 'same'}
         for patcher in (patch('qorqut_telegram.owner_input.store.target_fingerprint', return_value='same'),
+                        patch('qorqut_telegram.owner_input.event_names', side_effect=lambda _uow, events: {e: f'e{e}' for e in events}),
                         patch('qorqut_telegram.owner_input.store.message', return_value={'id': 'tg-1', 'chat_name': 'ordubashy'}),
                         patch('qorqut_telegram.owner_input.enqueue_notice',
                               side_effect=lambda _b, _u, chat, text, key: self.bridge.notices.append((chat, text, key)))):
@@ -198,6 +200,9 @@ class OwnerInputInboxAcknowledgedTests(unittest.TestCase):
         self.assertEqual(first.request_hash, second.request_hash)
         self.assertEqual(self.bridge.arbiter.typed, [first.text])
         self.assertIn('correlation message-1', first.text)
+        # It enters a running turn, and says which inbox event it is: the notices do not tell it again.
+        self.assertEqual((first.request.steer, first.request.metadata['inbox_event']), (True, 7))
+        self.assertIn('It is inbox event e7;', first.text)
         self.assertTrue(first.text.endswith('\n\n' + BODY))
         self.assertEqual(self.row()['state'], 'submitted')
         self.assertEqual(json.loads(self.row()['receipt_json']), {'transport': 'managed'})

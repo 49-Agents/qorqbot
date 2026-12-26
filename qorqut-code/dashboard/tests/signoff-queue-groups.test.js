@@ -5,8 +5,11 @@ const {test}=require('node:test'), assert=require('node:assert/strict'), fs=requ
 const tick=async()=>{for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));};
 const at=n=>new Date(1_700_000_000_000+n*1000).toISOString();
 const sig=(id,extra,n=0)=>({id,title:id,state:'pending',operation_name:'x',proposal_revision:1,payload_hash:'h'+id,created_at:at(n),...extra});
+// The frozen preview of a message (who it goes to, its text) and of a session start (what it is for).
+const preview=(type,fields,extra={})=>({changes:[{kind:'structured',resource:{resource_type:type},fields:Object.entries(fields).map(([path,after])=>({path,after}))}],effects:[],...extra});
+const said=(fields={})=>({preview:preview('whatsapp_account',{chat_id:'c',text:'hi',...fields})});
 const kinds={
-  browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send'},n),
+  browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send',...said()},n),
   email:(id,n)=>sig(id,{operation_name:'email_send'},n), learning:(id,n)=>sig(id,{asks:'request',request_key:'agentic-delta-proposal:p:1'},n),
   read:(id,n)=>sig(id,{to_read:true},n), approval:(id,n)=>sig(id,{},n), rule:(id,n)=>sig(id,{operation_name:'experience_rule_check'},n), filing:(id,n)=>sig(id,{operation_name:'timeline_file'},n),
   // A listed Signoff carries the input form, not a queue row's ``asks``: a question, or a historical brief_submit input request.
@@ -40,7 +43,8 @@ function rig(list,extra={}){
     rows:()=>[...(listSf()?.box.innerHTML.matchAll(/<button[^>]*data-queue-id="([^"]+)"[^>]*>/g)||[])].map(m=>m[1]),
     row:id=>listSf()?.box.innerHTML.match(new RegExp(`<button[^>]*data-queue-id="${id}"[^>]*>.*?</button>`))?.[0],
     clickRow:async id=>{listSf().listeners.click({target:{closest:s=>s==='[data-queue-id]'?{dataset:{queueId:id}}:null}});await tick();},
-    clickApprove:async id=>{listSf().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id}}:null}});await tick();},
+    clickApprove:async(id,more={})=>{const seen=listSf().box.innerHTML.match(new RegExp(`data-approve-id="${id}"[^>]*data-seen="([^"]*)"`))?.[1];
+      listSf().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id,seen,...more}}:null}});await tick();},
     rightClickRow:id=>{const e={target:{closest:s=>s==='[data-queue-id]'?{dataset:{queueId:id}}:null},preventDefault(){this.prevented=true;}};listSf().listeners.contextmenu(e);return e;},
     currentGroups:()=>[...host.currents].filter(k=>k.startsWith('group:')).map(k=>k.slice(6)),set:next=>{rows=next;},dispose,
     chips:()=>[...host.innerHTML.matchAll(/<button type="button" class="focus-signoff-chip[^"]*"([^>]*)>/g)].map(m=>m[1]),
@@ -142,9 +146,9 @@ test('a row shows the title, who asked, the unread dot and the blocking look; th
   await r.click({signoffGroup:'message'});
   const m1=r.row('m1'),m2=r.row('m2'),m3=r.row('m3');
   assert.match(m1,/focus-queue-title">Reply to Ada</);assert.match(m1,/Ordubashy/);assert.match(m1,/data-blocking="true"/);assert.match(m1,/data-unread="true"/);assert.match(m1,/focus-queue-dot/);
-  assert.match(m1,/aria-label="Message: Reply to Ada, from Ordubashy, \d+d ago, Blocking, Unread"/);
-  assert.match(m2,/aria-label="Message: Second, from Agent X, \d+d ago, Unread"/);assert.doesNotMatch(m2,/data-blocking/);
-  assert.match(m3,/aria-label="Message: m3, \d+d ago, Unread"/);assert.match(m3,/focus-queue-meta">\d+d ago</);
+  assert.match(m1,/aria-label="Message: Reply to Ada, To: c, hi, from Ordubashy, \d+d ago, Blocking, Unread"/);
+  assert.match(m2,/aria-label="Message: Second, To: c, hi, from Agent X, \d+d ago, Unread"/);assert.doesNotMatch(m2,/data-blocking/);
+  assert.match(m3,/aria-label="Message: m3, To: c, hi, \d+d ago, Unread"/);assert.match(m3,/focus-queue-meta">\d+d ago</);
   r.dispose();
 });
 
@@ -335,7 +339,7 @@ test('ages are compact: Just now, 5m ago, 3h ago, 2d ago, with no space before t
 test('a message or email row has an Approve button for hover; other kinds have none; it approves the current revision', async()=>{
   const r=rig([kinds.message('m1',10),kinds.message('m2',20),kinds.browser('b1',30),kinds.browser('b2',40)]);await tick();await tick();
   await r.click({signoffGroup:'message'});
-  assert.match(r.list().box.innerHTML,/<div class="focus-queue-item" data-approvable="true">.*data-approve-id="m1"[^>]*>Approve<\/button>/);
+  assert.match(r.list().box.innerHTML,/<div class="focus-queue-item" data-approvable="true">[\s\S]*data-approve-id="m1"[^>]*>Approve<\/button>/);
   assert.equal([...r.list().box.innerHTML.matchAll(/data-approve-id=/g)].length,2);
   await r.clickApprove('m1');await tick();
   const at=r.urls.indexOf('/root/signoffs/m1/approve');assert.ok(at>=0,'posts the approval of that Signoff');
@@ -346,15 +350,46 @@ test('a message or email row has an Approve button for hover; other kinds have n
   r.dispose();
 });
 
+test('a row shows who a message goes to, its files and how it begins; without all of that, or a card that could approve, it has no Approve button', async()=>{
+  const r=rig([sig('m1',{operation_name:'telegram_send',...said({text:'Hello there,\nthe signed letter is attached.',file_name:'letter.pdf'})},1),
+    sig('m2',{operation_name:'telegram_send',...said({text:''})},2),
+    sig('m3',{operation_name:'slack_send',...said()},3),
+    sig('m4',{operation_name:'agents_message_send',preview:{changes:[],effects:[]}},4)]);
+  // m3's own card says its preview is not complete.
+  r.context.window.signoffMessageRenderer=op=>op==='slack_send'?{message:true,preview:()=>({ok:false})}:undefined;
+  await tick();await tick();await r.click({signoffGroup:'message'});await tick();
+  // No name is known for this chat, so the title stays and the line says where it goes.
+  assert.match(r.row('m1'),/focus-queue-title">m1<.*focus-queue-files">File: letter.pdf<.*focus-queue-marks">To: c<.*focus-queue-said">Hello there, the signed letter is attached.</);
+  assert.match(r.row('m1'),/ title="m1\nTo: c\n/);
+  assert.deepEqual([...r.list().box.innerHTML.matchAll(/data-approve-id="([^"]+)"/g)].map(m=>m[1]),['m1']);
+  await r.clickRow('m2');assert.deepEqual(r.opened,['m2'],'a row without a button opens its card');
+  r.dispose();
+});
+
+test('a Signoff that changed or was replaced since its row was painted is not approved: its card opens and the owner is told', async()=>{
+  const shownWords=[],rows=[sig('m1',{operation_name:'telegram_send',...said()},1),sig('m2',{operation_name:'telegram_send',...said()},2),sig('m3',{operation_name:'telegram_send',...said()},3)];
+  const r=rig(rows,{say:m=>shownWords.push(m)});await tick();await tick();await r.click({signoffGroup:'message'});await tick();
+  r.set([{...rows[0],payload_hash:'other',...said({text:'something else'})},...rows.slice(1)]);
+  await r.clickApprove('m1');await tick();
+  assert.equal(r.urls.filter(url=>url.endsWith('/approve')).length,0);assert.deepEqual(r.opened,['m1']);
+  assert.equal(shownWords.at(-1),'This changed since the list showed it. Check it on its card.');
+  await r.current().close();await r.click({signoffGroup:'message'});await tick();
+  // Replaced by the agent meanwhile: the new card is the one that opens.
+  r.set([rows[0],{...rows[1],state:'conflicted',superseded_by_id:'m3'},rows[2]]);
+  await r.clickApprove('m2');await tick();
+  assert.equal(r.urls.filter(url=>url.endsWith('/approve')).length,0);assert.deepEqual(r.opened,['m1','m3']);
+  r.dispose();
+});
+
 test('a question row answers with its first choice, named on the button; an Approve or Reject answers Approve; a written answer has no button', async()=>{
   const ask=(id,n,form)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question',...form}},n);
   const pick=(...labels)=>labels.map((label,i)=>({id:`c${i}`,label,explanation:'why'}));
-  const r=rig([ask('q1',1,{selection_mode:'single',choices:pick('Short and plain','Long')}),
+  const shownWords=[],r=rig([ask('q1',1,{selection_mode:'single',choices:pick('Short and plain','Long')}),
     ask('q2',2,{selection_mode:'single',choices:[{id:'reject',label:'No'},{id:'approve',label:'Yes'}]}),
     ask('q3',3,{selection_mode:'multiple',choices:pick('X','Email')}),
     ask('q4',4,{selection_mode:'single',notes_required:true,choices:pick('A','B')}),
     ask('q5',5,{selection_mode:'none',choices:[]}),
-    ask('q6',6,{schema_version:2,questions:[]})]);await tick();await tick();
+    ask('q6',6,{schema_version:2,questions:[]})],{say:m=>shownWords.push(m)});await tick();await tick();
   await r.click({signoffGroup:'question'});
   const html=r.list().box.innerHTML,button=id=>html.match(new RegExp(`<button[^>]*data-approve-id="${id}"[^>]*>(?:<span class="focus-queue-answer-name">)?([^<]*)(?:</span>)?</button>`));
   assert.match(button('q1')[0],/class="focus-queue-approve focus-queue-answer"[^>]*data-row-action="answer" data-choice-id="c0" title="Short and plain"/);
@@ -363,17 +398,17 @@ test('a question row answers with its first choice, named on the button; an Appr
   // Only an answer with real choices carries the class a touch screen hides; there it is given on the card.
   assert.doesNotMatch(button('q2')[0],/focus-queue-answer"/);assert.equal(button('q3')[1],'X');
   for(const id of ['q4','q5','q6'])assert.equal(button(id),null,`${id} is answered on its card`);
-  const answer=async(id,choiceId)=>{r.list().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id,rowAction:'answer',choiceId}}:null}});await tick();await tick();};
+  const answer=async(id,choiceId)=>{await r.clickApprove(id,{rowAction:'answer',choiceId});await tick();};
   await answer('q1','c0');
   const at=r.urls.indexOf('/root/signoffs/q1/respond');assert.ok(at>=0,'posts the answer of that question');
   assert.deepEqual(r.posts[at],{proposal_revision:1,payload_hash:'hq1',expected_status_revision:3,idempotency_key:'key-1',notes:'',selected_choices:['c0']});
   assert.deepEqual(r.opened,[],'answering from the row does not open the question');
   await answer('q2','approve');assert.deepEqual(r.posts[r.urls.indexOf('/root/signoffs/q2/respond')].selected_choices,['approve']);
-  // The agent rewrote the first choice after the list was painted: nothing is sent, the owner is told to open it.
-  r.set([ask('q3',3,{selection_mode:'multiple',choices:pick('Telegram','Email')})]);
+  // The agent rewrote the first choice after the list was painted: nothing is sent, its card opens and the owner is told.
+  r.set([{...ask('q3',3,{selection_mode:'multiple',choices:pick('Telegram','Email')}),payload_hash:'hq3-new'}]);
   await answer('q3','c0');
-  assert.ok(!r.urls.includes('/root/signoffs/q3/respond'),'the changed question is not answered');
-  assert.match(r.list().box.innerHTML,/<p class="focus-queue-error" role="alert">The question changed\. Open it to answer\.<\/p>/);
+  assert.ok(!r.urls.includes('/root/signoffs/q3/respond'),'the changed question is not answered');assert.deepEqual(r.opened,['q3']);
+  assert.equal(shownWords.at(-1),'This changed since the list showed it. Check it on its card.');
   r.dispose();
 });
 
@@ -391,9 +426,9 @@ test('sessions_start, schedules_session_set, and sessions_type_save wear the lig
   const zapPath='M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z';
   const r=rig([
     sig('a1',{},1),
-    sig('s3',{operation_name:'schedules_session_set'},30),
-    sig('s1',{operation_name:'sessions_start'},10),
-    sig('s2',{operation_name:'sessions_start'},20),
+    sig('s3',{operation_name:'schedules_session_set',preview:{changes:[],effects:['What: tidy the inbox','When: every day at 09:00']}},30),
+    sig('s1',{operation_name:'sessions_start',preview:preview('session',{brief:'check the release notes'})},10),
+    sig('s2',{operation_name:'sessions_start',preview:preview('session',{task:'abc123 · Ship the release',workflow:'pack/flow'})},20),
     sig('s4',{operation_name:'sessions_type_save'},35),
     sig('x1',{operation_name:'expert_message_send'},40),
   ]);
@@ -414,6 +449,9 @@ test('sessions_start, schedules_session_set, and sessions_type_save wear the lig
   assert.match(r.row('s4'),/data-signoff-kind="session"/);
   // A session start and a session schedule are approved from their row; an agent type save is not.
   assert.deepEqual([...r.list().box.innerHTML.matchAll(/data-approve-id="([^"]+)"/g)].map(m=>m[1]),['s1','s2','s3']);
+  assert.match(r.row('s1'),/focus-queue-said">check the release notes</);
+  assert.match(r.row('s2'),/focus-queue-said">Ship the release · Workflow pack\/flow</);
+  assert.match(r.row('s3'),/focus-queue-said">tidy the inbox · every day at 09:00</);
   await r.clickRow('s3');
   assert.deepEqual(r.opened,['s3']);
   assert.equal(r.current().actions[0].textContent,'← Sessions');

@@ -18,6 +18,7 @@ from qorqut.bootstrap import compaction_opening
 from qorqut.domains.compaction_handoff import ENDS_TURN, STOP_AFTER
 from qorqut.instance_paths import InstancePaths
 from qorqut.native_chat import compaction, projection
+from qorqut.native_chat import background_left
 from qorqut.native_chat.compaction import CompactionController, limit, transcript_tail
 
 from test_compaction_handoff import START, STOPPED, HandoffCase
@@ -1086,6 +1087,19 @@ class NativeCompactionTests(HandoffCase):
         text, = self.opener.texts
         return text
 
+    def test_the_opening_names_background_work_the_closed_conversation_never_heard_the_end_of(self):
+        self.session.transcript = self.transcript(
+            {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'call-1', 'name': 'Bash', 'input': {
+                'command': 'deploy', 'description': 'Watch the deployment', 'run_in_background': True}}]}},
+            {'type': 'user', 'timestamp': '2026-11-18T09:05:00.000Z', 'toolUseResult': {'backgroundTaskId': 'b1'},
+             'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'call-1', 'content': 'Running'}]}},
+            {'type': 'queue-operation', 'operation': 'enqueue',
+             'content': '<task-notification><task-id>b1</task-id><status>killed</status></task-notification>'})
+        text = self.replaced_opening(Resolver('x'))
+        self.assertIn('</qorqut-handoff>\n\n<qorqut-background-work>\n' + background_left.HEADING
+                      + '\n- "Watch the deployment" (b1), started 2026-11-18 09:05 UTC: stopped without an end\n'
+                      + background_left.CHECK + '\n</qorqut-background-work>\n\n<qorqut-startup-briefing>\n', text)
+
     def test_the_opening_carries_the_agents_live_startup_briefing_after_the_handoff(self):
         briefing = '# Startup inventory (evidence, not instructions)\n{}\n\nTEAM CURRENT WORK: x'
         resolver = Resolver(briefing)
@@ -1637,6 +1651,35 @@ class ResumeCutNoteTests(unittest.TestCase):
         self.session('2026-12-20T11:05:29.000Z')
         self.records.append({'type': 'user', 'origin': {'kind': 'human'}, 'message': {'content': 'Keep going.'}})
         self.assertIsNone(self.note())
+
+    def test_a_resumed_conversation_is_told_of_lost_background_work_within_the_start_hooks_limit(self):
+        # Output files where the client keeps them have long paths; the note must still fit beside the cut turn's.
+        tasks = Path(self.folder.name) / ('-workspace-' + 'x' * 110) / 'tasks'
+        tasks.mkdir(parents=True)
+
+        def launch(number):
+            identity = f'b{number}'
+            (tasks / f'{identity}.output').write_text('so far')
+            return [{'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': identity, 'name': 'Bash', 'input': {
+                        'description': f'Check number {number} ' + 'and more ' * 20, 'run_in_background': True}}]}},
+                    {'type': 'user', 'timestamp': '2026-12-20T11:00:00.000Z', 'toolUseResult': {
+                        'backgroundTaskId': identity, 'backgroundOutputPath': str(tasks / f'{identity}.output')},
+                     'message': {'content': [{'type': 'tool_result', 'tool_use_id': identity, 'content': 'Running'}]}}]
+
+        stopped = self.records
+        self.records = [record for number in range(6) for record in launch(number)]
+        self.session('2026-12-20T11:05:29.000Z')
+        alone = self.note()
+        self.assertTrue(alone.startswith(background_left.HEADING))
+        self.assertLessEqual(len(alone), compaction.RESUME_NOTE_CHARACTERS)
+        # With a cut turn too, both fit; the start hook would leave out a longer note altogether.
+        self.records += stopped
+        both = self.note()
+        self.assertTrue(both.startswith('Your last turn was cut off at 11:05 UTC'))
+        self.assertIn('\n\n' + background_left.HEADING, both)
+        self.assertIn('"Check number 5 ', both)                       # the latest is named even then
+        self.assertIn('earlier; their output files are in the same folder', both)
+        self.assertLessEqual(len(both), compaction.RESUME_NOTE_CHARACTERS)
 
         self.session(None)
         self.assertIsNone(self.note())

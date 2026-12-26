@@ -28,7 +28,8 @@ themself in the live browser view; you never type or ask for a password.
   `google_gmail_folder_update`, `google_gmail_folder_delete`, `google_gmail_draft_create`, `google_gmail_draft_update`.
 - Sending: `google_gmail_send`, `google_gmail_reply`, `google_gmail_forward`. Every one waits for the owner's Signoff on the
   exact message. Never say a message was sent until its outcome says so; read it with `google_gmail_receipt_get` and the
-  job id the approval returned.
+  job id the approval returned. Attach files by `source` and
+  `expected_sha256` (about 18 MiB together). If the answer names a like mail, check it before going on.
 - No tool deletes mail for good. The sender, the recipients and the attachments are frozen once the owner is asked; the owner
   can change the subject and the body.
 - An older name such as `gmail_send` still reaches the same tool for work that was started before the rename.

@@ -305,16 +305,18 @@ class SendOpenTests(ChatCase):
         self.assertEqual((live["id"], live["transport"], live["conversation_id"]), (result["binding"]["binding_id"], "managed", CONVERSATION))
         self.assertEqual((result["input"]["session_id"], self.inputs()), (live["id"], 1))
 
-    def test_a_notice_waits_while_the_agent_hands_over_and_the_owners_message_does_not(self):
+    def test_a_notice_and_the_owners_steering_message_wait_while_the_agent_hands_over(self):
         self.open()
         handing_over = {AGENT}
-        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in handing_over)
+        self.runtime.compaction = SimpleNamespace(holds_notices=lambda agent_id: agent_id in handing_over,
+                                                  under_way=lambda agent_id: agent_id in handing_over)
+        message = InputRequest(AGENT, TYPE_TELEGRAM, "telegram:one", "Stop all sends.", principal_id=OWNER, steer=True)
         with mock.patch.object(self.arbiter, "_attempt", return_value="attempted") as attempt:
-            held = self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events.")
-            self.assertEqual((held.state, held.reason, attempt.called), ("deferred", "session_starting", False))
-            self.assertEqual(self.arbiter.submit(InputRequest(AGENT, TYPE_TELEGRAM, "telegram:one", "Stop all sends.",
-                                                              principal_id=OWNER)), "attempted")
-            handing_over.clear()
+            for held in (self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), self.arbiter.submit(message)):
+                self.assertEqual((held.state, held.reason), ("deferred", "session_starting"))
+            self.assertFalse(attempt.called)
+            handing_over.clear()                                   # the fresh conversation has its opening
+            self.assertEqual(self.arbiter.submit(message), "attempted")
             self.assertEqual(self.arbiter.admit_nudge(AGENT, "nudge:one", "You have new inbox events."), "attempted")
 
     def test_a_message_to_a_closed_agent_at_its_usage_limit_is_not_what_opens_it(self):

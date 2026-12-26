@@ -329,8 +329,10 @@ class InboxService:
             if message is not None:
                 item['message'] = self.messages.view(message, uow, ctx.principal_id)
         visibility = json.loads(row['visibility_json'] or '{}')
-        if row['source_type'] == 'tasks' and visibility.get('outcome_decision'):
-            item['outcome_decision'] = visibility['outcome_decision']
+        if row['source_type'] == 'tasks':
+            item.update({key: visibility[key] for key in ('outcome_decision', 'wake') if visibility.get(key)})
+        # A session's end: the "working" Tasks nobody is on since.
+        item.update({key: visibility[key] for key in ('unattended_tasks', 'unattended_tasks_more') if visibility.get(key)})
         if visibility.get('submission_id'):
             state = uow.connection.execute('SELECT status FROM signoff_submission_state WHERE submission_id=?',
                                            (visibility['submission_id'],)).fetchone()

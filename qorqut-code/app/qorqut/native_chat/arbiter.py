@@ -249,7 +249,8 @@ class InputArbiter:
                                 'native-input:' + row['id'], attention=self.runtime.application.ordubashy_attention)
                 self.wake()
                 return self._result(row)
-            if self._opening_pending(profile, session) or request.origin == ORIGIN_SYSTEM and self._notices_held(request.agent_id):
+            if (self._opening_pending(profile, session) or request.origin == ORIGIN_SYSTEM and self._notices_held(request.agent_id)
+                    or request.origin != ORIGIN_SYSTEM and request.steer and self._being_replaced(request.agent_id)):
                 return self._refused(request, RESULT_DEFERRED, SESSION_STARTING, session)
             return self._attempt(profile, session, request, digest, attempt, marker, on_checkpoint)
 
@@ -295,6 +296,12 @@ class InputArbiter:
         """Whether a system input waits for the agent's next conversation. Its sender asks again and reaches that one."""
         compaction = getattr(self.runtime, "compaction", None)
         return compaction is not None and compaction.holds_notices(agent_id)
+
+    def _being_replaced(self, agent_id: str) -> bool:
+        """Whether an owner input that could enter the running turn waits for the next conversation instead, as Chat holds
+        it back: this one is closing. Its sender asks again."""
+        compaction = getattr(self.runtime, "compaction", None)
+        return compaction is not None and compaction.under_way(agent_id)
 
     def _verify(self, profile: dict, session: dict) -> None:
         observed = self.probe.observe(profile)

@@ -60,6 +60,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.agents.global_scope import active_role_holders
 from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.bootstrap import compaction_opening
+from qorqut.native_chat import background_left
 from qorqut.native_chat import briefing as startup_briefing
 from qorqut.agents import unreachable
 from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
@@ -95,6 +96,8 @@ REARM_SECONDS = 30 * 60.0      # a paused opening that was not delivered is trie
 EXPIRE_SECONDS = 24 * 3600.0   # a filed handoff that is still unopened this long after its first ask is closed
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
 BRIEFING_TAG, BRIEFING_CHARACTERS, BRIEFING_POINTER = startup_briefing.TAG, startup_briefing.CHARACTERS, startup_briefing.POINTER
+BACKGROUND_TAG = "qorqut-background-work"
+RESUME_NOTE_CHARACTERS = 1_000     # the start hook leaves out a longer note (``bootstrap/claude_session.py``)
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
          "conversation is closed after this turn whether or not it is filed.\n\n")
 TAIL_EVENTS, TAIL_RESULT, TAIL_CALL, TAIL_CAP, TAIL_BYTES = 12, 1_000, 300, 8_000, 1 << 20
@@ -570,10 +573,11 @@ def _resume_cut_note(path, ended_at, provider):
 
 
 def resume_cut_note(database, agent_id: str, conversation_id: str) -> str | None:
-    """Find the latest ended native binding of this conversation and explain a turn cut off by its process end.
+    """Find the latest ended native binding of this conversation and explain what its process end cut off: a turn, and
+    background work whose end it never heard of (``background_left``).
 
-    The transcript is read only from the bounded tail. An absent row, unreadable transcript, or any malformed evidence means
-    no note, so this check cannot prevent a session from starting.
+    For the turn only the bounded tail of the transcript is read. An absent row, unreadable transcript, or any malformed
+    evidence means no note, so this check cannot prevent a session from starting.
     """
     try:
         with database.read() as uow:
@@ -593,9 +597,12 @@ def resume_cut_note(database, agent_id: str, conversation_id: str) -> str | None
     except Exception:
         return None
     try:
-        return _resume_cut_note(path, session.get("ended_at"), session.get("provider"))
+        cut = _resume_cut_note(path, session.get("ended_at"), session.get("provider"))
     except Exception:
-        return None
+        cut = None
+    room = RESUME_NOTE_CHARACTERS - (len(cut) + 2 if cut else 0)
+    left = background_left.note(path, room=room, clean=scrub)
+    return "\n\n".join(filter(None, (cut, left))) or None
 
 
 class CompactionController:
@@ -1421,7 +1428,11 @@ class CompactionController:
         predecessor = flow.get("session") or (waiting["request_json"] or {}).get("session_id")
         if not predecessor:
             raise DomainError("no_handoff", "The compaction has no previous conversation")
-        text = wrapped(OPENING_TAG, opening["text"]) + "\n\n" + wrapped(BRIEFING_TAG, briefing)
+        # The closed process took its background work with it, and the handoff may still count on it.
+        left = background_left.note(flow["transcript"], clean=scrub)
+        parts = (wrapped(OPENING_TAG, opening["text"]), wrapped(BACKGROUND_TAG, left) if left else "",
+                 wrapped(BRIEFING_TAG, briefing))
+        text = "\n\n".join(filter(None, parts))
         compaction_opening.stage(agent_workspace_of(self.runtime.paths, flow["agent_id"]), flow["row"], predecessor,
                                  text, opening["unanswered"])
         flow.update(opening=opening, opening_text=text, unanswered=opening["unanswered"])

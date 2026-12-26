@@ -649,6 +649,16 @@ function sgEmailTextHtml(subject, body) {
   return sgField('Subject', `<span data-sg-edit-field="subject">${subject ? esc(subject) : '<span class="sg-none">No subject</span>'}</span>`)
     + `<span class="sg-content-label sg-email-body-label">Body</span><div class="sg-text" data-sg-edit-field="body">${body ? esc(body) : '<span class="sg-none">Empty body</span>'}</div>`;
 }
+// The files of a mail a mail extension holds: name, size and type. The name opens the fixed copy that will be sent.
+function sgMailFiles(extension, attachments) {
+  if (!attachments || !attachments.length) return '';
+  const item = a => {
+    if (!/^[0-9a-f]{64}$/.test(a.sha256) || typeof a.size !== 'number') return `<li>${esc(a.filename)}</li>`;
+    const href = `/api/root/extensions/${extension}/file?sha256=${a.sha256}&name=${encodeURIComponent(a.filename)}`;
+    return `<li><a href="${esc(href)}" target="_blank" rel="noopener">${esc(a.filename)}</a> · ${esc(fmtBytes(a.size))} · ${esc(a.content_type)}</li>`;
+  };
+  return sgField('Attachments', `<ul class="sg-val-list">${attachments.map(item).join('')}</ul>`);
+}
 function sgMessageValues(s) {
   const custom = SG_MESSAGE_RENDERERS.get(s.operation_name);
   if(custom)return custom.values(s);

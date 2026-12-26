@@ -211,12 +211,26 @@ class NewTask(Contract):
     due: date | None = None
 
 
+class Rule(Contract):
+    """Where the lasting rule an ask holds went: exactly one of the ID of what was filed, or ``one_time``."""
+
+    id: Identity | None = None
+    one_time: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def _filed_or_once(self):
+        if (self.id is None) == (self.one_time is None):
+            raise ValueError("give exactly one of id or one_time")
+        return self
+
+
 class ClauseItem(Contract):
     """What every item carries: the clause it belongs to (absent = a new clause) and, for a new clause, its label."""
 
     clause: ClauseName | None = None
     text: ClauseText | None = Field(
         default=None, description="The clause wording when this item starts a new clause (1..200).")
+    rule: Rule | None = None
 
     @model_validator(mode="after")
     def _label_for_new_clause(self):
@@ -254,14 +268,30 @@ class TaskChoice(Contract):
         return self
 
 
-class ResultItem(ClauseItem):
+class SharesReply(Contract):
+    """What an item that waits for this turn's chat reply may add."""
+
+    same_reply: list[Identity | int] | None = Field(default=None, max_length=20, description=(
+        "The other messages the same chat reply covers, by event_id or source id; without this a reply awaited for several "
+        "messages counts for none of them."))
+
+
+class ToldItem(ClauseItem, SharesReply):
+    """An item that says how the owner was told of it: at most one of the three, none while he was not."""
+
+    reply_id: Identity | None = None
+    pending_reply: Literal[True] | None = None
+    not_needed: Literal[True] | None = None
+
+
+class ResultItem(ToldItem):
     """``result``: done work, proven by an evidence ref."""
 
     kind: Literal["result"]
     evidence: Evidence
 
 
-class AnswerItem(ClauseItem):
+class AnswerItem(ClauseItem, SharesReply):
     """``answer``: a reply sent to the owner, named by the reply ID a read shows."""
 
     kind: Literal["answer"]
@@ -320,7 +350,7 @@ class DependencyItem(ClauseItem):
         return self
 
 
-class BlockerItem(ClauseItem, OutcomeFields, TaskChoice):
+class BlockerItem(ToldItem, OutcomeFields, TaskChoice):
     """``blocker``: a blocked Task outcome, its blocker text, who acts and when to check."""
 
     kind: Literal["blocker"]
@@ -467,6 +497,9 @@ class CompactReceipt(Contract):
     pending: list[PendingItem] | None = Field(default=None, description=(
         "v2.2: clauses that stay in remaining but need nothing more from the agent; the host completes them."))
     event_state: EventState
+    untold: str | None = Field(default=None, description="The results and blockers the owner has not been told of.")
+    also_pending: str | None = Field(default=None, description="Other messages that wait for the same chat reply.")
+    lasting_rule: str | None = Field(default=None, description="Words of the owner that read as a lasting rule.")
     run_state: RunState | None = None
     next_action: NextAction | None = Field(default=None, description=(
         "v2.4: present only on the receipt of an inbox_resolve on an owner message while no clause is recorded: the "
@@ -524,11 +557,27 @@ class InboxListRow(Contract):
         "v2: a short summary of the event, at most 200 characters (may be empty)."))
 
 
+class UntoldItem(Contract):
+    """v2.7: a result or blocker the owner was not told of, named as ``inbox_resolve`` takes it with ``source``."""
+
+    kind: Literal[*SOURCE_KINDS]
+    id: Identity
+    clause: ClauseName
+    title: ClauseText
+
+
+class IdleItem(Contract):
+    """v2.7: an open Task the owner asked for that nothing will bring up again."""
+
+    id: Identity
+    title: Annotated[str, Field(min_length=1, max_length=80)]
+
+
 class InboxStatus(Contract):
     """v2: the counts that tell "nothing new", "nothing needs you" and "everything is accounted for" apart.
 
-    ``new`` is always present. The other four are present only for the current Ordubashy, and absent, never 0, for
-    every other caller (v2.3).
+    ``new`` is always present. The others are present only for the current Ordubashy, and absent, never 0, for
+    every other caller (v2.3). The oldest few ``untold`` and ``idle_work`` items are listed when there are any (v2.7).
     """
 
     new: Annotated[int, Field(ge=0)]
@@ -536,6 +585,10 @@ class InboxStatus(Contract):
     unaccounted: Annotated[int, Field(ge=0)] | None = None
     needs_attention: Annotated[int, Field(ge=0)] | None = None
     blank_acknowledged: Annotated[int, Field(ge=0)] | None = None
+    untold: Annotated[int, Field(ge=0)] | None = None
+    untold_oldest: list[UntoldItem] | None = Field(default=None, max_length=5)
+    idle_work: Annotated[int, Field(ge=0)] | None = None
+    idle_work_oldest: list[IdleItem] | None = Field(default=None, max_length=5)
 
 
 class InboxListResponse(Contract):

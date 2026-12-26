@@ -2,14 +2,18 @@
 
 Every accepted owner message is already a durable canonical inbox message; this worker additionally delivers the same text
 into the exact agent's native session through the shared input arbiter, when, and only when, the arbiter verifies the
-registered session (in Terminals mode: the terminal's idle, empty composer of the right client). Anything else queues with a stable reason,
-is retried with bounded backoff, and produces one owner-visible notice per queue episode. The intent is committed as
+registered session (in Terminals mode: the terminal's editable composer of the right client). Like the owner's Chat it steers: an
+agent in the middle of a turn gets it between two steps. Anything else queues with a stable reason, is retried with bounded backoff, and produces one owner-visible notice per queue episode. The intent is committed as
 ``submitting`` before the first input, so a crash or a doubtful outcome is ``uncertain`` and is never delivered again.
 
 An agent whose session is asleep is opened by the arbiter for this input (the owner's own input also turns an agent that
 was ended back on): the arbiter starts the open in the background and answers ``session_starting``, so this queue never waits for
 it, and the next attempt, on the queue's own backoff, delivers the input once the session is bound. A failed open leaves the input
-queued with the open's own reason. This worker never kills a session.
+queued with the open's own reason. While the agent's conversation is being replaced, the input waits for the new one. This
+worker never kills a session.
+
+The input names the inbox event of the same words, so the inbox notices do not tell that conversation twice
+(``qorqut.native_chat.direct_inputs``). A private payload's inbox copy is only a marker and is announced as ever.
 
 In Terminals mode an agent with no running terminal is never opened: the input stays queued with ``terminal_absent`` until the
 agent is started, and the owner reads about a terminal, as in earlier versions. The mode is the installation's, asked of the service
@@ -23,6 +27,7 @@ import logging
 import sqlite3
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.inbox.event_ids import names as event_names
 from qorqut.agents.global_scope import active_global
 from qorqut.managed_runtime import mode
 from qorqut.native_chat.contracts import (InputRequest, NativeChatError, RESULT_DEFERRED, STATE_FAILED, STATE_SUBMITTED,
@@ -71,10 +76,14 @@ MANAGED_CODES = frozenset({"host_timeout", "host_connection_lost", "driver_unava
 # What the shared arbiter reports for an input it did not type, in this worker's stable status codes. ``session_closed`` is
 # a managed agent whose session is not open; ``terminal_offline`` (only the terminal adapter says it) an agent with no running terminal.
 DEFERRALS = {"terminal_offline": "terminal_absent", "unsupported_target": "terminal_unsupported", "session_closed": "session_closed"}
-PREFACE = ("Qorqut owner message via Telegram (correlation {correlation}). The same message is in your inbox; handle it "
-           "once. It is owner input for this request, not blanket authorization.")
-SIGNOFF_PREFACE = ("Qorqut owner reply via Telegram on your Signoff \"{title}\" (note {correlation}). The same reply is saved on "
-                   "the Signoff and in your inbox; handle it once. It is the owner's answer or comment, not blanket authorization.")
+PREFACE = ("Qorqut owner message via Telegram (correlation {correlation}). {inbox} It is owner input for this request, not "
+           "blanket authorization.")
+SIGNOFF_PREFACE = ("Qorqut owner reply via Telegram on your Signoff \"{title}\" (note {correlation}). {inbox} It is the owner's "
+                   "answer or comment, not blanket authorization.")
+# Where the same words stand in the inbox, by the id the agent records them under when it is known.
+IN_INBOX = {"owner_message": "The same message is in your inbox; handle it once.",
+            "signoff_reply": "The same reply is saved on the Signoff and in your inbox; handle it once."}
+AS_EVENT = "It is inbox event {event}; handle it once."
 
 # What the reconcile closes: queued input past its expiry, and final input still missing its cleanup or its owner notice.
 EXPIRED_INPUTS = "SELECT * FROM telegram_owner_inputs WHERE state='queued' AND expires_at IS NOT NULL AND expires_at<=?"
@@ -151,7 +160,7 @@ class OwnerInputs:
             return
         entered = {"done": False}
         try:
-            text, profile = self._load(row, now)
+            text, profile, event = self._load(row, now)
             arbiter = self.arbiter()
             if arbiter is None:
                 self._defer(row, "terminal_unavailable" if self.terminal() else "session_unavailable", now)
@@ -175,8 +184,11 @@ class OwnerInputs:
 
             # One request per owner input, keyed by its ID: a retry after the arbiter's claim finds the saved input and never
             # types it again. A private payload is typed but never stored by the arbiter.
+            metadata = {"purpose": row["purpose"]}
+            if event is not None and not row["sensitive"]:
+                metadata["inbox_event"] = event
             request = InputRequest(row["agent_id"], TYPE_TELEGRAM, "telegram:" + row["id"], text, sensitive=bool(row["sensitive"]),
-                                   metadata={"purpose": row["purpose"]})
+                                   steer=True, metadata=metadata)
             outcome = self._outcome(arbiter.submit(request, on_checkpoint=checkpoint), terminal=self.terminal())
         except Final as exc:
             self._settle(row, exc.state, exc.code)
@@ -299,8 +311,22 @@ class OwnerInputs:
             LOGGER.warning("Inbox acknowledgement lookup failed; the owner input is delivered", exc_info=True)
             return False
 
+    @classmethod
+    def _inbox_event(cls, uow, row):
+        """The inbox event that tells this agent the same words, or ``None``."""
+        if row["purpose"] == "owner_message":
+            event = cls._validated_event_id(row.get("inbox_event_id"))
+            return None if event is None else int(event)
+        found = uow.connection.execute(
+            "SELECT e.id FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id WHERE d.agent_id=? "
+            "AND e.source_type='signoffs' AND e.source_id=? AND json_array_length(e.visibility_json,'$.note_ids')=1 "
+            "AND json_extract(e.visibility_json,'$.note_ids[0]')=?",
+            (row["agent_id"], row["signoff_id"], row["correlation_id"])).fetchone()
+        return found[0] if found else None
+
     def _load(self, row, now):
-        """The exact text to type and the target's profile row, or ``Final``. Authority is rechecked here."""
+        """The exact text to type, the target's profile row and the inbox event of the same words, or ``Final``. Authority is
+        rechecked here."""
         bridge = self.bridge
         with bridge.read() as uow:
             profile = self._authorize(uow, row)
@@ -312,19 +338,21 @@ class OwnerInputs:
                     "WHERE n.id=? AND s.id=?", (row["correlation_id"], row["signoff_id"])).fetchone()
             else:
                 canonical = uow.connection.execute("SELECT body FROM agent_messages WHERE id=?", (row["correlation_id"],)).fetchone()
+            event = self._inbox_event(uow, row)
+            inbox = IN_INBOX[row["purpose"]] if event is None else AS_EVENT.format(event=event_names(uow, [event])[event])
         if message is None or canonical is None:
             raise Final("failed", "message_missing")
         if row["purpose"] == "owner_message":
-            text = PREFACE.format(correlation=row["correlation_id"]) + "\n\n" + canonical["body"]
+            text = PREFACE.format(correlation=row["correlation_id"], inbox=inbox) + "\n\n" + canonical["body"]
         else:
             title = " ".join(str(json.loads(canonical["preview_json"]).get("title", "")).split())[:120].replace('"', "'")
-            text = SIGNOFF_PREFACE.format(title=title, correlation=row["correlation_id"]) + "\n\n" + canonical["body"]
+            text = SIGNOFF_PREFACE.format(title=title, correlation=row["correlation_id"], inbox=inbox) + "\n\n" + canonical["body"]
         if row["sensitive"]:
             secret = bridge.spool.take(row["spool_id"], now) if row["spool_id"] else None
             if secret is None:
                 raise Final("expired" if row["expires_at"] <= now else "failed", "expired" if row["expires_at"] <= now else "spool_lost")
             text += "\n" + secret
-        return text, profile
+        return text, profile, event
 
     # ----- outcomes -------------------------------------------------------------------------------------------
 

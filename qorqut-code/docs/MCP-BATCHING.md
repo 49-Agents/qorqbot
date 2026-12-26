@@ -76,8 +76,8 @@ are in MCP `structuredContent`. The text keeps the full status index and
 prioritizes receipts over verbose data. If details are unavailable in a
 text-only client, verify the record or use a narrower read. Do not repeat
 a successful write to recover missing details.
-If a shortened Task read has `timeline_omitted`, use `timeline_get` on the
-affected Task and its ancestors; another Task read may report unchanged.
+A timeline cut from this text does not count as read: the next `tasks_get` sends
+it again, and `timeline_get` reads it for the affected Task and its ancestors.
 
 For a batch whose outcomes and small identifiers are all that is needed, the caller
 may set top-level `result_detail: "receipts"`. The default remains `full`; use
@@ -89,10 +89,11 @@ may set top-level `result_detail: "receipts"`. The default remains `full`; use
   Timeline delivery (for Task reads, Task writes, and Task/Project-sourced
   `signoffs_input_create`), `inbox_list` conversation-delivery paging/recording,
   and `_extension_notes` delivery/rest-file writes are skipped without advancing
-  delivery revisions. Eligible Task reads/writes and Task/Project-sourced signoff
-  creations mark `timeline_omitted` so a subsequent normal `tasks_get` or
-  `timeline_get` on the affected item (including a Project source) shows the
-  omitted timeline.
+  delivery revisions. A Task read marks `timeline_omitted` when the Task's own
+  timeline holds something the conversation has not seen; eligible Task writes and
+  Task/Project-sourced signoff creations always mark it. A subsequent normal
+  `tasks_get` or `timeline_get` on the affected item (including a Project source)
+  shows the omitted timeline.
 - **Outcome meanings**: `operation_statuses` reflects the actual effect rather
   than treating generic `ok` as complete: `queued` and `dispatching` sends stay
   `queued` and `dispatching` (queued work requires confirmation); `uncertain`,

@@ -205,6 +205,8 @@ class InvocationOptions:
     reason: str | None = None
     # When a message or an email may go out at the earliest (see ``plans.held_until``); kept as a UTC instant.
     not_before: str | None = None
+    # The Tasks the card of this call is about (``signoffs.about``): None when the call says nothing, empty for no Task.
+    about_tasks: tuple[str, ...] | None = None
     # Transport-internal read projection hint. It is deliberately absent from
     # public option schemas: callers select it through MCP response_detail.
     omit_work_briefing: bool = False
@@ -224,6 +226,11 @@ class InvocationOptions:
             object.__setattr__(self, "not_before", moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"))
         if type(self.omit_work_briefing) is not bool:
             raise DomainError("validation_error", "omit_work_briefing must be a boolean")
+        if self.about_tasks is not None:
+            if (not isinstance(self.about_tasks, (list, tuple))
+                    or not all(isinstance(task, str) and 0 < len(task) <= 300 for task in self.about_tasks)):
+                raise DomainError("validation_error", "about_tasks is a list of Task ids, empty for no Task")
+            object.__setattr__(self, "about_tasks", tuple(self.about_tasks))
         if self.idempotency_key is not None and (
                 not isinstance(self.idempotency_key, str) or not self.idempotency_key.strip()
                 or len(self.idempotency_key) > 200 or "\0" in self.idempotency_key):

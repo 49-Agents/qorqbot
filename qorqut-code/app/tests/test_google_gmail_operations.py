@@ -28,8 +28,10 @@ from qorqut.extensions import Extension, ExtensionSet
 from qorqut_google.gmail import CAPABILITY, OPERATIONS, PROGRAM, SENDING, Gmail
 from qorqut_google.gmail import hooks as gmail_hooks, operations as ops
 from qorqut_google.gmail.client import NOT_CONNECTED
+from qorqut_google.gmail.program import GmailMutationProgram
 
-from test_google_gmail_support import (ACCOUNT, ADDRESS, CAPABILITIES, IDENTITY, FakeEngine, FakeHost, agent_context, bare, message,
+from test_google_gmail_program import Control
+from test_google_gmail_support import (ACCOUNT, ADDRESS, CAPABILITIES, IDENTITY, FakeEngine, FakeHost, agent_context, bare, digest_of, message,
                                        path, runtime)
 
 COMPOSE = {"identity_id": "me", "from_address": ADDRESS, "to": ["friend@example.org"], "subject": "Hello", "body": "Hi there"}
@@ -506,15 +508,6 @@ class BuildTests(Base):
                 self.build("google_gmail_send", args)
             self.assertEqual((raised.exception.code, raised.exception.message), ("validation_error", "A sender or recipient address is not valid"))
 
-    def test_an_attachment_name_or_type_that_is_not_plain_is_refused(self):
-        content = b"x"
-        base = {"content_base64": base64.b64encode(content).decode(), "sha256": hashlib.sha256(content).hexdigest()}
-        for broken in ({"filename": "../a.txt", "content_type": "text/plain"}, {"filename": "a\nb", "content_type": "text/plain"},
-                       {"filename": "a.txt", "content_type": "text"}):
-            with self.assertRaises(DomainError) as raised:
-                self.build("google_gmail_send", {**COMPOSE, "attachments": [{**base, **broken}]})
-            self.assertEqual(raised.exception.code, "validation_error")
-
     def test_only_an_agent_can_propose_a_send(self):
         from qorqut_operations.contracts import InvocationContext, Principal
         human = InvocationContext(Principal(self.rt.owner, "human"), global_capabilities=frozenset({CAPABILITY}))
@@ -522,22 +515,6 @@ class BuildTests(Base):
         with self.assertRaises(DomainError) as raised:
             self.build("google_gmail_send", ctx=human)
         self.assertEqual(raised.exception.code, "forbidden")
-
-    def test_attachments_show_names_and_hashes_only_and_must_match_their_hash(self):
-        content = b"%PDF-1"
-        attachment = {"filename": "a.pdf", "content_base64": base64.b64encode(content).decode(), "content_type": "application/pdf",
-                      "sha256": hashlib.sha256(content).hexdigest()}
-
-        plan = self.build("google_gmail_send", {**COMPOSE, "attachments": [attachment]})
-        shown = json.dumps(plain(plan.preview))
-
-        self.assertIn("a.pdf", shown)
-        self.assertNotIn(attachment["content_base64"], shown)
-        self.assertEqual(plain(plan.arguments)["attachments"], [attachment])
-        for broken in ({**attachment, "sha256": "0" * 64}, {**attachment, "content_base64": "!!!"}):
-            with self.assertRaises(DomainError) as raised:
-                self.build("google_gmail_send", {**COMPOSE, "attachments": [broken]})
-            self.assertEqual(raised.exception.code, "validation_error")
 
     def test_without_the_program_worker_nothing_is_proposed_and_the_refusal_is_fixed(self):
         with self.rt.database.transaction() as uow:
@@ -615,6 +592,67 @@ class ApproveAndReviseTests(Base):
         self.assertEqual(plain(job.values)["arguments_json"]["account_id"], ACCOUNT)
         self.assertNotEqual(job.resource.resource_id, [i for i in plan.changes if i.resource.resource_type == "jobs"][0].resource.resource_id)
 
+
+
+class AttachmentTests(Base):
+    """The same rules as Fastmail, plus what only Gmail has: the assembled message must fit."""
+    database = True
+
+    def propose(self, data, name="report.pdf"):
+        file = self.rt.paths.agent_workspace(self.rt.agent) / "exports" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+        args = {**COMPOSE, "attachments": [{"source": {"type": "workspace", "path": "exports/" + name},
+                                            "expected_sha256": hashlib.sha256(data).hexdigest()}]}
+        self.rt.registry.bind_arguments("google_gmail_send", args)
+        return self.build("google_gmail_send", args)
+
+    def test_the_send_posts_the_fixed_copy_and_a_mail_gmail_cannot_carry_is_refused(self):
+        data = b"%PDF-1.4 report"
+        plan = self.propose(data)
+        (change,) = [item for item in plan.changes if item.resource.resource_type == "jobs"]
+        control = Control([], arguments=plain(plan.arguments))
+        control.job["definition_ref_json"] = plain(change.values)["definition_ref_json"]
+        self.engine.routes[("POST", path("actions"))] = lambda params, body: {
+            "request_id": body["request_id"], "account_id": ACCOUNT, "action": "send", "state": "completed", "updated_at": "t",
+            "digest": digest_of(body), "result": {}}
+        program = GmailMutationProgram(self.ops)
+        program._authorize = lambda control, args, uow: None
+        program.run(control, control.args)
+        ((_, _, _, posted),) = self.engine.posts()
+        self.assertEqual(posted["attachments"], [{"filename": "report.pdf", "content_type": "application/pdf",
+                                                  "sha256": hashlib.sha256(data).hexdigest(),
+                                                  "data_base64": base64.b64encode(data).decode()}])
+        # 19 MiB is under the engine's 20 MiB for files, and still too large once Gmail's message is assembled.
+        with self.assertRaises(DomainError) as raised:
+            self.propose(bytes(19 * 1024 * 1024), name="large.bin")
+        self.assertIn("Gmail takes 25.0 MiB", raised.exception.message)
+
+    def test_a_card_whose_file_was_typed_into_the_call_cannot_be_approved(self):
+        plan = self.build("google_gmail_send")
+        old = SimpleNamespace(operation_name="google_gmail_send", changes=plan.changes, arguments={**plain(plan.arguments), "attachments": [
+            {"filename": "a.txt", "content_base64": "eA==", "content_type": "text/plain", "sha256": "0" * 64}]})
+        with self.rt.database.read() as uow, self.assertRaises(DomainError) as raised:
+            self.ops.validate_targets(agent_context(), old, uow)
+        self.assertEqual(raised.exception.code, "revision_conflict")
+
+
+class WhatBecameOfAMailTests(Base):
+    """The shared rules are tested with Fastmail; here that the Gmail tools are wired to them, old job names included."""
+    database = True
+
+    def test_a_queued_send_is_told_to_a_like_proposal_and_its_receipt_says_sent(self):
+        with self.rt.database.transaction() as uow:
+            job_id = self.ops.apply(self.context(), self.build("google_gmail_send"), uow)["job_id"]
+        with self.uow() as uow:
+            plan = self.rt.registry.get("google_gmail_send").prepare(self.context(), MUTATION_ARGS["google_gmail_send"], None, uow)
+        (told,) = [fact for fact in plain(plan.preview)["facts"] if fact.get("answer")]
+        self.assertEqual(told["text"], f"not sent yet, job {job_id}")
+        self.engine.routes[("GET", path("actions/" + job_id))] = {
+            "request_id": job_id, "state": "completed", "result": {"draft_id": "r9", "submission": {"emailId": "m9"}}}
+        inside = self.read("google_gmail_receipt_get", {"request_id": job_id})
+        self.assertEqual(inside, self.ops.read_outside("google_gmail_receipt_get", self.context(), {"request_id": job_id}))
+        self.assertEqual((inside["mail"], inside["sent_id"]), ("sent", "m9"))
 
 
 OLD_PROGRAM_DIGEST = "35816595f0e785b6f682be424408a3427ca02a43f634e07df255404655a1ce8a"

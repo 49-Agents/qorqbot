@@ -2,6 +2,8 @@
 
 The result keeps the kind ``account_email`` and the stage names the dashboard's Signoff card already knows."""
 
+from qorqut.signoffs.mail_state import look_up, sent_id
+
 from .operations import PROGRAM, SENDING, canonical
 
 
@@ -32,6 +34,10 @@ def gmail_outcome(row, uow, *, detail=False):
     else:
         stage = 'queued' if job['state'] == 'queued' else 'running'
     result.update(stage=stage, provider_submission_accepted=stage == 'submitted')
+    if stage == 'submitted' and sent_id(receipt):
+        result['sent_id'] = sent_id(receipt)
+    elif stage == 'unconfirmed':
+        result.update(job_id=job_id, look_up=look_up('google_gmail'))
     if error.get('code'):
         result['error'] = {'code': error['code'], 'retryable': bool(error.get('retryable'))}
     return result

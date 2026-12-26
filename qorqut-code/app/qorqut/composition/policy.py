@@ -163,7 +163,7 @@ SCHEDULES_SIGNOFF = frozenset({"schedules_session_set", "schedules_script_set"})
 # have neither.
 SCHEDULES_RECIPIENT = frozenset({"schedules_message_snooze", "schedules_message_dismiss"})
 SCHEDULES_DIRECT = frozenset({
-    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now",
+    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now", "schedules_tasks_set",
     "schedules_list", "schedules_get", "schedules_history", *SCHEDULES_RECIPIENT,
     # Script schedules (routines): stop and costs are direct; a Global script also needs manage_global_routines (the handler checks).
     "schedules_script_stop", "schedules_script_costs", "schedules_preview",
@@ -505,7 +505,7 @@ def _sessions(name, defaults, overrides, registry, *, role_id, scope, resolve):
         if role_id != ORDUBASHY_ROLE or 'deny' in (defaults.get(name), overrides.get(name)):
             return PolicyDecision('deny', 'sessions_manager_only')
         return PolicyDecision('signoff' if name in SESSION_SIGNOFF_OPERATIONS else 'allow', 'sessions_manager')
-    if name == 'session_report':
+    if name in ('session_report', 'public_act_check'):
         return PolicyDecision('allow' if role_id == SESSION_ROLE else 'deny', 'sessions_report_role')
     if role_id == SESSION_ROLE:
         if name in SESSION_MESSAGE_OPERATIONS:

@@ -64,7 +64,6 @@ class AttentionTests(unittest.TestCase):
         self.runtime.application.ordubashy_attention = self.attention
         self.delivery = AttentionRuntime(self.runtime)
         self.delivery._now = lambda: NOW
-        self.delivery._verified_consumer = Mock(return_value=True)
         self.delivery._text = lambda *_: 'Current task reminder'
         self.attention.board_mode = Mock(return_value='normal')
         def counted(uow, agent):
@@ -146,27 +145,6 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT count(*) FROM independent_write').fetchone()[0], 1)
         chat.arbiter.admit_nudge.assert_called_once()
 
-    def test_hook_only_reconciles_requesting_board_and_its_expired_claims(self):
-        self.agent('requesting')
-        self.due('requesting')
-        self.expired('requesting', 10)
-        self.expired('requesting', 11, begun=True)
-        for index in range(60):
-            agent = f'unrelated-{index}'
-            self.agent(agent)
-            self.expired(agent, 10)
-            self.expired(agent, 11, begun=True)
-        before = [dict(row) for row in self.conn.execute("SELECT * FROM agent_attention WHERE agent_id<>'requesting'")]
-        claim = self.delivery.hook_claim('requesting', 'reg-requesting', 'session-requesting')
-        self.assertIsNone(claim)
-        self.assertEqual(self.row('requesting-10')['state'], 'pending')
-        self.assertEqual(self.row('requesting-11')['state'], 'uncertain')
-        self.assertEqual(self.conn.execute("SELECT count(*) FROM attention_reminders WHERE agent_id<>'requesting' "
-                                          "AND state='claimed'").fetchone()[0], 120)
-        after = [dict(row) for row in self.conn.execute("SELECT * FROM agent_attention WHERE agent_id<>'requesting'")]
-        self.assertEqual(before, after)
-        self.assertEqual({call.args[1] for call in self.attention.board_mode.call_args_list} - {'requesting'}, set())
-
     def test_background_pass_still_recovers_every_board(self):
         for agent in ('first', 'idle'):
             self.agent(agent)
@@ -247,16 +225,10 @@ class AttentionTests(unittest.TestCase):
         with self.database.transaction() as uow:
             self.assertEqual(self.attention.release_project(uow, 'acme', 'owner'), 0)   # nothing left to remove
 
-    def test_registration_and_native_consumer_checks_still_precede_work(self):
-        self.agent('first')
-        self.assertIsNone(self.delivery.hook_claim('first', 'wrong', 'session-first'))
-        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'wrong-session'))
-        self.delivery._verified_consumer.return_value = False
-        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'session-first'))
-        self.attention.board_mode.assert_not_called()
-        # The clock was not advanced and no occurrence recorded for a caller that is not this board's session.
-        self.assertEqual(self.conn.execute('SELECT count(*) FROM attention_reminders').fetchone()[0], 0)
-        self.assertIsNone(self.conn.execute("SELECT board_due_at FROM agent_attention WHERE agent_id='first'").fetchone()[0])
+    def regular_pass(self, *agents):
+        with patch('qorqut.agents.attention.enrolled_boards', return_value=list(agents)):
+            with self.database.transaction() as uow:
+                self.delivery.reconcile(uow)
 
     def chat_session(self, agent):
         if 'desired_state' not in {row[1] for row in self.conn.execute('PRAGMA table_info(native_session_owners)')}:
@@ -274,7 +246,7 @@ class AttentionTests(unittest.TestCase):
         chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
         return session
 
-    def test_due_board_reminder_is_not_claimed_by_hook_and_stays_available_to_chat(self):
+    def test_a_due_board_reminder_is_typed_once_and_not_again_for_an_unchanged_board(self):
         self.agent('first')
         self.due('first')
         session = self.chat_session('first')
@@ -289,7 +261,7 @@ class AttentionTests(unittest.TestCase):
                               (str(uuid4()), agent, source_key, 'submitted', None, None, 1, 1, self.delivery._now(), self.delivery._now()))
             return {}
         self.runtime.native_chat.arbiter.admit_nudge = Mock(side_effect=admit)
-        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'session-first'))
+        self.regular_pass('first')
         rows = [dict(row) for row in self.conn.execute("SELECT id,state,route FROM attention_reminders WHERE agent_id='first'")]
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]['state'], rows[0]['route']), ('pending', None))
@@ -297,8 +269,8 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(sent, [('first', 'attention:' + rows[0]['id'], 'Current task reminder', session['id'])])
         self.assertEqual(self.row(rows[0]['id'])['state'], 'submitted')
         self.assertEqual(self.attention.state(NS(connection=self.conn), 'first')['board_reminded_key'], 'board-key')
-        # An unchanged board is not reminded again by chat or hook.
-        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'session-first'))
+        # An unchanged board is not reminded again.
+        self.regular_pass('first')
         self.delivery.send_due({'agent_id': 'first'})
         self.assertEqual(len(sent), 1)
 
@@ -570,13 +542,13 @@ class TodoSummaryTests(unittest.TestCase):
         self.assertEqual([item['task']['id'] for item in items], ['work', 'project-work', 'later'])
 
     def test_detail_and_unreadable_tasks_do_not_load_summary_workers(self):
-        with patch('qorqut.agents.attention.People') as people:
+        with patch('qorqut.agents.attention.Attention.task_summary') as summary:
             detail = self.invoke('attention_get', {'projection': 'detail', 'limit': 1})
             self.assertEqual(len(detail['items']), 1)
             self.assertEqual(len(self.invoke('todo_get', {})['items']), 3)
             self.policy.modes['tasks_get'] = 'deny'
             self.assertEqual(self.invoke('todo_get', {'projection': 'summary'})['items'], [])
-            people.assert_not_called()
+            summary.assert_not_called()
             projection = self.app.registry.get('attention_get').input_schema['properties']['projection']['enum']
             self.assertEqual(tuple(projection), ('detail', 'summary'))
 

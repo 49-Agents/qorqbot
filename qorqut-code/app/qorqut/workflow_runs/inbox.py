@@ -43,13 +43,13 @@ def visible(ctx, row, uow) -> bool:
                                   (row['id'], ctx.principal_id)).fetchone() is not None
 
 
-def tell(uow, kind: str, source_id: str, summary: str, to, *, actor_id=None) -> int | None:
+def tell(uow, kind: str, source_id: str, summary: str, to, *, actor_id=None, visibility=None) -> int | None:
     """Write one event required for ``to`` (an agent id, or None for nobody), cut to the inbox's summary limit. The acting
     principal is never told. Returns the event id, or None when nobody is addressed."""
     if not to:
         return None
     return emit_event(uow, project_id=None, source_type=SOURCE_TYPE, source_id=source_id, source_revision=1, actor_id=actor_id,
-                      event_type=kind, summary=clip(summary), required=[to])
+                      event_type=kind, summary=clip(summary), required=[to], visibility=visibility)
 
 
 def tell_coordinator(uow, kind: str, source_id: str, summary: str, *, actor_id=None) -> int | None:

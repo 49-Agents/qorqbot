@@ -16,9 +16,12 @@ only supplies the operation, its exact preview and the recheck of agent, binding
 
 from __future__ import annotations
 
+from functools import partial
+
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
+from qorqut.signoffs.chat_sends import chat_sends
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
@@ -52,7 +55,9 @@ READ_DESCRIPTION = (
     "tool never sends; status.sending_mode tells how sending works on this installation. Name search ignores accents, "
     "case and the order of words, and lists each person once. A search that finds nothing may add near_spellings (chats whose names are only "
     "spelled alike, in this or another alphabet, and may be other people) and left_out (how many since, chat_id, sent_from "
-    "or sent_until kept out, and with, the complete call that shows them). Long message text is previewed. "
+    "or sent_until kept out, and with, the complete call that shows them). Each chat a name search offers has "
+    "qorqbot_sent: Qorqbot's own confirmed sends there from this installation's personal WhatsApp, with their Tasks; "
+    "messages typed on the phone are not counted. For more_tasks, search the chat's id. Long message text is previewed. "
     "For text_truncated, open the current full message with action messages, chat_id, message_id (id) and sent_at.")
 READ_ARGUMENTS = schema({
     "action": {"type": "string", "enum": list(ACTIONS), "description": "One of status, chats, messages, changes, sent."},
@@ -70,6 +75,9 @@ READ_ARGUMENTS = schema({
     "after_chat": {"type": "string", "description": "next_after from chats, keeping the same query and since."},
     "since": {"type": ["integer", "string"], "description": "For chats or sent: only items at or after "
                                                             "this time, as Unix seconds or an ISO-8601 time with offset."},
+    "about_tasks": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "description": "For a chats search: the Task ids you will write about. A chat with a confirmed send "
+                                   "for one says sent_for_about_tasks."},
     "after": {"type": "integer", "description": "changes cursor; use status.high_water_cursor to track only subsequent "
                                                 "changes."},
     "limit": {"type": "integer", "description": "Page size; chat search defaults to 10, sent to 5 (max 20), others to 50; maximum 100."},
@@ -158,8 +166,12 @@ class WhatsAppSendOperations:
         request = plain(args)
         rules = privacy.read(self.paths.instance_root)
         client = self.reader_factory(value["socket"])
-        if request.get("action") == "chats" and request.get("query"):
-            return search_chats(client, request, rules)
+        search = request.get("action") == "chats" and request.get("query")
+        if request.get("about_tasks") and not search:
+            raise DomainError("validation_error", "about_tasks goes with a chats search (query) only")
+        if search:
+            return search_chats(client, request, rules, partial(
+                chat_sends, self.app, ctx, uow, PROGRAM, about=request.get("about_tasks", ()), full={request["query"]}))
         if request.get("action") == "messages" and request.get("query"):
             return search_messages(client, request, rules)
         answer = plain(client.read(message_request(request)))

@@ -5,13 +5,12 @@ import hashlib
 import logging
 import re
 import threading
-import time
-from contextlib import contextmanager
 from dataclasses import replace
 import json
 from uuid import UUID
 
 import anyio
+import yaml
 from mcp import types
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
@@ -28,44 +27,21 @@ from qorqut_operations.application.batches import NAME as BATCH_NAME
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
 from qorqut.browser.operations import AGENT_BROWSER_MANAGE, BROWSER_OPERATION, WEBSITE_SIGN_IN
 from qorqut.composition import public_ids as public_names
+from qorqut.domains.timeline_delivery import answering
 from qorqut.errors import domain_error_from_agentic
 from qorqut.native_chat.references import MAX_MESSAGE_CHARS, InputError, normalize
 from qorqut.native_chat.user_input import NAME as SHOW_OPERATION
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
-from . import batches, lean, mcp_outcomes, mcp_presentation, mcp_reads
+from . import batches, call_timing, lean, mcp_outcomes, mcp_presentation, mcp_reads
 
 logger = logging.getLogger(__name__)
 
-SLOW_TOOL_MS = 250
 # The Task operations whose result tells the coordinator whether the done Task they name has its Action.
 TIMELINE_WRITES = frozenset({"tasks_create", "tasks_update", "signoffs_input_create"})
 # The operation whose result tells the coordinator to check the item, and what is below it, for work his Action makes stale.
 STALE_CHECK_OPERATION = "actions_record"
-
-
-@contextmanager
-def _phase(timing, key):
-    """Record one phase's elapsed milliseconds in this call's own timing dict, including when it fails."""
-    started = time.perf_counter()
-    try:
-        yield
-    finally:
-        timing[key] = (time.perf_counter() - started) * 1000
-
-
-def _log_slow_tool(timing, request_id, started):
-    # Best effort and fixed fields only: never arguments, responses, headers, principals or exception text. These
-    # clocks cover _single_result, not HTTP authentication or the SDK's final wire serialization. The total also
-    # includes worker queue wait and presentation, so configuration + execution need not equal it.
-    try:
-        total = (time.perf_counter() - started) * 1000
-        if total >= SLOW_TOOL_MS:
-            logger.warning("MCP tool slow: operation=%s request_id=%s configuration_ms=%.1f execution_ms=%.1f total_tool_ms=%.1f",
-                timing["operation"], request_id, timing["configuration_ms"], timing["execution_ms"], total)
-    except Exception:
-        pass
 
 
 OVERSEER_SESSION_OPERATIONS = frozenset({
@@ -133,10 +109,15 @@ REASON_SCHEMA = {"type": "string", "minLength": 1, "maxLength": REASON_LIMIT,
                                 "carried out."}
 # The operation that raises a card itself; every other one raises its card when its call waits for the owner.
 CARD_OPERATION = "signoffs_input_create"
+# What raises a card or links one to a Task, beside any change held for approval. A send's card is linked by a second call.
+CARD_AND_LINK_OPERATIONS = (CARD_OPERATION, "signoffs_source_link")
 # Offered with those cards to a caller who may use ``request_user_input``, and taken from the call by ``split_chat_message``.
 LINES_KEPT = 1000
 CHAT_MESSAGE_SCHEMA = {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE_CHARS,
                        "description": "Your chat line: the owner sees it in Chat with this call's card under it."}
+# Offered on the same calls that raise a card, and taken from the call by ``split_about_tasks``.
+ABOUT_TASKS_SCHEMA = {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                      "description": "The Task ids this call's card is about, or [] for no Task. Nothing waits on them."}
 # The options that name a record: which one is a public id and which is an internal id is decided by the resolver.
 OPTION_IDS = ("project_id", "review_project_id", "supersedes_signoff_id")
 
@@ -189,6 +170,16 @@ def split_chat_message(descriptor, arguments):
     return {key: value for key, value in arguments.items() if key != "chat_message"}, message
 
 
+def split_about_tasks(descriptor, arguments):
+    """The arguments without ``about_tasks``, the Tasks this call's card is about, and that list (``None`` when it was left
+    out). The engine checks the ids before a card exists. An operation with such an argument of its own keeps it."""
+    if (not isinstance(arguments, dict) or "about_tasks" not in arguments
+            or not (descriptor.supports_signoff or descriptor.name == CARD_OPERATION)
+            or "about_tasks" in descriptor.input_schema.get("properties", {})):
+        return arguments, None
+    return {key: value for key, value in arguments.items() if key != "about_tasks"}, arguments["about_tasks"]
+
+
 def own_project(descriptor):
     """Whether ``project_id`` is this operation's own argument and not the scope option, so it stays in the arguments.
 
@@ -217,10 +208,13 @@ TRANSPORT_ARGUMENTS = frozenset({"response_detail", "tool_names", "sections", "i
 
 TASK_TIMELINE_SCHEMA = {
     "type": "string", "enum": ["normal", "omit"], "default": "normal",
-    "description": ("For a routine status-only read, omit skips the Task/parent/Project timeline and does not mark "
-                    "it delivered. Before acting on the Task, read its timeline with timeline_detail=normal "
-                    "or timeline_get. The default normal keeps existing timeline delivery behavior."),
+    "description": ("For a routine status-only read, omit leaves out the Project's and parent Tasks' timelines only: the "
+                    "Task's own entries come when new to you or changed. timeline_omitted names the levels left out and "
+                    "which you have not seen; read those before acting. normal (default) sends every level."),
 }
+# How a status read says to read what it left out, and what a receipt-only read says of a Task it could tell more about.
+TASK_TIMELINE_READ = "tasks_get timeline_detail=normal"
+TASK_TIMELINE_UNSEEN = "Task timeline changes you have not seen"
 
 
 def split_task_timeline(name, arguments):
@@ -392,6 +386,8 @@ def tool_schema(registry, name, *, asks_owner=False, shows_cards=False):
         else:
             schema["properties"].setdefault("reason", REASON_SCHEMA)
             required.add("reason")
+    if asks_owner or descriptor.name == CARD_OPERATION:
+        schema["properties"].setdefault("about_tasks", ABOUT_TASKS_SCHEMA)
     if shows_cards and (asks_owner or descriptor.name == CARD_OPERATION):
         schema["properties"].setdefault("chat_message", CHAT_MESSAGE_SCHEMA)
     if descriptor.name == "project_archive":
@@ -718,20 +714,27 @@ class MCPTransport:
             except DomainError as exc:
                 raise McpError(types.ErrorData(code=-32000, message=exc.message, data=exc.to_dict())) from exc
 
-        @self.server.call_tool(validate_input=False)
-        async def call_tool(name, arguments):
+        async def answer(name, arguments):
             if name == BATCH_NAME:
+                started, checks, calls = call_timing.now(), {}, 0
+
+                async def authorize():
+                    with call_timing.phase(checks, "checks_ms"):
+                        return await self._authorize_batch()
                 try:
-                    await self._authorize_batch()
+                    await authorize()
                     arguments = self.runtime.registry.bind_arguments(name, arguments)
                     batches.validate_entries(arguments, self.runtime.registry)
-                    value = await batches.execute(arguments, invoke=self._single_result, authorize=self._authorize_batch, registry=self.runtime.registry)
+                    calls = len(arguments["operations"])
+                    value = await batches.execute(arguments, invoke=self._single_result, authorize=authorize, registry=self.runtime.registry)
                 except DomainError as exc:
                     value = OperationResult.failure(exc, request_id=new_id()).to_dict()
                 except Exception:
                     request_id = new_id()
                     logger.exception("MCP batch failed: %s", request_id)
                     value = OperationResult.failure(DomainError("internal_error", "The batch failed; use its correlation ID for diagnosis"), request_id=request_id).to_dict()
+                call_timing.batch_finished(name, value.get("request_id"), calls, self._admission_ms(),
+                                           checks.get("checks_ms", 0.0), started)
             else:
                 value = await self._single_result(name, arguments)
             wire = whole = mcp_presentation.finalize(value)
@@ -750,6 +753,16 @@ class MCPTransport:
             if name == BATCH_NAME:
                 blocks[0].text = mcp_outcomes.name_lost_lines(whole, blocks[0].text)
             return types.CallToolResult(content=blocks, structuredContent=structured, isError=value["status"] == "error")
+
+        @self.server.call_tool(validate_input=False)
+        async def call_tool(name, arguments):
+            # A timeline counts as read only once the answer that goes out holds it: cut to size, kept as receipts or
+            # shortened after a batch error, it is sent again by the next read.
+            with answering() as waiting:
+                result = await answer(name, arguments)
+            if waiting:
+                await self._record_timelines(waiting, result.content[0].text)
+            return result
 
         # The SDK resolves every called tool in one definition cache shared by all callers of this server and, on a
         # miss, runs the whole tools/list handler inside the tools/call, then replaces the cache with that caller's
@@ -865,8 +878,7 @@ class MCPTransport:
 
     async def _single_result(self, name, arguments, actor=None, *, deliver_context=True):
         request_id = new_id()
-        timing = {"operation": "unknown", "configuration_ms": 0.0, "execution_ms": 0.0}
-        started = time.perf_counter()
+        timing = call_timing.start(self._admission_ms() if actor is None else 0.0)     # a batch entry had none of its own
         try:
             value = await (self._single_result_timed(name, arguments, actor, request_id, timing)
                            if deliver_context else
@@ -884,6 +896,7 @@ class MCPTransport:
                 except Exception:
                     inbox_delivery = None
                     logger.exception("Inbox delivery failed for %s", request_id)
+            shaping = call_timing.now()
             value = self._public_names(name, value, request_id)
             if (timing["operation"] == BROWSER_OPERATION and isinstance(arguments, dict)
                     and (arguments.get("action") == "command"
@@ -895,6 +908,7 @@ class MCPTransport:
             if lean_call:
                 value = lean.shape(lean_call, value)
             value = mcp_outcomes.whole_line(value, self._bounded(name, value, request_id), card=timing["operation"] != SHOW_OPERATION)
+            call_timing.since(timing, "shaping_ms", shaping)
             if inbox_delivery:
                 try:
                     await anyio.to_thread.run_sync(inbox_delivery.record, agent, conversation, value)
@@ -906,7 +920,14 @@ class MCPTransport:
                 value = await self._extension_notes(name, timing["operation"], value, actor, request_id)
             return value
         finally:
-            _log_slow_tool(timing, request_id, started)
+            call_timing.finish(timing, request_id)
+
+    def _admission_ms(self):
+        """How long this request's authentication took (``__call__``), its wait for a worker thread included."""
+        try:
+            return self.server.request_context.request.scope.get("qorqut.admission_ms", 0.0)
+        except (LookupError, AttributeError):
+            return 0.0
 
     def _lean_call(self, operation, arguments, actor):
         """This call as ``lean`` needs it; ``None`` for a caller that is not an agent, or a call that never got that far."""
@@ -1018,11 +1039,13 @@ class MCPTransport:
                              else ("project_id",) if own_project(descriptor) else ())
             arguments, reason = split_reason(descriptor, arguments)
             arguments, chat_message = split_chat_message(descriptor, arguments)
+            arguments, about_tasks = split_about_tasks(descriptor, arguments)
             called_at = self.runtime.application.signoffs.clock() if chat_message is not None else None
             args, options = split_options(arguments, domain_fields=domain_fields, resolve=self._option_record)
-            options = replace(options, reason=reason)
-            self.caller.validate_options(actor, canonical_name, options)
-            self.caller.validate_arguments(actor, canonical_name, args)
+            options = replace(options, reason=reason, about_tasks=about_tasks)
+            with call_timing.phase(timing, "checks_ms"):
+                self.caller.validate_options(actor, canonical_name, options)
+                self.caller.validate_arguments(actor, canonical_name, args)
             notes_limit = args.get("notes_limit")
             omit_task_notes = (canonical_name == "tasks_get" and isinstance(self.caller, RegisteredAgentCaller)
                                and ("notes_limit" not in args or (type(notes_limit) is int and notes_limit == 0)))
@@ -1040,8 +1063,9 @@ class MCPTransport:
                 # The per-use authority gate reads the database; it runs here, on the worker thread that is about
                 # to use that authority, instead of blocking the event loop that serves every other request.
                 if gate_authority:
-                    self.runtime.require_authority()
-                with _phase(timing, "configuration_ms"):
+                    with call_timing.phase(timing, "checks_ms"):
+                        self.runtime.require_authority()
+                with call_timing.phase(timing, "configuration_ms"):
                     binding = (self.caller.attention_binding(actor, request_context.request.headers, request_context.meta)
                                if requires_binding else None)
                     if binding is not None:
@@ -1052,7 +1076,7 @@ class MCPTransport:
                 # Bind application observation to this transport call's
                 # correlation ID after trusted context resolution.
                 context = replace(context, request_id=request_id)
-                with _phase(timing, "execution_ms"):
+                with call_timing.phase(timing, "execution_ms"):
                     if bridge_operation:
                         from qorqut_agentic.errors import AgenticError
                         self.runtime.registry.bind_arguments(canonical_name, args)
@@ -1098,7 +1122,7 @@ class MCPTransport:
                         return OperationResult.ok(value, request_id=request_id)
                     effect_dispatched = descriptor.effect_kind != "read"
                     return self.runtime.application.invoke(context, name, read_args, options)
-            result = await anyio.to_thread.run_sync(invoke)
+            result = await call_timing.in_worker(timing, invoke)
             presentation_args = args
             if (canonical_name == "tasks_outcome_report" and result.status == "ok" and detail != "full"
                     and not public_ids.is_internal(args.get("outcome_id"))):
@@ -1111,10 +1135,12 @@ class MCPTransport:
             if (canonical_name == "tasks_get" and isinstance(self.caller, RegisteredAgentCaller)
                     and args.get("include_settled_outcomes") is not True):
                 presentation_value = unsettled_task_outcomes(presentation_value)
+            shaping = call_timing.now()
             presented = mcp_presentation.present(canonical_name, presentation_value, detail,
                 tool_names=tool_names, sections=sections, arguments=presentation_args)
             if omit_task_notes:
                 presented = task_notes_pointer(presented)
+            call_timing.since(timing, "shaping_ms", shaping)
             if canonical_name in {"tasks_update", "tasks_complete", "attention_add", "todo_add"} and result.status == "ok":
                 # Guidance is optional presentation after commit, outside the
                 # database writer. A failed read cannot undo a saved operation.
@@ -1148,27 +1174,8 @@ class MCPTransport:
                 presented = self.read_revalidation.present(requested=read_token, binding=binding,
                     canonical=result.to_dict(), presented=presented)
             if canonical_name == "tasks_get" and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
-                # The timelines above the Task ride with the read: the Project, each parent Task, the Task. Agent
-                # reads only; the dashboard's and internal reads of a Task stay as they are. Best effort after the read.
-                if (timeline_detail == "omit" or not deliver_context) and isinstance(presented.get("data"), dict):
-                    # Skipping presentation is not delivery: the next normal read must still carry any changed context.
-                    presented = {**presented, "data": {**presented["data"], "timeline_omitted": {
-                        "reason": "receipt-only batch" if not deliver_context else "requested status-only read",
-                        "read_with": "tasks_get with timeline_detail=normal; timeline_get reads an individual item"}}}
-                elif deliver_context and timeline_detail != "omit":
-                    try:
-                        request = self.server.request_context
-                        task = (result.to_dict().get("data") or {}).get("task")
-                        delivery = getattr(self.runtime, "timeline_delivery", None)
-                        if delivery and isinstance(task, dict) and isinstance(presented.get("data"), dict):
-                            # A not_modified re-read gets the chain only when some level changed for this conversation.
-                            send = delivery.chain_if_changed if presented["data"].get("not_modified") else delivery.chain
-                            chain = await anyio.to_thread.run_sync(send, actor.principal.id,
-                                conversation_id(request.request.headers, request.meta), task, context)
-                            if chain is not None:
-                                presented = {**presented, "data": {**presented["data"], "timeline": chain}}
-                    except Exception:
-                        logger.exception("Timeline delivery failed for %s", request_id)
+                presented = await self._task_timeline(presented, result, timeline_detail, deliver_context, actor, context,
+                                                      request_id)
             if canonical_name in TIMELINE_WRITES and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
                 if deliver_context:
                     presented = await self._write_timeline(presented, canonical_name, args, context, result, actor, request_id)
@@ -1176,8 +1183,12 @@ class MCPTransport:
                     presented = self._omit_write_timeline(presented, canonical_name, args, result)
             if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
                 presented = await self._stale_check_hint(presented, context, request_id)
+            if result.status == "signoff_required" or canonical_name in CARD_AND_LINK_OPERATIONS and result.status == "ok":
+                presented = await self._changed_since(presented, result, context, request_id)
             if chat_message is not None and result.status != "error":
                 presented = await self._show_card(presented, result, chat_message, called_at, actor, request_id)
+            if about_tasks is None and result.status != "error":
+                presented = await self._name_no_task(presented, canonical_name, args, context, result, request_id)
             return await self._recoverable(presented, known_operation, name, renamed, context)
         except DomainError as exc:
             if result is None:
@@ -1200,6 +1211,58 @@ class MCPTransport:
         failure = (mcp_outcomes.uncertain_effect() if effect_dispatched else
                    DomainError("internal_error", "The operation failed; use its correlation ID for diagnosis"))
         return OperationResult.failure(failure, request_id=request_id).to_dict()
+
+    async def _task_timeline(self, presented, result, detail, deliver_context, actor, context, request_id):
+        """What rides with an agent's Task read of the timelines: the Project, each parent Task, the Task. A status read
+        (``timeline_detail=omit``) carries the Task's own level only and names the levels above that hold something; a
+        receipt-only read carries none and only says whether the Task's own level holds something unseen. Agent reads only,
+        best effort after the read; the dashboard's and internal reads of a Task stay as they are."""
+        data = presented.get("data")
+        if not isinstance(data, dict):
+            return presented
+        # A look that fails must not read as "nothing was left out".
+        added = ({"timeline_omitted": "not checked"} if not deliver_context
+                 else {"timeline_omitted": {"read_with": TASK_TIMELINE_READ}} if detail == "omit" else {})
+        try:
+            delivery = getattr(self.runtime, "timeline_delivery", None)
+            task = (result.to_dict().get("data") or {}).get("task")
+            if delivery and isinstance(task, dict):
+                request = self.server.request_context
+                who = actor.principal.id, conversation_id(request.request.headers, request.meta)
+                # A not_modified re-read gets text only when a level changed for this conversation.
+                unchanged = bool(data.get("not_modified"))
+                if not deliver_context:
+                    unseen = await anyio.to_thread.run_sync(delivery.unseen, *who, task)
+                    added = {"timeline_omitted": TASK_TIMELINE_UNSEEN} if unseen else {}
+                elif detail == "omit":
+                    text, above = await anyio.to_thread.run_sync(delivery.status_read, *who, task, context, unchanged)
+                    if unchanged:
+                        above.pop("unchanged", None)
+                    added = {"timeline": text} if text is not None else {}
+                    if above:
+                        added["timeline_omitted"] = {**above, "read_with": TASK_TIMELINE_READ}
+                else:
+                    send = delivery.chain_if_changed if unchanged else delivery.chain
+                    chain = await anyio.to_thread.run_sync(send, *who, task, context)
+                    added = {"timeline": chain} if chain is not None else {}
+        except Exception:
+            logger.exception("Timeline delivery failed for %s", request_id)
+        return {**presented, "data": {**data, **added}} if added else presented
+
+    async def _record_timelines(self, waiting, text):
+        """Record what ``text``, the answer as it goes out, holds of the timelines this call delivered. Above the largest
+        accepted size the client may keep the answer in a file, so none of it counts as read."""
+        if len(text) > mcp_outcomes.LARGEST_ACCEPTED:
+            return
+
+        def record():
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)      # a full answer takes the Python one 50 ms
+            answer = yaml.load(text, Loader=loader) if text.startswith("response_detail: text\n") else json.loads(text)
+            self.runtime.timeline_delivery.record_answered(waiting, answer)
+        try:
+            await anyio.to_thread.run_sync(record)
+        except Exception:
+            logger.exception("Timeline delivery record failed")
 
     @staticmethod
     def _omit_write_timeline(presented, name, args, result):
@@ -1251,7 +1314,7 @@ class MCPTransport:
         return presented
 
     async def _stale_check_hint(self, presented, context, request_id):
-        """Tell the coordinator, after his own Action, to check the item he recorded on for work the Action makes stale.
+        """Name for the coordinator, after his own Action, the open work below the item he recorded on, when there is any.
 
         Optional presentation after the call's own work, like the hints above: the item is the Action's Task, else its
         Project, else Global, the lookup is a query or two off the event loop, and a failure leaves the result as it
@@ -1269,6 +1332,26 @@ class MCPTransport:
         if not line:
             return presented
         return {**presented, "data": {**data, "check_stale": line}}
+
+    async def _changed_since(self, presented, result, context, request_id):
+        """Beside a card that takes an earlier one's place, what was decided on its Tasks since that one was made.
+
+        Optional presentation after the card or its link exists, as ``changed_since`` in the result: it refuses nothing,
+        and a failure leaves the result as it was."""
+        try:
+            data = result.data if isinstance(result.data, Mapping) else {}
+            card = result.signoff or data.get("signoff") or data.get("link")
+            card_id = card.get("signoff_id") or card.get("id") if isinstance(card, Mapping) else None
+            if not card_id:
+                return presented
+            from qorqut.domains.stale_check import renewed_card
+            found = await anyio.to_thread.run_sync(renewed_card, self.runtime, context, card_id)
+        except Exception:
+            logger.exception("Changes since the earlier card were not read for %s", request_id)
+            return presented
+        if not found:
+            return presented
+        return {**presented, "data": {**(presented.get("data") or {}), "changed_since": found}}
 
     async def _show_card(self, presented, result, message, called_at, actor, request_id):
         """The result with ``message`` shown in Chat over the card this call raised: ``request_user_input`` itself is called
@@ -1293,6 +1376,25 @@ class MCPTransport:
             logger.exception("The card's chat line could not be shown: %s", request_id)
             missed = "an internal error. The card exists; show it with request_user_input."
         return {**presented, "warnings": [*presented.get("warnings", []), "chat_message was not shown: " + missed]}
+
+    async def _name_no_task(self, presented, name, args, context, result, request_id):
+        """Say, under the result's own ``no_task`` key, that the card this call raised names no Task, with the open Tasks it
+        may be about. Best effort after the call: a failure is logged and the result is returned as it was."""
+        card = (result.signoff if result.status == "signoff_required" else
+                result.data.get("signoff") if name == CARD_OPERATION and isinstance(result.data, Mapping) else None)
+        if not card:
+            return presented
+
+        def line():
+            with self.runtime.database.read() as uow:
+                current = self.runtime.application.current_context(context, uow)
+                return self.runtime.application.signoffs.about.unnamed(current, card["id"], args, uow)
+        try:
+            said = await anyio.to_thread.run_sync(line)
+        except Exception:
+            logger.exception("The Tasks of a card could not be offered: %s", request_id)
+            return presented
+        return {**presented, "data": {**(presented.get("data") or {}), "no_task": said}} if said else presented
 
     def _takes_line(self, signoff_id):
         """Whether this call is the one that shows the card: of two equal calls made at once, both raised it after they began."""
@@ -1370,7 +1472,9 @@ class MCPTransport:
             def admit():
                 self.runtime.require_authority()
                 return self.caller.authenticate(authorization)
+            asked = call_timing.now()
             actor = await anyio.to_thread.run_sync(admit)
+            scope["qorqut.admission_ms"] = (call_timing.now() - asked) * 1000
             scope["qorqut.auth"] = actor
             transport_identity = actor.credential_id
             scope["user"] = AuthenticatedUser(AccessToken(token=transport_identity, client_id=transport_identity,

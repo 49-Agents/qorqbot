@@ -175,7 +175,7 @@ class ClauseRuleTests(unittest.TestCase):
         # Another principal's receipt counts only when they are a Worker of a Task of the request.
         other = self.call('tasks_update', {'task_id': 'work', 'changes': {'title': "The owner's own"}}, ctx=self.ctx).receipt_id
         self.assert_missing(self.proven(record, 'receipt', other), 'evidence')
-        link = lambda workers: lambda app, ctx, task_id, uow: NS(read=lambda uow: {'id': task_id, 'project_id': None,
+        link = lambda workers: lambda app, ctx, task_id, uow, **_: NS(read=lambda uow: {'id': task_id, 'project_id': None,
             'status': 'working', 'archived': False, 'worker_ids': workers})
         item = ResultItem(kind='result', clause='c1', evidence=evidence('receipt', other))
         self.assert_accepted(self.judge(record, item, link_task=link([self.owner])))
@@ -250,7 +250,7 @@ class ClauseRuleTests(unittest.TestCase):
         self.assert_missing(self.judge(record, waiting('receipt', 'zzzzzz')), 'ref')
 
         # A closed Task reads ``needs_input`` while a Signoff is pending on it: ``work_status`` is what counts.
-        link = lambda app, ctx, task_id, uow: NS(read=lambda uow: {'id': task_id, 'project_id': None,
+        link = lambda app, ctx, task_id, uow, **_: NS(read=lambda uow: {'id': task_id, 'project_id': None,
             'status': 'needs_input', 'work_status': 'done', 'archived': False, 'worker_ids': []})
         self.assert_missing(self.judge(record, TrackItem(kind='track', **fields()), link_task=link), 'task_id')
         self.assert_missing(self.judge(record, TrackItem(kind='track', **fields(task_id=done['id'], next_check_at=PAST))),

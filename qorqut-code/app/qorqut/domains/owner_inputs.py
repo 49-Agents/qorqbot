@@ -42,6 +42,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import UUID, schema, utc_clock
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.near_spelling import near_spellings
+from qorqut_operations.passages import excerpt, position
 
 from qorqut.agents.global_scope import active_global
 from qorqut.agents.roles import WORKER_ROLES
@@ -251,26 +252,6 @@ class Words:
         """Whether the text holds every word."""
         folded = (text or "").casefold()
         return all(position(folded, word) >= 0 for word in self.all)
-
-
-def position(folded, word):
-    """Where ``word`` first begins a word of the case-folded text, or -1: at the start, or after anything that is not a
-    letter or a digit (a space, a hyphen, the underscore of a variable name)."""
-    found = folded.find(word)
-    while found > 0 and folded[found - 1].isalnum():
-        found = folded.find(word, found + 1)
-    return found
-
-
-def excerpt(text, words, width=EXCERPT):
-    """About ``width`` characters of ``text`` on one line, around the first of the words found in it."""
-    flat = " ".join((text or "").split())
-    if len(flat) <= width:
-        return flat
-    folded = flat.casefold()
-    found = [place for place in (position(folded, word) for word in words.all) if place >= 0]
-    begin = min(max(0, min(found) - width // 4) if found else 0, len(flat) - width)
-    return ("…" if begin else "") + flat[begin:begin + width] + ("…" if begin + width < len(flat) else "")
 
 
 class OwnerInputs:
@@ -491,6 +472,17 @@ class OwnerInputs:
         """Where and when the owner wrote the message ``source_id``, for the coordinator's own record of it:
         ``{at, owner, project_id, agent_id, conversation_id}``, never its text. A withdrawn message and one whose place may
         not be read answer like one that does not exist."""
+        reading, row = self._named(ctx, kind, source_id, uow)
+        return {"at": row["at"], "owner": reading.owner, "project_id": row.get("project_id"), "agent_id": row.get("agent_id"),
+                "conversation_id": row.get("conversation_id")}
+
+    def said(self, ctx, kind, source_id, uow):
+        """The text of the message ``named`` finds, or ``None`` when it cannot be read now."""
+        reading, row = self._named(ctx, kind, source_id, uow)
+        item = reading.item({**row, "channel": "message"} if channel_of(source_id) == "message" else row, FULL_TEXT_LIMIT)
+        return item and item["text"]
+
+    def _named(self, ctx, kind, source_id, uow):
         reading = self.caller(ctx, uow)
         channel = {"owner_chat": "chat", "owner_thread": "thread", "owner_note": "note"}[kind]
         table = MESSAGE_ROWS if channel == "chat" and channel_of(source_id) == "message" else ROWS[channel]
@@ -500,8 +492,7 @@ class OwnerInputs:
         if row is None or (row.get("redacted") or "via" in row and reading.sender(row) if channel == "chat"
                            else reading.source(row["source_type"], row["source_id"], row["project_id"]) is None):
             raise DomainError("not_found", "This message does not exist or is not readable now")
-        return {"at": row["at"], "owner": reading.owner, "project_id": row.get("project_id"), "agent_id": row.get("agent_id"),
-                "conversation_id": row.get("conversation_id")}
+        return reading, row
 
     def addressed(self, ctx, uow, *, since, until, ids=(), limit=PAGE_LIMIT):
         """The messages to the calling agent itself, oldest first: its own chat and, for the coordinator, the private
@@ -825,7 +816,7 @@ class _Reading:
         """One search hit, or ``None`` when its place is not readable now. A reply that came after a possibly private input
         may repeat it, so it is not returned either."""
         base = {"id": row["item"], "at": row["at"], "channel": row["channel"]}
-        found = {"excerpt": excerpt(text, words), "chars": len(text)}
+        found = {"excerpt": excerpt(text, words.all, EXCERPT), "chars": len(text)}
         if row["channel"] == "chat":
             if not row["reply"]:
                 return {**base, "by": self.side(row), "via": row["via"], "agent": self.agent(row["agent_id"]), **found}
@@ -854,11 +845,11 @@ class _Reading:
                 **_text(text, text_limit), "redacted": False, "after": after}
 
     def _archive(self, agent_id, provider, conversation_id):
-        chat = self.service.runtime.native_chat
+        chat = getattr(self.service.runtime, "native_chat", None)
         # A retired agent's conversations stay readable: the owner's words to it are still part of the period.
         profile = store.active_profile(self.connection, agent_id, any_status=True)
         capture = store.get_capture(self.connection, agent_id, provider, conversation_id)
-        if profile is None or capture is None or not capture["receipt_id"]:
+        if chat is None or profile is None or capture is None or not capture["receipt_id"]:
             self.gap(agent_id, "conversation_unavailable")
             return None
         try:

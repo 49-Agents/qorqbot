@@ -170,42 +170,96 @@ const attentionQueue=(()=>{
   const groupOne={approval:'Signoff',request:'Request',rule:'Rule',browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
   // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
   const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
-  // Message and email rows show who the Signoff is to. The recipient comes from one read of each Signoff (its preview), cached by revision, at most four reads at once.
-  const recipientKinds=['message','email'],recipients=new Map(),recipientBusy=new Set(),recipientKey=s=>`${s.id}:${s.proposal_revision}:${s.payload_hash}`;
+  // A row that can be approved from here shows what is decisive: who it goes to, its files and how it begins, or what a session is for.
+  // That comes from one read of each such Signoff (its preview), cached by version, at most four reads at once.
+  const recipientKinds=['message','email'],rowOperations=new Set(['sessions_start','schedules_session_set']);
+  const factsCache=new Map(),factsBusy=new Set(),versionKey=s=>`${s.id}:${s.proposal_revision}:${s.payload_hash}`;
+  const HOVER_TEXT=600,LINE_TEXT=200; // Characters of a long text kept in a row's hover and its second line; the card has all of it.
+  const oneLine=v=>typeof v==='string'?v.replace(/\s+/g,' ').trim():'';
+  const namesOf=v=>(Array.isArray(v)?v:v?[v]:[]).map(x=>oneLine(x?.filename||x?.name||x)).filter(Boolean);
+  const hoverText=v=>{const t=typeof v==='string'?v.trim():'';return t.length>HOVER_TEXT?`${t.slice(0,HOVER_TEXT)}… (${t.length-HOVER_TEXT} more characters: open the row)`:t;};
+  const labelled=(label,values)=>values.length?`${label}: ${values.join(', ')}`:'';
+  // `key` is the version read, `ok` that everything decisive is there and the card itself could approve: only then is there an Approve button.
+  function rowFacts(s){
+    const preview=s.preview||{},effects=(preview.effects||[]).map(e=>typeof e==='string'?e:e?.description).filter(e=>typeof e==='string');
+    const effect=head=>effects.find(e=>e.startsWith(head))?.slice(head.length)||'';
+    const fields=new Map();
+    for(const change of preview.changes||[])if(change?.kind==='structured'&&change.resource?.resource_type!=='jobs')for(const field of change.fields||[])fields.set(field.path,field.after);
+    const facts={key:versionKey(s),to:'',files:'',marks:'',said:'',hover:'',ok:false};
+    if(rowOperations.has(s.operation_name)){
+      // A scheduled one says what and when in its effects; a single start in its own fields.
+      const tasks=namesOf(fields.get('tasks')??fields.get('task')).map(task=>task.replace(/^\S+ · /,'')),workflow=oneLine(fields.get('workflow')),brief=fields.get('brief'),when=effect('When: ');
+      const what=effect('What: ')||[...tasks,workflow&&`Workflow ${workflow}`,oneLine(brief)].filter(Boolean).join(' · ');
+      facts.said=[oneLine(what),when].filter(Boolean).join(' · ').slice(0,LINE_TEXT);
+      facts.hover=[hoverText(effect('What: ')||brief),labelled('Tasks',tasks),workflow&&`Workflow: ${workflow}`,
+        fields.get('arguments')&&`Inputs: ${hoverText(JSON.stringify(fields.get('arguments')))}`,labelled('Toolkits',namesOf(fields.get('toolkits'))),
+        effect('Toolkits: ')&&`Toolkits: ${effect('Toolkits: ')}`,when&&`When: ${when}`,effect('Change: ')&&`Change: ${effect('Change: ')}`].filter(Boolean).join('\n');
+      facts.ok=!!what;
+      return facts;
+    }
+    const platform=s.category==='platform_action',sent=platform?s.platform?.submission?.payload||{}:null;
+    const value=name=>platform?sent[name]:fields.get(name);
+    // A forward takes the files of the message it forwards along.
+    const forwarded=/_forward$/.test(s.operation_name||'')||fields.get('forward_message_id')||effects.some(e=>e.startsWith('Forward source message '));
+    const carried=forwarded&&effect('Source attachments: ')!=='None'?effect('Source attachments: ').split(', ').filter(Boolean):[];
+    const to=namesOf(value('to')),cc=namesOf(value('cc')),bcc=namesOf(value('bcc'));
+    const files=[...namesOf(value('file_name')),...namesOf(value('attachments')),...namesOf(value('media')),...carried];
+    const at=platform?s.platform?.submission?.not_before:preview.not_before,later=Date.parse(at)>Date.now()&&typeof sgSendTime==='function'?`Goes out ${sgSendTime(at)}`:'';
+    const subject=oneLine(value('subject')),body=value('text')??value('body')??value('message')??value('caption');
+    // The recipient's name takes the title's place; a chat with no known name keeps the title and shows its id.
+    const id=oneLine(value('chat_id')||value('conversation_id'));
+    facts.to=(typeof sgSignoffRecipient==='function'&&sgSignoffRecipient(s))||(typeof sgAddressRecipient==='function'&&sgAddressRecipient(to))||'';
+    if(files.length)facts.files=labelled(files.length>1?`${files.length} files`:'File',files);
+    facts.marks=[!facts.to&&id?`To: ${id}`:'',labelled('Cc',cc),labelled('Bcc',bcc),later].filter(Boolean).join(' · ');
+    facts.said=[subject,oneLine(body)].filter(Boolean).join(' — ').slice(0,LINE_TEXT);
+    if(facts.files||facts.marks||facts.said)facts.hover=[labelled('To',to.length?to:[...new Set([facts.to,id].filter(Boolean))]),
+      labelled('Cc',cc),labelled('Bcc',bcc),subject&&`Subject: ${subject}`,hoverText(body),labelled('Files',files),later].filter(Boolean).join('\n');
+    const renderer=window.signoffMessageRenderer?.(s.operation_name);
+    const whole=platform?typeof sgPlatformComplete==='function'&&sgPlatformComplete(s):!renderer?.preview||renderer.preview(preview,effects,s.operation_name)?.ok===true;
+    facts.ok=whole&&!!(facts.to||id)&&!!(facts.said||files.length);
+    return facts;
+  }
   const signoffBase=s=>{
     if(s.review_project_id==null)return '/root/signoffs';
     const slug=(typeof state!=='undefined'&&state?.projects||[]).find(b=>b.id===s.review_project_id||b.project_id===s.review_project_id)?.slug;
     return slug?`/project/${encodeURIComponent(slug)}/signoffs`:null;
   };
-  function fetchRecipients(ls){
-    if(!recipientKinds.includes(ls.group)||typeof sgReadSignoff!=='function'||typeof sgSignoffRecipient!=='function')return;
+  function fetchFacts(ls){
+    if(typeof sgReadSignoff!=='function')return;
     for(const s of groupList(ls.group, ls.host)){
-      if(recipientBusy.size>=4)break;
-      const key=recipientKey(s);
-      if(recipients.has(key)||recipientBusy.has(key))continue;
+      if(factsBusy.size>=4)break;
+      if(!recipientKinds.includes(ls.group)&&!rowOperations.has(s.operation_name))continue;
+      const key=versionKey(s);
+      if(factsCache.has(key)||factsBusy.has(key))continue;
       const base=signoffBase(s);
-      if(base==null){recipients.set(key,'');continue;}
-      recipientBusy.add(key);
-      Promise.resolve().then(()=>sgReadSignoff(base,s.id)).then(read=>sgSignoffRecipient(read)||'',()=>'').then(text=>{
-        recipients.set(key,text);recipientBusy.delete(key);
-        if(selected?.kind==='list'&&recipientKinds.includes(selected.group))paintList(selected);
+      if(base==null){factsCache.set(key,null);continue;}
+      factsBusy.add(key);
+      Promise.resolve().then(()=>sgReadSignoff(base,s.id)).then(rowFacts).catch(()=>null).then(facts=>{
+        factsCache.set(key,facts);factsBusy.delete(key);
+        if(selected?.kind==='list')paintList(selected);
       });
     }
   }
   function queueRow(kind,s,name){
     const title=name?.(s.id)||s.title||'Signoff',who=s.proposer_display_name||s.initiated_by_display_name||'',age=queueAge(s),unread=signoffUnread(s.id),blocking=signoffBlocking(s),unsaved=notSaved.has(s.id);
-    const to=recipientKinds.includes(kind)?recipients.get(recipientKey(s))||'':'';
-    const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
-    const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${recipientKinds.includes(kind)?` title="${esc(title)}"`:''}>${signoffIcon(s)}<span class="focus-queue-title">${esc(to||title)}</span><span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
-    // A message, email, session start or session schedule waiting for approval shows an Approve button on hover, where the name and age were; something to read shows
-    // an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none. A touch screen always shows the
-    // button, so there a question with real choices has none and opens its card (css: focus-queue-answer).
     const first=rowFirstChoice(kind,s);
+    // A question that is approved from here shows the beginning of what it asks to approve.
+    const facts=first?.label==='Approve'&&s.input.explanation?{said:oneLine(s.input.explanation).slice(0,LINE_TEXT),hover:hoverText(s.input.explanation)}:factsCache.get(versionKey(s));
+    const to=facts?.to||'',shown=[facts?.files,facts?.marks,facts?.said].filter(Boolean),hover=facts?.hover?`${title}\n${facts.hover}`:recipientKinds.includes(kind)?title:'';
+    const span=(part,value)=>value?`<span class="focus-queue-${part}">${esc(value)}</span>`:'';
+    // Files stand beside the name; the line below carries where else it goes and how the text begins.
+    const heading=`<span class="focus-queue-title">${esc(to||title)}</span>`,below=span('marks',facts?.marks)+span('said',facts?.said);
+    const text=shown.length?`<span class="focus-queue-text"><span class="focus-queue-head">${heading}${span('files',facts.files)}</span>${below?`<span class="focus-queue-line">${below}</span>`:''}</span>`:heading;
+    const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${shown.length?`, ${shown.join(', ')}`:''}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
+    const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${hover?` title="${esc(hover)}"`:''}>${signoffIcon(s)}${text}<span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
+    // A message, email, session start or session schedule waiting for approval, whose row shows all of it that is decisive, shows an Approve button on hover, where
+    // the name and age were; something to read shows an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
+    // A touch screen always shows the button, so there a question with real choices has none and opens its card (css: focus-queue-answer).
     const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':first?'answer':'';
     if(!action||unsaved)return row+rowError(s.id);
     const busy=rowBusy.has(s.id),verb={approve:['Approve','Approving…'],acknowledge:['Acknowledge','Acknowledging…'],answer:[first?.label,'Answering…']}[action];
     const answer=action==='answer'?` data-choice-id="${esc(first.id)}" title="${esc(first.label)}"`:'';
-    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='answer'&&first.id!=='approve'?' focus-queue-answer':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}"${answer} aria-label="${esc(`${action==='answer'?`Answer ${first.label}`:verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${action==='answer'&&!busy?`<span class="focus-queue-answer-name">${esc(first.label)}</span>`:esc(busy?verb[1]:verb[0])}</button></div>${rowError(s.id)}`;
+    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='answer'&&first.id!=='approve'?' focus-queue-answer':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}"${answer} data-seen="${esc(action==='approve'?facts.key:versionKey(s))}" aria-label="${esc(`${action==='answer'?`Answer ${first.label}`:verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${action==='answer'&&!busy?`<span class="focus-queue-answer-name">${esc(first.label)}</span>`:esc(busy?verb[1]:verb[0])}</button></div>${rowError(s.id)}`;
   }
   // Why the last answer given from a row was refused, under that row until it is tried again or leaves the list.
   const rowErrors=new Map(),rowError=id=>rowErrors.has(id)?`<p class="focus-queue-error" role="alert">${esc(rowErrors.get(id))}</p>`:'';
@@ -222,34 +276,40 @@ const attentionQueue=(()=>{
     return typeof c?.id==='string'&&typeof c.label==='string'&&c.label.trim()?{id:c.id,label:c.label.trim()}:null;
   };
   // Messages, emails, session starts and session schedules are approved from their row: their own card is a plain Approve or Reject.
-  const rowOperations=new Set(['sessions_start','schedules_session_set']);
-  const rowApprovable=(kind,s)=>(recipientKinds.includes(kind)||rowOperations.has(s.operation_name))&&s.category!=='input_request'&&s.state==='pending';
+  // Where the row cannot show the decisive thing (rowFacts), it has no button and opens the card.
+  const rowApprovable=(kind,s)=>(recipientKinds.includes(kind)||rowOperations.has(s.operation_name))&&s.category!=='input_request'&&s.state==='pending'&&!!factsCache.get(versionKey(s))?.ok;
   // Something to read is acknowledged from its row with no comment, as its card's Acknowledge button does with an empty comment box.
   const rowAcknowledgeable=(kind,s)=>kind==='read'&&s.category==='input_request'&&s.input?.kind==='acknowledge'&&s.state==='pending';
   const rowBusy=new Set();
-  // Approves exactly what the Signoff says now: a fresh read (following the owner's edits) supplies the revision and hash the server checks.
-  async function approveRow(group,id,ls,action='approve',choiceId=''){
+  // Acts only on what the row showed: `seen` is the version it was built from. A fresh read (following the owner's edits and replacements)
+  // gives the version to decide; when that is another one, nothing is sent and its card opens instead.
+  async function approveRow(group,id,ls,action='approve',choiceId='',seen=''){
     const s=groupList(group, ls.host).find(item=>item.id===id);
     if(!s||rowBusy.has(id))return;
-    const ack=action==='acknowledge',answer=action==='answer',shown=answer?rowFirstChoice(group,s):null;
-    if(ack?!rowAcknowledgeable(group,s):answer?shown?.id!==choiceId:!rowApprovable(group,s))return;
+    const ack=action==='acknowledge',answer=action==='answer';
+    if(ack?!rowAcknowledgeable(group,s):answer?rowFirstChoice(group,s)?.id!==choiceId:!rowApprovable(group,s))return;
     const verb=ack?'acknowledge':answer?'answer':'approve';
+    let changed=null;
     rowErrors.delete(id);rowBusy.add(id);paintList(ls);
     try{
       const base=signoffBase(s);
       if(base==null||typeof sgReadSignoff!=='function')throw new Error(`Could not ${verb} from the list.`);
-      const read=await sgReadSignoff(base,id);
+      let read=await sgReadSignoff(base,id);
+      for(let hops=0;hops<8&&read.superseded_by_id;hops++)read=await sgReadSignoff(base,read.superseded_by_id);
       if(read.state!=='pending'||read.superseded_by_id)throw new Error('Already decided elsewhere.');
-      // The answer sent is the choice the button showed: if the question changed since, it is answered on its card instead.
-      const now=answer?rowFirstChoice(group,read):null;
-      if(answer&&(now?.id!==shown.id||now.label!==shown.label))throw new Error('The question changed. Open it to answer.');
-      const fields={proposal_revision:read.proposal_revision,payload_hash:read.payload_hash,expected_status_revision:read.status_revision,idempotency_key:newRequestId()};
-      const body=ack?fields:answer?{...fields,notes:'',selected_choices:[shown.id]}:{...fields,feedback:null};
-      const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/${ack||answer?'respond':'approve'}`,body));
-      if(!data.signoff||data.signoff.id!==read.id)throw new Error('The decision response could not be verified.');
-      if(typeof storeLocalChange==='function')storeLocalChange('signoffs',read.review_project_id??null);
+      if(versionKey(read)!==seen)changed=read;
+      else{
+        const fields={proposal_revision:read.proposal_revision,payload_hash:read.payload_hash,expected_status_revision:read.status_revision,idempotency_key:newRequestId()};
+        const body=ack?fields:answer?{...fields,notes:'',selected_choices:[choiceId]}:{...fields,feedback:null};
+        const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/${ack||answer?'respond':'approve'}`,body));
+        if(!data.signoff||data.signoff.id!==read.id)throw new Error('The decision response could not be verified.');
+        if(typeof storeLocalChange==='function')storeLocalChange('signoffs',read.review_project_id??null);
+      }
     }catch(error){rowErrors.set(id,error.message||`Could not ${verb}.`);}
     finally{rowBusy.delete(id);void refreshSignoffs(true);paintList(ls);}
+    if(!changed)return;
+    say('This changed since the list showed it. Check it on its card.',{at:ls.host});
+    if(selected===ls&&ls.handle?.isCurrent?.())await selectEntry(listEntry(group,changed),ls.host,group);
   }
   // The reminders list is a sibling of the Signoff lists: the same surface, rows and repaint, fed by the due reminders (oldest due first).
   const dueTime = r => Date.parse(r.due_at || r.at) || 0;
@@ -278,7 +338,7 @@ const attentionQueue=(()=>{
     for (const id of [...rowErrors.keys()]) if (!list.some(item=>listId(ls.group,item)===id)) rowErrors.delete(id);
     session.setTitle(`${groupLabels[ls.group]} · ${list.length}`);
     const html = `<div class="focus-queue-list">${list.map(s=>ls.group==='reminders'?reminderRow(s):queueRow(ls.group,s,signoffMounts.get(ls.host)?.name)).join('')}</div>`;
-    fetchRecipients(ls);
+    fetchFacts(ls);
     if (ls.html === html) return;
     const focused = document.activeElement, id = ls.box.contains?.(focused) ? focused?.dataset?.queueId : null;
     ls.box.innerHTML = html; ls.html = html;
@@ -296,7 +356,7 @@ const attentionQueue=(()=>{
         box.addEventListener('click',event=>{
           const approve = event.target.closest?.('[data-approve-id]');
           if (approve && approve.dataset.rowAction==='done') { void dismissRow(approve.dataset.approveId,ls); return; }
-          if (approve) { void approveRow(group,approve.dataset.approveId,ls,approve.dataset.rowAction||'approve',approve.dataset.choiceId||''); return; }
+          if (approve) { void approveRow(group,approve.dataset.approveId,ls,approve.dataset.rowAction||'approve',approve.dataset.choiceId||'',approve.dataset.seen||''); return; }
           const row = event.target.closest?.('[data-queue-id]'), item = row && listItems(group, host).find(s=>listId(group,s)===row.dataset.queueId);
           if (item) void selectEntry(listEntry(group,item),host,group);
         });

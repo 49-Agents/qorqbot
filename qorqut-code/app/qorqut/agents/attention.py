@@ -411,6 +411,7 @@ class Attention:
         longest untouched first, up to ``OPEN_WORK_LIMIT``, with the full count. Rows of a CRM table and Tasks of an
         archived project are records, not work, and are left out."""
         names = {row[0]: row[1] for row in uow.connection.execute('SELECT id, display_name FROM principals')}
+        people = People(uow)
         held, unowned = [], []
         for row in uow.connection.execute(OPEN_WORK):
             workers = json.loads(row['worker_ids_json'] or '[]')
@@ -422,7 +423,7 @@ class Attention:
                      'snoozed_until': row['snoozed_until'], 'status_line': typed.get('status_line', ''),
                      'next_step': typed.get('next_step', '')}
             if workers:
-                held.append({**entry, 'workers': [names.get(worker, '') for worker in workers]})
+                held.append({**entry, 'workers': [people.marked(worker, names.get(worker, '')) for worker in workers]})
             else:
                 unowned.append(entry)
         return {'held_by_others': {'count': len(held), 'tasks': held[:OPEN_WORK_LIMIT]},

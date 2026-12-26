@@ -37,7 +37,8 @@ def _content(job, account):
     if "from_address" in message:
         message["from_address"] = message["from_address"].lower()
     if "attachments" in message:
-        message["attachments"] = sorted([item["filename"], item["content_type"], item["sha256"]] for item in message["attachments"])
+        # By content alone: a job made before files were named by source holds the digest as ``sha256``.
+        message["attachments"] = sorted(item.get("expected_sha256") or item["sha256"] for item in message["attachments"])
     return {"account_id": account(job.get("account_id")), "operation": retired_operations.canonical(job["operation"]),
             "message": message}
 

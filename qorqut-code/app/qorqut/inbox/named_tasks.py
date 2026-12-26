@@ -90,7 +90,7 @@ def _entry(uow, task, people):
     row = uow.repository('tasks', project_id=project_id).get(task_id)
     closed = closed_at(uow, row)
     workers = [{'id': worker['id'], 'name': worker['display_name'], 'kind': worker['kind'],
-                **({'inactive': True} if worker.get('inactive') else {})}
+                **({'ended': True} if worker.get('ended') else {})}
                for worker in project_workers(uow, row, people)['workers']]
     return {'id': task_id, 'title': row['title'], 'status': row['status'],
             **({'closed_at': closed} if closed else {}), **({'archived': True} if row['archived'] else {}),

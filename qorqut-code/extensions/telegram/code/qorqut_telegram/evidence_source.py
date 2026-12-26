@@ -222,3 +222,11 @@ def record(uow, linked, linked_refs, *, ctx, source, entry, base):
 def owner_predicate():
     # i = native input, x = installation. Only a proven source belonging to the current owner is eligible.
     return "(i.input_type='telegram' AND (i.principal_id IS NULL OR i.principal_id=x.owner_principal_id) AND EXISTS (SELECT 1 FROM telegram_owner_inputs t WHERE i.source_key='telegram:'||t.id AND t.agent_id=i.agent_id AND t.owner_principal_id=x.owner_principal_id))"
+
+def queued(uow, agent_id, since):
+    """Whether an owner input is still to be typed to this agent and the worker has looked at it since ``since``: the inbox
+    notices wait behind it. Not behind one whose attempt broke (``internal_error``), which may never be typed."""
+    return uow.connection.execute(
+        "SELECT 1 FROM telegram_owner_inputs WHERE agent_id=? AND state IN ('queued','submitting') "
+        "AND COALESCE(deferral_reason,'')!='internal_error' "
+        "AND julianday(COALESCE(next_attempt_at,updated_at))>=julianday(?) LIMIT 1", (agent_id, since)).fetchone() is not None
