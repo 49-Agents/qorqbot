@@ -1,6 +1,6 @@
 // Owner reply notifications and shared unread markers, independent of the current page.
 const replyNotifications=(()=>{
-  let communicationCursor=null,loaded=false,inflight=null,trailing=false,items=[],signature='',seen=new Set(),timer;
+  let communicationCursor=null,brought=false,loaded=false,inflight=null,trailing=false,items=[],signature='',seen=new Set(),timer;
   try{seen=new Set(JSON.parse(sessionStorage.getItem('reply-notifications:seen') || '[]'));}catch(_){}
   // Main chats and task DMs share the same per-agent unread marker, for every scope.
   const unreadReply=item=>(item.chat===true || item.kind==='thread') && item.unread;
@@ -41,8 +41,10 @@ const replyNotifications=(()=>{
   // Order-independent comparison of every field, so a changed flag or preview counts as well as a new ID.
   const canonical=value=>JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([x],[y])=>x<y?-1:x>y?1:0)):v);
   async function load(){
+    // What the change stream brought is the answer without the cursor.
+    const whole=communicationCursor===null || brought;brought=false;
     try{
-      const [response]=await Promise.all([api('/root/reply-notifications'+(communicationCursor===null?'':'?communications_after='+communicationCursor)),loadGlobalAgentProfiles()]);
+      const [response]=await Promise.all([api('/root/reply-notifications'+(whole?'':'?communications_after='+communicationCursor)),loadGlobalAgentProfiles()]);
       const data=coreData(response);
       const first=!loaded,next=data.items || [],nextSignature=canonical(next);
       const changed=first || nextSignature!==signature;
@@ -92,6 +94,8 @@ const replyNotifications=(()=>{
   }
   onTabBack(()=>void refresh(),{focus:false});
   // The server says when a reply source changed (the change kind `attention`); the poll above goes on at its own pace.
-  if(typeof onChange==='function')onChange(['attention'],null,()=>void refresh());
+  if(typeof onChange==='function')onChange(['attention'],null,()=>{if(typeof liveViews==='undefined' || !liveViews.fed('reply-notifications'))void refresh();});
+  // A hidden tab keeps to its own pace.
+  if(typeof liveViews!=='undefined')liveViews.on('reply-notifications',()=>{if(!document.hidden){brought=true;void refresh();}});
   return {start:poll,refresh,paint:paintDots,open};
 })();

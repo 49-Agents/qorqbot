@@ -1,23 +1,21 @@
 // ---------------------------------------------------------------- change events
-// Stage 2 PR5: one EventSource to /api/root/events per tab. The browser
-// handles reconnection and resending Last-Event-ID on its own (native
-// EventSource behaviour) -- this only has to react to what arrives.
+// One EventSource to /api/root/events per tab. It says what changed, and brings the changes of the views that the page keeps
+// (js/live-views.js). Push is an optimisation over polling, never a correctness mechanism on its own.
 //
-// A native reconnect (`onopen` fires again after any drop, by spec) and an
-// explicit `reset` event (the server's ring buffer wrapped past what this
-// tab last saw, or its per-connection queue overflowed) mean the same
-// thing: assume anything may have changed and let every subscriber refresh,
-// rather than try to reconstruct exactly what was missed -- consistent with
-// this stage's rule that push is an optimisation over polling, never a
-// correctness mechanism on its own. Heartbeats are SSE comment lines
-// (": heartbeat"), which EventSource never dispatches as a message; there is
-// nothing to handle for them here.
+// The page opens it again itself after a drop, not the browser: the address names the last change this page has seen and the tags of
+// the views it holds. The server then sends what was missed, or an explicit `reset` when it cannot tell (its ring buffer wrapped, its
+// queue for this connection overflowed, it was restarted): anything may have changed, and every subscriber refreshes. Without a
+// position to go on from (an older server) every reopening means the same. Heartbeats are SSE comment lines (": heartbeat"), which
+// EventSource never dispatches as a message; there is nothing to handle for them here.
 let changeEvents = null;
+const EVENTS_RETRY_MS = 1000, EVENTS_RETRY_MAX_MS = 15000;
+const EVENTS_HIDDEN_MS = 30000;   // a tab hidden for longer keeps the stream, without the views
 function receiveChanges(payload) {
   if (typeof dataChanged === 'function') dataChanged(payload?.kinds, payload?.project_id, payload?.scopes);
   if (!payload || (payload.kinds || []).includes('*')) { storeInvalidateAll(); return; }
   // `context_queue` is scope-wide: a blocked head in one project changes every project's queue-waiting status.
-  (payload.kinds || []).forEach(kind => storeNotify(kind, kind === 'context_queue' ? null : payload.project_id ?? null));
+  // An event without scopes counts for every project.
+  (payload.kinds || []).forEach(kind => storeNotify(kind, kind === 'context_queue' ? null : payload.scopes?.[kind] ?? null));
 }
 function connectEvents() {
   if (changeEvents) return changeEvents;
@@ -28,30 +26,57 @@ function connectEvents() {
     window.addEventListener('pagehide', () => changeEvents.close(), {once: true});
     return changeEvents;
   }
-  const es = new EventSource(evUrl("/root/events"));
-  // `onopen` also fires for the very first connect, not just a reconnect.
-  // The initial page load already fetches everything it needs on its own;
-  // invalidating again immediately after just doubles every subscriber's
-  // first fetch for no reason. Only a *re*-open -- after a drop -- means
-  // this tab may have missed something and needs the same treatment as an
-  // explicit reset.
-  let everOpened = false;
   const publish = payload => {
     receiveChanges(payload);
     window.dispatchEvent(new CustomEvent('qorqut-data-change', {detail: payload}));
   };
-  es.onopen = () => { if (everOpened) publish(null); everOpened = true; };
-  es.addEventListener("reset", () => publish(null));
-  es.onmessage = event => {
-    let payload;
-    try { payload = JSON.parse(event.data); } catch (e) { return; }
-    // A wildcard (an external writer invalidated everything -- changes.py's
-    // publish_wildcard) means the same thing as an explicit reset: this tab
-    // cannot know exactly what changed, so assume everything may have.
-    // storeNotify("*", ...) would otherwise match no real subscription's
-    // kind set and silently do nothing.
-    publish(payload);
+  // `at`: the position of the change feed that this page has seen, {seq, nonce}; at first the one before the page's start read anything.
+  let es = null, at = null, opened = false, closed = false, parked = false, delay = EVENTS_RETRY_MS, retryTimer = null, parkTimer = null;
+  function open() {
+    clearTimeout(retryTimer); es?.close(); liveViews.stream(false);
+    if (closed) return;
+    const query = [at && `since=${at.seq}&nonce=${encodeURIComponent(at.nonce)}`, !parked && liveViews.query()].filter(Boolean).join('&');
+    const source = es = new EventSource(evUrl("/root/events") + (query && `?${query}`));
+    // The initial page load already fetches everything it needs on its own, so only a *re*-opening may have missed something.
+    source.onopen = () => {
+      delay = EVENTS_RETRY_MS;
+      if (opened && !at) publish(null);
+      opened = true; liveViews.stream(!parked);
+    };
+    source.onerror = () => {
+      source.close(); liveViews.stream(false);
+      if (source !== es) return;
+      retryTimer = setTimeout(open, delay); delay = Math.min(delay * 2, EVENTS_RETRY_MAX_MS);
+    };
+    source.addEventListener("reset", event => {
+      // Everything is read again, so the next opening goes on from where the feed is now. An older server does not say where.
+      const now = JSON.parse(event.data);
+      if (now.nonce) at = now;
+      publish(null);
+    });
+    source.addEventListener("view", event => {
+      let message;
+      try { message = JSON.parse(event.data); } catch (e) { return; }
+      if (source === es && !liveViews.receive(message)) open();
+    });
+    source.onmessage = event => {
+      let payload;
+      try { payload = JSON.parse(event.data); } catch (e) { return; }
+      if (at && event.lastEventId) at = {...at, seq: event.lastEventId};
+      // A wildcard (an external writer invalidated everything -- changes.py's
+      // publish_wildcard) means the same thing as an explicit reset: this tab
+      // cannot know exactly what changed, so assume everything may have.
+      publish(payload);
+    };
+  }
+  // A hidden tab shows nothing of the views; its desktop notifications have reads of their own.
+  const visibility = () => {
+    clearTimeout(parkTimer);
+    if (document.hidden) parkTimer = setTimeout(() => { if (!parked && document.hidden) { parked = true; open(); } }, EVENTS_HIDDEN_MS);
+    else if (parked) { parked = false; if (es) open(); }
   };
-  changeEvents = es;
-  return es;
+  document.addEventListener('visibilitychange', visibility); visibility();
+  changeEvents = {close() { closed = true; clearTimeout(parkTimer); document.removeEventListener('visibilitychange', visibility); open(); }};
+  void pageStart.position().then(from => { at = from.at; liveViews.hold(from.views); open(); });
+  return changeEvents;
 }

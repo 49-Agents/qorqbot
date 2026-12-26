@@ -23,23 +23,25 @@ def asked(names):
     return [name for name in dict.fromkeys(names.split(",")) if name in PARTS]
 
 
-def part_request(request, path):
+def part_request(request, path, etag=None):
     """The request ``path`` would have been: everything of the caller stays, but the tag, which is of another read."""
     path, _, query = path.partition("?")
     headers = [(name, value) for name, value in request.scope["headers"] if name != b"if-none-match"]
+    if etag is not None:
+        headers.append((b"if-none-match", etag.encode()))
     return Request({**request.scope, "path": "/api" + path, "raw_path": ("/api" + path).encode(), "query_string": query.encode(),
                     "path_params": {"path": path[1:]}, "headers": headers})
 
 
 class Parts(StreamingResponse):
-    """``answer(name)`` gives the path and the response of one part and never raises; ``goes_on()`` says whether somebody
-    still listens. No thread is held between the parts."""
+    """``answer(name)`` gives the path, the response and the change stream's tag (or None) of one part and never raises; ``goes_on()`` says whether somebody
+    still listens. No thread is held between the parts. ``position``, of the change feed before any part was read, goes first."""
 
     media_type = "application/x-ndjson"
 
-    def __init__(self, names, answer, goes_on):
+    def __init__(self, names, answer, goes_on, position=None):
         super().__init__(iter(()), headers={"X-Accel-Buffering": "no"})
-        self.names, self.answer, self.goes_on = names, answer, goes_on
+        self.names, self.answer, self.goes_on, self.position = names, answer, goes_on, position
         self.finished = lambda sent: None  # called with the number of bytes when the stream ends, however it ends
 
     async def stream_response(self, send):
@@ -58,6 +60,8 @@ class Parts(StreamingResponse):
                     await write(self.line(name, *await self.answer(name)))
         try:
             await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            if self.position is not None:
+                await write(json.dumps({"part": "position", "body": self.position}, separators=(",", ":")).encode() + b"\n")
             async with anyio.create_task_group() as group:
                 for _ in range(AT_ONCE):
                     group.start_soon(work)
@@ -67,7 +71,7 @@ class Parts(StreamingResponse):
             self.finished(sent)
 
     @staticmethod
-    def line(name, path, result):
-        head = json.dumps({"part": name, "path": path, "status": result.status_code, "etag": result.headers.get("etag")},
-                          separators=(",", ":"))
+    def line(name, path, result, tag=None):
+        head = {"part": name, "path": path, "status": result.status_code, "etag": result.headers.get("etag")}
+        head = json.dumps(head if tag is None else {**head, "tag": tag}, separators=(",", ":"))
         return head[:-1].encode() + b',"body":' + (result.body or b"null") + b"}\n"

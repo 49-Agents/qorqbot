@@ -13,11 +13,12 @@ const between = (from, to) => {
   assert.ok(start >= 0 && end > start, `global-chat.js no longer contains ${from}`);
   return code.slice(start, end);
 };
+const applyDifference = new Function(`${fs.readFileSync(path.join(__dirname, '../js/differences.js'), 'utf8')};return applyDifference;`)();
 const streamCode = between('  function closeStream()', '  // A managed agent\'s activity changes often.') + between('  function connect() {', '  function takeoverShell');
 
-function chat({hidden = false} = {}) {
+function chat({hidden = false, read = null} = {}) {
   let now = 0, seq = 0;
-  const timers = new Map(), sources = [], loads = [], listeners = [];
+  const timers = new Map(), sources = [], loads = [], pages = [], listeners = [];
   const document = {hidden, addEventListener: (type, fn) => type === 'visibilitychange' && listeners.push(fn)};
   class FakeSource {
     constructor(url) { this.url = url; this.closed = false; this.handlers = {}; sources.push(this); }
@@ -27,16 +28,16 @@ function chat({hidden = false} = {}) {
   FakeSource.CLOSED = 2;
   const env = {
     document, EventSource: FakeSource, evUrl: url => url, base: '/root/agents/a1/chat', setTimeout: (fn, ms) => { timers.set(++seq, {fn, at: now + ms}); return seq; },
-    clearTimeout: id => timers.delete(id), live: () => true, paintSession() {}, showBanner() {}, showManagedEvent() {}, invalidatePage() {}, listen: (target, type, fn) => target.addEventListener(type, fn),
+    clearTimeout: id => timers.delete(id), live: () => true, paintSession() {}, showBanner() {}, showManagedEvent() {}, showPage: page => pages.push(page), applyDifference, GLOBAL_CHAT_PAGE: 30, invalidatePage() {}, listen: (target, type, fn) => target.addEventListener(type, fn),
   };
   const names = Object.keys(env);
   const body = `
     let stream = null, retryTimer = null, retryDelay = 1000, streamDown = false, parked = false, parkTimer = null, finished = false,
-        bannerText = '', reconnecting = false, cursor = 0, generation = 0, loading = false, again = false, lastRead = 0;
+        bannerText = '', reconnecting = false, cursor = 0, generation = 0, loading = false, again = false, lastRead = 0, pageRead = read, pageBrought = null;
     async function load() { env.loads.push(cursor); cursor = Math.max(cursor, 7); if (!stream) connect(); }
     ${streamCode}
     return {get stream() { return stream; }, get parked() { return parked; }, connect, load, setFinished(v) { finished = v; }, get cursor() { return cursor; }};`;
-  const parts = new Function('env', ...names, body)({loads}, ...names.map(name => env[name]));
+  const parts = new Function('env', ...names, `const read = env.read;${body}`)({loads, read}, ...names.map(name => env[name]));
   const advance = ms => {
     const end = now + ms;
     for (;;) {
@@ -47,7 +48,7 @@ function chat({hidden = false} = {}) {
     now = end;
   };
   const setHidden = value => { document.hidden = value; listeners.forEach(fn => fn()); };
-  return Object.assign(parts, {sources, loads, advance, setHidden, document});
+  return Object.assign(parts, {sources, loads, pages, advance, setHidden, document});
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const open = c => c.sources.filter(source => !source.closed);
@@ -100,4 +101,17 @@ test('a finished chat is not reopened on the return', async () => {
   c.setHidden(false); await settle();
   assert.deepEqual(c.loads, []);
   assert.equal(open(c).length, 0);
+});
+
+test('an event that brings what changed in the page is shown without a read; one that starts from another page is read once', () => {
+  const c = chat({read: {tag: 'a', data: {cursor: 3, older: null, entries: [{id: 'e1', text: 'one'}, {id: 'e2', text: 'two'}]}}});
+  c.connect();
+  assert.equal(c.sources[0].url, '/root/agents/a1/chat/events?cursor=0&page=30&tag=a');
+  const send = item => c.sources[0].handlers.chat({data: JSON.stringify({kind: 'changed', ...item})});
+  send({cursor: 4, page: {keys: {entries: 'id'}, base: 'a', tag: 'b', set: {cursor: 4}, lists: {entries: {order: ['e2', 'e3'], items: [{id: 'e3', text: 'three'}]}}}});
+  assert.deepEqual(c.pages, [{cursor: 4, older: null, entries: [{id: 'e2', text: 'two'}, {id: 'e3', text: 'three'}]}]);
+  send({cursor: 5, page: {base: 'b', tag: 'b', set: {}, lists: {}}});
+  assert.deepEqual([c.pages.length, c.loads.length, c.cursor], [1, 0, 5]);
+  send({cursor: 6, page: {base: 'x', tag: 'y', set: {cursor: 6}, lists: {}}});
+  assert.deepEqual([c.pages.length, c.loads.length], [1, 1]);
 });

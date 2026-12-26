@@ -2,26 +2,32 @@ from __future__ import annotations
 
 from functools import partial
 import json
+import logging
 from operator import attrgetter
 import re
 import time
 from urllib.parse import unquote_to_bytes
 
 import anyio
-from starlette.responses import StreamingResponse
 
 from qorqut_operations.contracts import DomainError, OperationResult
 from qorqut.managed_runtime import mode
 from qorqut.transport.call_timing import run_sync
-from qorqut.transport.http import check_body_length, checked_fields, read_json
+from qorqut.transport.differences import Answer
+from qorqut.transport.http import check_body_length, checked_fields, event_stream, read_json
 from qorqut.transport.results import response
+from qorqut.transport.shared import Shared
 
 from . import commands, launch_options, stream_wake, uploads
 from .contracts import PROVIDERS
 
+LOG = logging.getLogger(__name__)
 POLL_SECONDS = 0.4  # between two reads of a stream, and between its checks for a stop or a disconnect
 FALLBACK_SECONDS = 5  # a stream that nothing woke reads again after this
 HEARTBEAT_SECONDS = 15
+SHARED_SECONDS = 1  # how long the streams of one agent use one read of its page, while the revision stays
+# The lists of a page whose items have an id of their own, and which field it is.
+PAGE_KEYS = {"entries": "id", "inputs": "id", "held": "id", "conversations": "conversation_id"}
 THREAD_UPLOAD = ["root", "thread-attachments"]
 # The method behind each change, and the body fields that are its arguments: those it needs, then those it may have.
 _CHANGES = {
@@ -103,6 +109,8 @@ async def _read(runtime, chat, request, run, owned, tail):
                 raise _invalid("conversation must be a native conversation id")
             if provider is not None and provider not in PROVIDERS:
                 raise _invalid("provider must be claude or codex")
+            if not tail and before is conversation is provider is None:
+                return await run(_tagged_page, chat, *owned, limit)
             return await run(chat.history if tail else chat.state, *owned, before=before, limit=limit, conversation=conversation,
                              provider=provider)
         case ["attachment"] if mode.is_terminal(runtime.paths):
@@ -120,6 +128,16 @@ async def _read(runtime, chat, request, run, owned, tail):
         case ["models"]:
             return await run(launch_options.models_view, chat, runtime, *owned)
     raise _unregistered()
+
+
+def _page(chat, principal_id, agent_id, limit):
+    return Answer(chat.state(principal_id, agent_id, limit=limit), PAGE_KEYS)
+
+
+def _tagged_page(chat, principal_id, agent_id, limit):
+    """The newest page, with the tag that ``_events`` sends the differences from."""
+    page = _page(chat, principal_id, agent_id, limit)
+    return {**page.data, "tag": page.sent.tag}
 
 
 async def _change(runtime, chat, request, run, owned, tail):
@@ -163,31 +181,60 @@ async def _upload(chat, request, run, save, principal_id, agent_id, *binding):
 
 
 async def _events(chat, request, principal_id, agent_id, *, changes=None):
-    """Server-sent events from the ``Last-Event-ID`` or ``?cursor=`` on. Every read authorizes the owner again."""
+    """Server-sent events from the ``Last-Event-ID`` or ``?cursor=`` on. Every read authorizes the owner again.
+
+    With ``?page=<limit>`` an event brings what changed in the page of that many entries since the last one, or since ``?tag=``."""
     from qorqut.transport.http import STOPPING
+    limit, tag = _integer(request, "page", minimum=1), request.query_params.get("tag")
     await run_sync(partial(chat.check_events, principal_id, agent_id))
     header = request.headers.get("last-event-id")
     cursor = int(header) if re.fullmatch(r"[0-9]{1,18}", header or "") else _integer(request, "cursor", 0)
     wakes = stream_wake.wakes_for(changes)
+    pages = Shared() if wakes is None else wakes.pages
 
     async def stream():
         position, beat, limiter = cursor, time.monotonic(), anyio.CapacityLimiter(1)
+        sent, keys = None, {"keys": PAGE_KEYS}  # of the page this client holds; ``keys`` goes with the first one it gets
 
         def read(**options):
             return run_sync(partial(chat.events, principal_id, agent_id, position, **options), limiter=limiter)
+
+        async def page(revision):
+            """None when it cannot be read: the client then reads it the ordinary way."""
+            def build():
+                return time.monotonic(), _page(chat, principal_id, agent_id, limit)
+            try:
+                async with held.lock:
+                    if (held.answer is None or held.answer[1].data["revision"] < revision
+                            or time.monotonic() - held.answer[0] >= SHARED_SECONDS):
+                        held.answer = await run_sync(build, limiter=limiter)
+                    return held.answer[1]
+            except Exception:
+                LOG.warning("The page of a Chat stream could not be read", exc_info=True)
         wake = None if wakes is None else wakes.open(agent_id)  # here, so that the ``finally`` always closes it
+        held = None if limit is None else pages.open((principal_id, agent_id, limit))
         try:
-            if position > (await read(limit=1))[1]:
+            latest = (await read(limit=1))[1]
+            if position > latest:
                 yield b"event: reset\ndata: {}\n\n"  # a restored database: the client has to reload
                 position = 0
+            elif held is not None and tag and position == latest:
+                now = await page(latest)
+                sent = now.sent if now is not None and now.sent.tag == tag else None
             while not STOPPING.is_set() and not await request.is_disconnected():
                 if wake is not None:
                     wake.clear()
                 events, _ = await read()
                 read_at = time.monotonic()
                 for event in events:
+                    now, brings = None if held is None else await page(event["cursor"]), None
+                    if now is not None:
+                        brings = await run_sync(partial(now.since, sent, **keys), limiter=limiter)
+                        sent, keys = now.sent, {}
+                    elif held is not None:
+                        sent = None
                     position = event["cursor"]
-                    yield f"id: {position}\nevent: chat\ndata: {json.dumps(event, separators=(',', ':'))}\n\n".encode()
+                    yield _frame(event, brings)
                     beat = time.monotonic()
                 if len(events) >= 200:
                     continue
@@ -203,9 +250,17 @@ async def _events(chat, request, principal_id, agent_id, *, changes=None):
         finally:
             if wake is not None:
                 wakes.close(wake)
+            if held is not None:
+                pages.close(held)
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+    return event_stream(stream(), request)
+
+
+def _frame(event, page=None):
+    data = json.dumps(event, separators=(",", ":")).encode()
+    if page is not None:
+        data = data[:-1] + b',"page":' + page + b"}"
+    return b"id: %d\nevent: chat\ndata: %b\n\n" % (event["cursor"], data)
 
 
 async def _until_due(wake, request, stopping, read_at, beat) -> bool:

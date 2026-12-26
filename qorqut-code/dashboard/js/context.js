@@ -181,7 +181,7 @@ function ctxWatch() {
   };
   // A read held for the tab's return belongs to the watch this one replaces: the return runs this watch's read instead.
   if (_ctxHeld) _ctxHeld = tick;
-  _ctxUnwatch = typeof onChange === 'function' ? onChange(['documents', 'jobs_routines', 'context_queue'], project, tick) : null;
+  _ctxUnwatch = typeof onChange === 'function' ? onChange(['documents', 'jobs_routines', 'context_queue'], changeScope(project), tick) : null;
   arm(60000);
 }
 

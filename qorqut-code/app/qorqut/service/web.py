@@ -8,12 +8,13 @@ import anyio
 from starlette.applications import Starlette
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Match, Mount, NoMatchFound, Route
 from starlette.staticfiles import StaticFiles
 
 from qorqut_operations.contracts import DomainError, OperationResult, new_id
 from qorqut_operations.records.public_ids import is_public
+from qorqut.service.stylesheets import JOINED, Stylesheets
 from qorqut.transport.auth import Authentication, OriginPolicy
 from qorqut.transport.http import HTTPAPI
 from qorqut.transport.mcp import MCPTransport
@@ -123,7 +124,7 @@ class ServiceBoundary:
 
 
 class SelectiveGZip:
-    """Agent tooling, MCP and event streams never reach ``GZipMiddleware``."""
+    """Agent tooling, MCP and event streams never reach ``GZipMiddleware``: it holds the head of an answer back until its first byte."""
 
     def __init__(self, app):
         self.app, self.compressed = app, GZipMiddleware(app, minimum_size=1024)
@@ -142,7 +143,7 @@ class SelectiveGZip:
         # "speech" is On-call's voice: sound sent as it is made, which compression would hold back.
         return not (rest[:1] in (["terminal"], ["terminals"], ["workspace-terminal"], ["events"])
                     or rest[:2] in (["oncall", "events"], ["oncall", "speech"], ["files", "download"])
-                    or rest[:1] == ["agents"] and rest[2:3] == ["browser-live"])
+                    or rest[:1] == ["agents"] and (rest[2:3] == ["browser-live"] or rest[2:] == ["chat", "events"]))
 
 
 class MCPRoute(BaseRoute):
@@ -214,6 +215,7 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
         from qorqut.installation import component
         dashboard_root = component(runtime.paths, "dashboard")
     root = Path(dashboard_root).resolve()
+    stylesheets = Stylesheets(root)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -238,7 +240,16 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     async def index(request):
         if "token" in request.query_params:
             return RedirectResponse("/", status_code=303)
-        return _file(root / "index.html")
+        return HTMLResponse(await anyio.to_thread.run_sync(stylesheets.index), headers={"Cache-Control": "no-store"})
+
+    async def joined_css(request):
+        joined = await anyio.to_thread.run_sync(stylesheets.joined)
+        if joined is None:
+            return _not_found("The stylesheets are served one by one")
+        body, etag = joined
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        return Response(body, media_type="text/css", headers={"ETag": etag})
 
     async def tables_view(request):
         query = request.query_params
@@ -298,7 +309,7 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
                   for path in ("readiness", "bootstrap", "bootstrap/receipt", "bootstrap/check", "extension-deliveries")]
     else:
         asset_routes = [Route("/extensions/{extension_id}/assets/{asset_name}", extension_asset, methods=["GET", "HEAD"])]
-        routes = [Route("/", index), Route("/tables/view", tables_view), Route("/app.css", app_css),
+        routes = [Route("/", index), Route("/tables/view", tables_view), Route("/app.css", app_css), Route(JOINED, joined_css),
                   Route("/sw.js", service_worker), Route(FILE_VIEWER_PATH, file_viewer_page),
                   Route("/health/live", liveness), Route("/health/ready", readiness),
                   Route("/api/{path:path}", api_request, methods=["GET", "POST", "DELETE"]),

@@ -279,7 +279,7 @@ function srcMountSource(host, scope, docId, opts = {}) {
     state.timer = setTimeout(() => { state.refreshes++; refreshStatus(); }, SRC_REFRESH_MS);
   };
   // Queue-wide changes (including another project's blocked head) refresh status only; torn down with the mount.
-  const unsubscribe = typeof onChange === 'function' ? onChange(['context_queue', 'documents'], scope.kind === 'root' ? null : scope.id, () => { if (alive()) refreshStatus(); else unsubscribe?.(); }) : null;
+  const unsubscribe = typeof onChange === 'function' ? onChange(['context_queue', 'documents'], scope.kind === 'root' ? null : changeScope(scope.id), () => { if (alive()) refreshStatus(); else unsubscribe?.(); }) : null;
   (async () => {
     await loadBody(true);
     if (!alive()) return;

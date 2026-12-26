@@ -1135,9 +1135,12 @@ function mountGlobalChat(pane, agent, options = {}) {
     cleanups.push(()=>contextStatus.dispose());
   }
 
-  // ---- loading: a state fetch is idempotent, so every "changed" event just reads it again (coalesced)
+  // ---- loading: the stream brings the page that a change led to (`connect`). A state fetch is idempotent, so a change without one
+  // just reads the page again (coalesced).
   // Chat always follows the backend's current conversation.
   const stateUrl = () => `${base}?limit=${GLOBAL_CHAT_PAGE}`;
+  // That page as it was last read and as the stream last brought it, each {tag, data}: what the next difference can start from.
+  let pageRead = null, pageBrought = null;
   const LOAD_FAILED = "Couldn't load this chat.";
   const loadFailed = again => showBanner(LOAD_FAILED, {error: true, actions: [{label: 'Try again', run: again}]});
   async function load(reset = false) {
@@ -1147,48 +1150,54 @@ function mountGlobalChat(pane, agent, options = {}) {
     try {
       const data = coreData(await api(stateUrl(), {signal: reads.signal}));
       if (!live() || mine !== generation) return;
-      const id = globalChatKey(data.conversation);
-      const page = data.entries || [];
-      const linked = globalChatKey(data.conversation?.continues), wasLinked = globalChatKey(conversation?.continues);
-      // A compaction closed the conversation on screen and opened the one the backend now follows: what is on screen stays, above
-      // the fresh conversation, so the chat reads on without a break. The backend records the link a moment after the fresh
-      // conversation is selected, so a fresh conversation that names no predecessor yet is carried over as well, until
-      // `settleCarried` hears which it is. One that names another predecessor, or already has more than a page, starts clean.
-      // So does each of the Watcher's: a new one is another run, not a compaction.
-      const carried = !watcherView && !reset && !!shown && !!id && id !== shown && data.older == null && (!linked || linked === shown);
-      // A page that starts after everything held (a long gap while away) cannot be joined to it: start from that page.
-      const gap = data.older != null && page.length && page[0].position > newestPosition() && entries.size > 0;
-      const fresh = !carried && (reset || shown === undefined || id !== shown || gap);
-      if (carried) {
-        clears++;
-        if (earlier.at(-1)?.since) earlier.length = 0;      // a carried conversation whose link never came is not kept further
-        earlier.push({conversation, entries: new Map(entries), older, ...(linked ? {} : {since: Date.now()})});
-        entries.clear(); older = data.older;
-      }
-      if (fresh) { clears++; entries.clear(); earlier.length = 0; older = data.older; }
-      // Whether the conversation it continues is to be brought in: on opening, and when a link arrives or a carried one went.
-      const bring = fresh || (!carried && (settleCarried(linked) || linked !== wasLinked));
-      shown = id; session = data.session; conversation = data.conversation;
-      inputs = data.inputs || []; held = data.held || []; lastRead = Math.max(fresh && reset ? 0 : lastRead, data.last_read_sequence || 0);
-      cursor = fresh && reset ? data.cursor || 0 : Math.max(cursor, data.cursor || 0);
-      page.forEach(entry => entries.set(entry.id, entry));
-      bindComposer();
-      if (fresh || bannerText === LOAD_FAILED) showBanner('');
-      paintEntries(fresh ? 'bottom' : 'auto');
-      if (fresh && typeof uiSpeed !== 'undefined') uiSpeed.ready('chat');
-      trimLoaded();
-      void contextStatus?.refresh();
-      if (turnOnBar) void readTurnOn();
-      if (!stream) connect();
-      // Chat reads on across a compaction by itself: a conversation loaded to its own top that continues one not on screen brings
-      // in that one's newest page at once, when Chat opens on it and when its link arrives after it.
-      if (bring && older == null && !earlier.length && linked) void loadOlder(GLOBAL_CHAT_PAGE);
-      fillShown();
+      pageRead = data.tag ? {tag: data.tag, data} : null;
+      // The stream may have brought a newer page while this one was on its way.
+      showPage(pageBrought?.data.cursor > data.cursor ? pageBrought.data : data, reset);
     } catch (problem) {
       if (live() && mine === generation) { paintSession(); loadFailed(() => load()); retry(() => load()); }
     } finally {
       if (mine === generation) { loading = false; if (again && live()) { again = false; void load(); } }
     }
+  }
+  // Shows a page of the newest entries, read or brought by the stream.
+  function showPage(data, reset = false) {
+    const id = globalChatKey(data.conversation);
+    const page = data.entries || [];
+    const linked = globalChatKey(data.conversation?.continues), wasLinked = globalChatKey(conversation?.continues);
+    // A compaction closed the conversation on screen and opened the one the backend now follows: what is on screen stays, above
+    // the fresh conversation, so the chat reads on without a break. The backend records the link a moment after the fresh
+    // conversation is selected, so a fresh conversation that names no predecessor yet is carried over as well, until
+    // `settleCarried` hears which it is. One that names another predecessor, or already has more than a page, starts clean.
+    // So does each of the Watcher's: a new one is another run, not a compaction.
+    const carried = !watcherView && !reset && !!shown && !!id && id !== shown && data.older == null && (!linked || linked === shown);
+    // A page that starts after everything held (a long gap while away) cannot be joined to it: start from that page.
+    const gap = data.older != null && page.length && page[0].position > newestPosition() && entries.size > 0;
+    const fresh = !carried && (reset || shown === undefined || id !== shown || gap);
+    if (carried) {
+      clears++;
+      if (earlier.at(-1)?.since) earlier.length = 0;      // a carried conversation whose link never came is not kept further
+      earlier.push({conversation, entries: new Map(entries), older, ...(linked ? {} : {since: Date.now()})});
+      entries.clear(); older = data.older;
+    }
+    if (fresh) { clears++; entries.clear(); earlier.length = 0; older = data.older; }
+    // Whether the conversation it continues is to be brought in: on opening, and when a link arrives or a carried one went.
+    const bring = fresh || (!carried && (settleCarried(linked) || linked !== wasLinked));
+    shown = id; session = data.session; conversation = data.conversation;
+    inputs = data.inputs || []; held = data.held || []; lastRead = Math.max(fresh && reset ? 0 : lastRead, data.last_read_sequence || 0);
+    cursor = fresh && reset ? data.cursor || 0 : Math.max(cursor, data.cursor || 0);
+    page.forEach(entry => entries.set(entry.id, entry));
+    bindComposer();
+    if (fresh || bannerText === LOAD_FAILED) showBanner('');
+    paintEntries(fresh ? 'bottom' : 'auto');
+    if (fresh && typeof uiSpeed !== 'undefined') uiSpeed.ready('chat');
+    trimLoaded();
+    void contextStatus?.refresh();
+    if (turnOnBar) void readTurnOn();
+    if (!stream) connect();
+    // Chat reads on across a compaction by itself: a conversation loaded to its own top that continues one not on screen brings
+    // in that one's newest page at once, when Chat opens on it and when its link arrives after it.
+    if (bring && older == null && !earlier.length && linked) void loadOlder(GLOBAL_CHAT_PAGE);
+    fillShown();
   }
   // A carried conversation that names no link yet (`load`) is settled by the fresh conversation's link: naming it keeps it; naming
   // another, or still nothing a while on (a conversation no compaction opened), drops it once the reader is at the bottom. True
@@ -1273,8 +1282,8 @@ function mountGlobalChat(pane, agent, options = {}) {
 
   // ---- the event stream: replay from the durable cursor, reconnect with backoff, resynchronise on reset
   function closeStream() { if (stream) { stream.close(); stream = null; } }
-  // A hidden tab holds no stream, and the server stops its loop for this chat. The stream only ever says "changed" (the page then reads
-  // the state again) and replays from a durable cursor, so closing it loses nothing: the tab's return reads the state page and
+  // A hidden tab holds no stream, and the server stops its loop for this chat. The stream only ever says what changed
+  // since the page it knows of and replays from a durable cursor, so closing it loses nothing: the tab's return reads the state page and
   // reopens the stream from that page's cursor. Nothing outside the page depends on it (notifications come from js/reply-notifications.js).
   // A short grace keeps a quick switch between tabs from closing and opening connections.
   const HIDDEN_STREAM_GRACE = 30000;
@@ -1294,9 +1303,9 @@ function mountGlobalChat(pane, agent, options = {}) {
     retryTimer = setTimeout(() => { if (live()) void action(); }, retryDelay);
     retryDelay = Math.min(retryDelay * 2, 15000);
   }
-  // A managed agent's activity changes often. The event's `managed` summary is shown at once, before the page read that follows
-  // it lands, so Stop, the activity line and the cards do not wait for a round trip. It never replaces the read: the event
-  // cannot say whether the conversation changed too.
+  // A managed agent's activity changes often. When an event does not bring the page, its `managed` summary is shown at once, before
+  // the page read that follows it lands, so Stop, the activity line and the cards do not wait for a round trip. It never replaces the
+  // read: the event cannot say whether the conversation changed too.
   function showManagedEvent(data) {
     const summary = data?.managed;
     if (!summary || typeof summary !== 'object' || !session?.managed) return;
@@ -1309,7 +1318,9 @@ function mountGlobalChat(pane, agent, options = {}) {
     closeStream();
     if (!live()) return;
     if (document.hidden) { parked = true; return; }
-    const source = new EventSource(evUrl(`${base}/events?cursor=${cursor}`));
+    const from = pageRead ? `&page=${GLOBAL_CHAT_PAGE}&tag=${encodeURIComponent(pageRead.tag)}` : '';   // an older server gives no tag
+    const source = new EventSource(evUrl(`${base}/events?cursor=${cursor}${from}`));
+    let keys;
     stream = source;
     source.addEventListener('open', () => {
       retryDelay = 1000;
@@ -1319,14 +1330,28 @@ function mountGlobalChat(pane, agent, options = {}) {
     source.addEventListener('chat', event => {
       let item;
       try { item = JSON.parse(event.data); } catch (_) { return; }
-      if (!item || item.cursor <= cursor) return;                              // replay overlap is ignored by cursor
+      if (!item) return;
+      if (item.page) {
+        const {base: from, tag} = item.page;
+        keys = item.page.keys || keys;
+        const page = applyDifference([pageBrought, pageRead].find(one => one && one.tag === from), item.page, keys);
+        if (page) {
+          pageBrought = page;
+          // An older page than the one a read already brought is only what the next difference starts from.
+          const news = tag !== from && page.data.cursor >= cursor;
+          cursor = Math.max(cursor, item.cursor);
+          if (news) showPage(page.data);
+          return;
+        }
+      }
+      if (item.cursor <= cursor) return;                              // replay overlap is ignored by cursor
       cursor = item.cursor;
-      if (item.kind === 'changed') { showManagedEvent(item.data); void load(); } // an event renders nothing; the fetched page does
+      if (item.kind === 'changed') { showManagedEvent(item.data); void load(); } // this event renders nothing; the fetched page does
     });
     source.addEventListener('reset', () => {
       // A restored installation: outstanding state/history/read callbacks are obsolete and must not reinstate the old cursor or boundary.
       closeStream(); generation++; loading = false; again = false;
-      cursor = 0; lastRead = 0; invalidatePage(); void load(true);
+      cursor = 0; lastRead = 0; pageRead = pageBrought = null; invalidatePage(); void load(true);
     });
     source.addEventListener('done', () => { closeStream(); finished = true; streamDown = false; showBanner('This chat is no longer available.', {error: true}); paintSession(); });
     source.onerror = () => {

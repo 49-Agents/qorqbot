@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import aclosing
 from datetime import date
 from functools import cached_property, partial
 import json
@@ -9,6 +11,7 @@ import time
 from types import MappingProxyType
 from urllib.parse import quote
 import uuid
+import zlib
 
 import anyio
 from starlette.background import BackgroundTask
@@ -23,10 +26,12 @@ from qorqut_operations.records.locate import RecordLookup
 from qorqut_operations.storage.database import REQUEST_TIMING, RequestTiming
 from qorqut_operations.storage.repositories import decode_row
 
+from . import views as view_stream
 from .auth import AuthenticatedPrincipal
 from .call_timing import run_sync as in_worker
 from .mcp import own_project, split_options
 from .results import PAUSE, failure, response
+from .shared import Shared, Wake
 from .start import OF_AGENT, PARTS, Parts, asked, part_request
 
 logger = logging.getLogger(__name__)
@@ -34,6 +39,9 @@ logger = logging.getLogger(__name__)
 STOPPING = threading.Event()
 NO_STORE = {"Cache-Control": "no-store"}
 JSON_LIMIT = 2 * 1024 * 1024
+# Of zlib, for a compressed event stream: about 74 KB for each connection. The window reaches back over the ids of the message
+# before, which makes a new Signoff ten times smaller or more.
+STREAM_LEVEL, STREAM_WINDOW, STREAM_MEMORY = 6, 14, 3
 UUID_TEXT = re.compile("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 GLOBAL_TABLE_ROUTES = frozenset({
@@ -269,9 +277,25 @@ def same_origin(request, refusal):
         raise DomainError("csrf_required", refusal)
 
 
-def event_stream(events):
-    return StreamingResponse(events, media_type="text/event-stream",
-                             headers={**NO_STORE, "X-Accel-Buffering": "no"})
+def event_stream(events, request=None):
+    """``request``: of a stream to compress, if it accepts that; then each item of ``events`` is a whole message."""
+    headers = {**NO_STORE, "X-Accel-Buffering": "no"}
+    if request is not None and "gzip" in request.headers.get("accept-encoding", ""):
+        events = _gzipped(events)
+        headers.update({"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return StreamingResponse(events, media_type="text/event-stream", headers=headers)
+
+
+async def _gzipped(messages):
+    """One compressor for the connection, so that a message refers to those before it; the flush leaves nothing of one behind."""
+    press = zlib.compressobj(STREAM_LEVEL, zlib.DEFLATED, 16 + STREAM_WINDOW, STREAM_MEMORY)
+
+    def pressed(message):
+        return press.compress(message) + press.flush(zlib.Z_SYNC_FLUSH)
+    async with aclosing(messages):
+        async for message in messages:
+            yield pressed(message) if len(message) < 32768 else await in_worker(partial(pressed, message))
+    yield press.flush()
 
 
 async def streaming(request):
@@ -398,12 +422,20 @@ async def _task_view(visit):
     return await in_worker(read)
 
 
+async def _due_reminders(runtime, context):
+    args, options = {"shape": "reminder", "due": True, "limit": 100, "recipient_id": context.principal_id}, InvocationOptions()
+    root_scope("schedules_list", args, options)
+    return await _invoke(runtime, context, "schedules_list", args, options)
+
+
 @_page("The start of the dashboard is for the owner", None, "GET root/start")
 async def _start(visit):
     """Each part by the handler of its own route. The owner is looked up once, for all of them."""
     from qorqut.management.identity import configured_ordubashy
     api, request, runtime = visit.api, visit.request, visit.runtime
     names, agent = asked(request.query_params.get("parts", "")), request.query_params.get("agent")
+    changes = getattr(runtime, "changes", None)
+    position = None if changes is None else changes.mark()
     if agent and not UUID_TEXT.fullmatch(agent):
         raise invalid("agent is the id of an agent")
 
@@ -418,9 +450,7 @@ async def _start(visit):
 
     async def read(path):
         if path is None:
-            args, options = {"shape": "reminder", "due": True, "limit": 100, "recipient_id": context.principal_id}, InvocationOptions()
-            root_scope("schedules_list", args, options)
-            return await _invoke(runtime, context, "schedules_list", args, options)
+            return await _due_reminders(runtime, context)
         inner = part_request(request, path)
         part = _Visit(api, inner, _path_parts(inner), visit.actor, visit.request_id)
         part.context, part.of_owner = context, True
@@ -430,10 +460,12 @@ async def _start(visit):
         path = PARTS[name]
         if name in OF_AGENT:
             if not agent:
-                return None, failure(not_found("There is no coordinator agent"), visit.request_id)
+                return None, failure(not_found("There is no coordinator agent"), visit.request_id), None
             path = path.format(agent=agent)
-        return path, await api.answered(read(path), visit.request_id)
-    return Parts(names, answer, partial(streaming, request))
+        result = await api.answered(read(path), visit.request_id)
+        tagged = name in view_stream.KEYS and result.status_code == 200
+        return path, result, await view_stream.tag(api.shared_views, name, result) if tagged else None
+    return Parts(names, answer, partial(streaming, request), position)
 
 
 @_page("Reply notifications are for the owner's dashboard", None, "GET root/reply-notifications")
@@ -950,6 +982,7 @@ class HTTPAPI:
     def __init__(self, runtime, authentication, origins, *, compatibility=None, terminals=None):
         self.runtime, self.authentication, self.origins = runtime, authentication, origins
         self.compatibility, self.terminals, self.route_counters = compatibility, terminals, RouteCounters()
+        self.shared_views = Shared()  # of the change streams
         selection = runtime.selection
         self.statuses, self.guards = selection.error_statuses, selection.operation_guards()
         owner_routes, self.integration_routes, self.agent_routes = selection.routes()
@@ -1439,45 +1472,81 @@ class HTTPAPI:
         changes = self.runtime.changes
         if changes is None:
             raise not_found("The change feed is not registered")
-        subscriber, reset = changes.subscribe(), b"event: reset\ndata: {}\n\n"
+        wake = Wake(asyncio.get_running_loop())
+        wanted = view_stream.asked(request.query_params.get("views", ""), request.query_params.get("tags", ""))
+        subscriber = changes.subscribe(wake.set)
 
         def frame(event):
             return f"id: {event['seq']}\ndata: {json.dumps(event)}\n\n".encode()
 
+        def reset():
+            """The page reads everything again, and what comes after this position is new to it."""
+            return f"event: reset\ndata: {json.dumps(changes.mark(), separators=(',', ':'))}\n\n".encode()
+
         async def events():
-            # Its own limiter: a stream holds one thread for as long as it lives, and must not drain the shared pool.
-            limiter, last, beat = anyio.CapacityLimiter(1), 0, time.monotonic()
+            last, beat, views = 0, time.monotonic(), None
             try:
-                resumed = request.headers.get("last-event-id")
+                nonce, since = map(request.query_params.get, ("nonce", "since"))
+                resumed = request.headers.get("last-event-id", since)
                 if resumed is not None:
                     try:
-                        missed = changes.replay_since(int(resumed))
+                        missed = changes.replay_since(int(resumed)) if nonce is since is None else changes.resume(nonce, int(resumed))
                     except ValueError:
                         missed = None
                     if missed is None:
-                        yield reset
+                        yield reset()
                     for event in missed or ():
                         yield frame(event)
                         last = event["seq"]
+                views = view_stream.Views(wanted, self.shared_views, partial(self._look, request), wake.set)
                 while await streaming(request):
+                    wake.clear()
                     try:
-                        event = await anyio.to_thread.run_sync(subscriber.queue.get, True, 1.0, limiter=limiter)
+                        event = subscriber.queue.get_nowait()
                     except queue.Empty:
                         event = None
                     if subscriber.dropped:
                         subscriber.dropped = False
-                        yield reset
-                    if event is None:
-                        if time.monotonic() - beat >= HEARTBEAT_SECONDS:
-                            yield b": heartbeat\n\n"
+                        views.changed("*")
+                        yield reset()
+                    if event is not None:
+                        views.changed(event["kinds"])
+                        if event["seq"] > last:
+                            last = event["seq"]
+                            yield frame(event)
                             beat = time.monotonic()
-                    elif event["seq"] > last:
-                        last = event["seq"]
-                        yield frame(event)
+                        continue
+                    for message in views.ready():
+                        yield message
                         beat = time.monotonic()
+                    if time.monotonic() - beat >= HEARTBEAT_SECONDS:
+                        yield b": heartbeat\n\n"
+                        beat = time.monotonic()
+                    with anyio.move_on_after(1):
+                        await wake.wait()
             finally:
                 changes.unsubscribe(subscriber)
-        return event_stream(events())
+                if views is not None:
+                    views.close()
+        return event_stream(events(), request)
+
+    async def _look(self, request, name, etag):
+        """A view of the change stream, as its own request with this ETag is answered now."""
+        asked_again = part_request(request, PARTS[name] or "/root/" + name, etag)
+        if PARTS[name] is not None:
+            return await self._dispatch(asked_again)
+
+        def owner():
+            self.runtime.require_authority()
+            return self.require_installation_owner(
+                asked_again, AuthenticatedPrincipal(self.authentication.installation_owner()[0]),
+                headers="The due reminders are for the owner's dashboard", others="Only the installation owner can read the due reminders")
+
+        async def due():
+            context = await in_worker(owner)
+            return await revalidated_async(asked_again, self.runtime.changes, view_stream.KINDS[name], None,
+                                           partial(_due_reminders, self.runtime, context), {"owner": context.principal_id})
+        return await self.answered(due(), new_id())
 
     async def browser_live(self, request, context, agent_id, tail, request_id):
         from qorqut.browser import live

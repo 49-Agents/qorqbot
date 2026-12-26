@@ -4,7 +4,8 @@
 // page is visible, and again when the server says a Signoff changed. A failed read keeps the last count.
 const waitingMark = (() => {
   const EVERY_MS = 60000, PAGE = 50;
-  let count = 0, blocking = false, more = false, timer = null, running = null, again = false;
+  let count = 0, blocking = false, more = false, timer = null, running = null;
+  const reads = {signoffs, 'reminders-due': () => remindersOwnerDue()}, results = {}, due = new Set();   // the results: of the last read of each
   const snoozed = item => Date.parse(item.attention?.snoozed_until || '') > Date.now();
   async function signoffs() {
     const data = coreData(await api('/root/signoffs?' + new URLSearchParams({states: 'pending', limit: String(PAGE)})));
@@ -28,25 +29,30 @@ const waitingMark = (() => {
     if (tab) markOn(phone);
     else if (phone) { phone.querySelector(':scope > .waiting-count')?.remove(); phone.removeAttribute('aria-description'); }
   }
-  async function load() {
-    const [asked, due] = await Promise.allSettled([signoffs(), remindersOwnerDue()]);
+  async function load(names) {
+    await Promise.all(names.map(async name => { [results[name]] = await Promise.allSettled([reads[name]()]); }));
+    const asked = results.signoffs, reminders = results['reminders-due'];
     if (asked.status === 'rejected' && !accessLost(asked.reason)) return;
     const items = asked.status === 'fulfilled' ? asked.value.items : [];
-    count = items.length + (due.status === 'fulfilled' ? due.value.length : 0);
+    count = items.length + (reminders.status === 'fulfilled' ? reminders.value.length : 0);
     more = asked.status === 'fulfilled' && asked.value.more;
     blocking = items.some(item => !!item.attention?.blocking);
     paint();
   }
-  // One read at a time; a change that arrives during it is read once after it.
-  function refresh() {
+  // One read at a time; a change that arrives during it is read once after it. `name`: only that of the two changed.
+  function refresh(name = null) {
     if (document.hidden) return Promise.resolve();
-    if (running) { again = true; return running; }
-    running = (async () => { do { again = false; await load().catch(() => {}); } while (again); })()
-      .finally(() => { running = null; clearTimeout(timer); timer = setTimeout(refresh, EVERY_MS); });
+    for (const one of Object.keys(reads)) if (!name || one === name || !results[one]) due.add(one);
+    if (running) return running;
+    running = (async () => { do { const names = [...due]; due.clear(); await load(names).catch(() => {}); } while (due.size); })()
+      .finally(() => { running = null; clearTimeout(timer); timer = setTimeout(() => void refresh(), EVERY_MS); });
     return running;
   }
   function start() {
-    onChange(['signoffs', 'jobs_routines'], null, () => void refresh());
+    for (const [name, kind] of [['signoffs', 'signoffs'], ['reminders-due', 'jobs_routines']]) {
+      onChange([kind], null, () => { if (typeof liveViews === 'undefined' || !liveViews.fed(name)) void refresh(name); });
+      if (typeof liveViews !== 'undefined') liveViews.on(name, () => void refresh(name));
+    }
     onTabBack(() => void refresh());
     return refresh();
   }

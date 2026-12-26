@@ -965,11 +965,19 @@ const attentionQueue=(()=>{
     }
   }
   document.addEventListener('reminder-attempts-changed',()=>{if(signoffMounts.size)void refreshReminderRecovery();});
-  document.addEventListener('reply-notifications-changed',()=>{if(signoffMounts.size)paintSignoffs();if(mounts.size || signoffMounts.size)void refresh();});
-  if(typeof onTabBack==='function')onTabBack(()=>{if(mounts.size || signoffMounts.size)void refresh();void refreshSignoffs();if(signoffMounts.size)void refreshReminderRecovery();});
-  if(typeof onChange==='function')onChange(['signoffs'],null,()=>{void refreshSignoffs(false,['signoffs']);if(mounts.size || signoffMounts.size)void refresh();});
+  const readQueue=()=>{if(mounts.size || signoffMounts.size)void refresh();};
+  // What the change stream feeds (js/live-views.js) is read when it brought something new, not after every change.
+  const fed=name=>typeof liveViews!=='undefined' && liveViews.fed(name),queueChanged=()=>{if(!fed('attention-queue'))readQueue();};
+  if(typeof liveViews!=='undefined'){
+    liveViews.on('attention-queue',readQueue);
+    liveViews.on('signoffs',()=>void refreshSignoffs(false,['signoffs']));
+    liveViews.on('reminders-due',()=>void refreshSignoffs(false,['reminders']));
+  }
+  document.addEventListener('reply-notifications-changed',()=>{if(signoffMounts.size)paintSignoffs();queueChanged();});
+  if(typeof onTabBack==='function')onTabBack(()=>{readQueue();void refreshSignoffs();if(signoffMounts.size)void refreshReminderRecovery();});
+  if(typeof onChange==='function')onChange(['signoffs'],null,()=>{if(!fed('signoffs'))void refreshSignoffs(false,['signoffs']);queueChanged();});
   // Replies and other attention rows arrive as their own change kind; only the queue reads again, the chip sources do not.
-  if(typeof onChange==='function')onChange(['attention'],null,()=>{if(mounts.size || signoffMounts.size)void refresh();});
+  if(typeof onChange==='function')onChange(['attention'],null,queueChanged);
   // signoffIcon: Chat's Signoff rows (signoffs.js sgChatMount) wear the same icon as the chips here.
   return {discardCalendar,signoffViewed,signoffNotSaved,signoffDecided,openSignoff,forgetSignoffs,signoffIcon,reminderViewed,refresh,refreshSignoffs,paintSignoffs,
     mountSignoffs(host,name,opener,filter){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener,filter:typeof filter==='function'?filter:null});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',signoffContextMenu);armMinute();paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
