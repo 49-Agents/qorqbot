@@ -16,6 +16,7 @@ from dataclasses import replace
 import hashlib
 import json
 import logging
+import re
 
 from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id
@@ -41,6 +42,7 @@ SUMMARY_LINES = 20
 TEXT_BUDGET = 3800
 PREVIEW_BUDGET = 1600
 FACTS_BUDGET = 1800
+EARLIER_MESSAGE = re.compile(r"\bwrote( here)?$")  # "They wrote", "You last wrote here"; as sgEarlierMessage in signoffs.js
 DECISION_ATTEMPTS = 8
 # A card the owner may decide with buttons: the two forms a press answers. Everything else he answers in the app.
 CARD_FORMS = ("action", "binary_input")
@@ -258,11 +260,13 @@ class SignoffBridge:
         return local_time.shown(value) if isinstance(value, str) else value
 
     def _fact_lines(self, dto, budget):
-        """Why it is proposed, then what the program read for the owner: who gets it and what came before. The same facts, in the
-        same order, as the dashboard's card (``sgFactsHtml``)."""
+        """Why it is proposed, then what the program read for the owner, in the order of the dashboard's card (``sgFactsHtml``).
+        The messages that came before are left out: the owner opens them on that card."""
         preview = dto["preview"] or {}
         lines = ["Reason: " + budget.clip(preview["rationale"], 500)] if preview.get("rationale") else []
         for fact in preview.get("facts") or []:
+            if EARLIER_MESSAGE.search(fact["label"]):
+                continue
             when = f"{self._age(fact['at'])}, {local_time.shown(fact['at'])}" if fact.get("at") else ""
             lines.append(f"{fact['label']}: " + budget.clip(" · ".join(filter(None, (fact["text"], when))), 450))
         return lines

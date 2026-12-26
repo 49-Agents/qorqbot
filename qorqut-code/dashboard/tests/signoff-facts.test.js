@@ -19,6 +19,13 @@ test('facts are listed in order, escaped, with their age and the time in the own
   assert.match(html,/\[You last wrote here\|<span/);
   assert.equal(context.facts({changes:[]}),'');
 });
+test('what was written before waits closed under its own recipient; everything else stays in sight',()=>{
+  const html=context.facts({facts:[{label:'Recipient',text:'Dana'},{label:'They wrote',text:'Friday?'},{label:'You wrote',text:'Yes'},
+    {label:'Recipient',text:'Lee'},{label:'Earlier mail',text:'None with this address'},{label:'Number',text:'+1'},{label:'Ann wrote',text:'Hi'}]});
+  const fold=rows=>`<details class="sg-earlier"><summary>Earlier messages</summary>${rows}</details>`;
+  assert.ok(html.includes('[Recipient|Dana]'+fold('[They wrote|Friday?][You wrote|Yes]')
+    +'[Recipient|Lee][Earlier mail|None with this address][Number|+1]'+fold('[Ann wrote|Hi]')));
+});
 test('only a value that is wholly an instant is shown as a time',()=>{
   assert.match(context.instant('2026-12-01T15:00:00Z'),/10:00\sAM EST/);
   for(const value of ['2026-12-01','2026-12-01T15:00:00','See 2026-12-01T15:00:00Z',null,5])assert.equal(context.instant(value),'');

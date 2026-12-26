@@ -237,6 +237,7 @@
 }
 
 .sg-facts { font-size: 12px; }
+.sg-earlier { margin: 4px 0; }
 .sg-fact-time { color: var(--fg-3); }
 .sg-email .sg-text { max-height: none; overflow: visible; }
 

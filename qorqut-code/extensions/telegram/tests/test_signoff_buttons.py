@@ -226,13 +226,15 @@ class PostTextTests(unittest.TestCase):
         local_time.set_owner_timezone("America/New_York")
         preview = {"rationale": "They asked.", "facts": [
                        {"label": "Recipient", "text": "Dana Fields · dana@example.net"},
-                       {"label": "They wrote", "text": "Does Friday work?", "at": "2026-11-01T06:00:00Z"}],
+                       {"label": "They wrote", "text": "Does Friday work?", "at": "2026-11-01T06:00:00Z"},
+                       {"label": "Answers", "text": "Dana: Hello", "at": "2026-11-01T06:00:00Z"}],
                    "changes": [{"kind": "structured", "resource": {"label": "Mail"},
                                 "fields": [{"path": "send_at", "after": "2026-11-01T15:00:00Z"}]}]}
         text, buttons = self.bridge.compose(approval_dto(preview=preview), "action", "https://example.test/signoffs")
         self.assertTrue(buttons)
         self.assertIn("- Mail send_at: 2026-11-01 10:00 EST\n\nReason: They asked.\nRecipient: Dana Fields · dana@example.net\n"
-                      "They wrote: Does Friday work? · 3 hours ago, 2026-11-01 01:00 EST\n", text)
+                      "Answers: Dana: Hello · 3 hours ago, 2026-11-01 01:00 EST\n", text)
+        self.assertNotIn("Does Friday work?", text)  # what was written before is opened on the dashboard's card
 
     def test_a_browser_action_post_has_no_buttons_and_points_to_the_app(self):
         form = validate_form({"kind": "browser_action", "title": "Sign in to the portal", "explanation": "Sign in there.",

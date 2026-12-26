@@ -589,13 +589,21 @@ const sgNonblank = v => typeof v === 'string' && v.trim() !== '';
 const sgStringList = v => Array.isArray(v) && v.every(sgNonblank);
 const sgUnavailable = what => ({ ok: false, html: `<div class="sg-content sg-unavailable" role="alert"><h3>Preview unavailable</h3><p>The exact ${esc(what)} could not be shown, so this proposal cannot be approved from here.</p></div>` });
 const sgField = (label, valueHtml) => `<div class="sg-content-row" data-sg-field="${esc(String(label).toLowerCase())}"><span class="sg-content-label">${esc(label)}</span><span class="sg-content-value">${valueHtml}</span></div>`;
-// Why it is proposed, then what the program read for the owner beside the change: who gets it and what came before. Telegram
-// lists the same facts in the same order (`_fact_lines`).
+// Why it is proposed, then what the program read for the owner beside the change: who gets it and what came before. The
+// messages that came before ("They wrote", "You wrote", "Dana wrote", "You last wrote here") wait behind one line, under the
+// recipient they belong to, until the owner opens it. Telegram lists the other facts in the same order (`_fact_lines`).
+const sgEarlierMessage = fact => /\bwrote( here)?$/.test(fact.label);
 function sgFactsHtml(preview) {
   const facts = (Array.isArray(preview.facts) ? preview.facts : []).filter(f => f && sgNonblank(f.label));
-  return facts.length ? `<section class="sg-content sg-facts" aria-label="Facts">${facts.map(f => sgField(f.label,
+  const field = f => sgField(f.label,
     [sgNonblank(f.text) ? esc(f.text) : '', sgInstant(f.at) ? `<span class="sg-fact-time">${esc(relativeDueTime(f.at))}, ${esc(sgInstant(f.at))}</span>` : '']
-      .filter(Boolean).join(' · '))).join('')}</section>` : '';
+      .filter(Boolean).join(' · '));
+  const rows = facts.map((f, i) => {
+    if (!sgEarlierMessage(f)) return field(f);
+    const first = !i || !sgEarlierMessage(facts[i - 1]), last = i === facts.length - 1 || !sgEarlierMessage(facts[i + 1]);
+    return `${first ? '<details class="sg-earlier"><summary>Earlier messages</summary>' : ''}${field(f)}${last ? '</details>' : ''}`;
+  });
+  return rows.length ? `<section class="sg-content sg-facts" aria-label="Facts">${rows.join('')}</section>` : '';
 }
 // Only selected same-origin extension assets register provider renderers.
 const SG_MESSAGE_RENDERERS = new Map();
@@ -1245,7 +1253,11 @@ function sgCreateView(options) {
     } finally {edit.saving=false;if(current(c))render();}
   }
   function html(el, value) {
-    if (el && el._sgHtml !== value) { el.innerHTML = value; el._sgHtml = value; }
+    if (!el || el._sgHtml === value) return;
+    // The ages on a card change while it is read; the earlier messages the owner opened stay open.
+    const open = [...el.querySelectorAll('.sg-earlier')].map(fold => fold.open);
+    el.innerHTML = value; el._sgHtml = value;
+    if (open.includes(true)) el.querySelectorAll('.sg-earlier').forEach((fold, i) => { fold.open = !!open[i]; });
   }
   // Decision feedback is its own field: never a private or team channel draft.
   function draft(s) {
