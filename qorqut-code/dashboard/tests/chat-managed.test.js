@@ -224,7 +224,7 @@ test('an open session reads starting, ready, working or disabled, in short plain
 
 test('an open compaction reads above working and errors, while starting and offline keep precedence', () => {
   const compaction = {id: 'compact-1', reason: 'owner', stage: 'asking', requested_at: '2026-12-11T00:00:00Z'};
-  assert.deepEqual(runtime.summary({...managed(), compaction}, 'Ada'), {key: 'compacting', line: 'Compacting Ada’s conversation…'});
+  assert.deepEqual(runtime.summary({...managed(), compaction}, 'Ada'), {key: 'compacting', line: 'Shortening Ada’s conversation…'});
   assert.equal(runtime.summary({...managed({phase: 'working'}), compaction}, 'Ada').key, 'compacting');
   assert.equal(runtime.summary({...managed({last_turn_status: 'error', turn_error: 'failed'}), compaction}, 'Ada').key, 'compacting');
   assert.equal(runtime.summary({...managed({}, {reason: 'capture_disabled'}), compaction}, 'Ada').key, 'compacting');
@@ -412,11 +412,9 @@ test('without a binding an answer posts nothing and says so', async () => {
 test('an unavailable slash command is refused with plain words, and nothing else is', () => {
   const cost = {name: '/cost', where: 'unavailable'}, compact = {name: '/compact', where: 'chat'}, model = {name: '/model', where: 'chat'};
   assert.equal(slashCommands.unavailableRefusal(cost, 'Ada'), '/cost isn’t available when Qorqbot runs Ada.');
-  assert.equal(slashCommands.refusal(managed(), cost, 'Ada'), slashCommands.unavailableRefusal(cost, 'Ada'));
-  assert.equal(slashCommands.refusal({...managed(), execution: 'terminal'}, cost, 'Ada'), slashCommands.unavailableRefusal(cost, 'Ada'), '`execution` is not read');
-  assert.equal(slashCommands.refusal(managed(), compact, 'Ada'), null);
-  assert.equal(slashCommands.refusal(managed(), null, 'Ada'), null);
-  assert.equal(slashCommands.refusal(managed(), model, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(compact, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(null, 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(model, 'Ada'), null);
   assert.equal(slashCommands.opensTerminal, undefined);
   assert.equal(slashCommands.managedRefusal, undefined);
 });
@@ -567,7 +565,7 @@ test('the refusal wording: the offer replaces the banner, and every cannot-start
   assert.match(text({code: 'open_busy'}), /Several sessions are starting/);
   assert.match(text({code: 'session_opening'}), /being opened/);
   assert.equal(text({code: 'capture_disabled'}), 'Chat unavailable.');
-  assert.equal(text({code: 'something_new'}), "Couldn't send. Try again");
+  assert.equal(text({code: 'something_new'}), 'That did not go through.');
   const refusals = between('const GLOBAL_CHAT_REFUSALS = new Set', 'const GLOBAL_CHAT_REFUSAL_TEXT');
   const known = new Function(`${refusals}; return GLOBAL_CHAT_REFUSALS;`)();
   for (const code of ['resume_unavailable', 'open_busy', 'session_opening']) assert.equal(known.has(code), true, code);
@@ -579,7 +577,7 @@ test('cannot start: the owner is pointed to Settings (where Claude Code and Code
     assert.match(runtime.refusalText(code), /Claude Code or Codex/, code);
   }
   assert.match(runtime.refusalText('driver_unavailable'), /^Couldn’t start\. Check in Settings that Claude Code or Codex is connected, then send again\.$/);
-  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Download it under Settings > Model\/Provider, then send again\.$/);
+  assert.match(runtime.refusalText('cli_unavailable'), /^This agent’s client \(Claude Code or Codex\) isn’t installed yet\. Download it under Settings > Agents, then send again\.$/);
   assert.equal(runtime.refusalText('open_timeout'), 'Still starting. Try again in a moment.');
   assert.equal(runtime.refusalText('resume_failed'), 'Couldn’t continue the earlier conversation, so nothing was started.');
   assert.equal(runtime.refusalText('resume_unavailable'), 'The earlier conversation can’t be continued because its file is missing.');
@@ -666,12 +664,12 @@ test('the real submit sends a closed agent’s message with no pin, and a live a
     const admitted = [], banners = [];
     const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner', 'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT',
       'GLOBAL_CHAT_DRAFTS', 'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_MAX', 'GLOBAL_CHAT_REFUSALS', 'liveBinding', 'newRequestId', 'newestPosition', 'api', 'base', 'coreData', 'admit',
-      'globalChatAccept', 'options', 'toast', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening'];
+      'globalChatAccept', 'options', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening'];
     const view = {draft: 'hi', getDraft: () => view.draft, setDraft: v => { view.draft = v; }, scrollToBottom() {}};
     const values = ['scope', () => [], () => true, session, slashCommands, () => [{name: '/cost', where: 'unavailable'}], 'Ada', t => banners.push(t),
       new Map(), new Map(), new Map(), new Map(), 17000, new Set(), () => binding, () => 'req-1', () => 0, async () => ({}), '/x', r => r,
       async (t, k, pin) => { admitted.push([t, k, pin]); return {input: {id: 'i1', state: 'waiting', created_at: '2026-11-04T10:00:00Z'}}; },
-      () => {}, {}, () => {}, () => true, view, () => {}, () => {}, () => {}, p => p.code,
+      () => {}, {}, () => true, view, () => {}, () => {}, () => {}, p => p.code,
       {holds: () => false, busy: () => false, after: () => null, start: () => false, restore() {}, end() {}, pin: async () => null}];
     const submit = new Function(...names, `${submitSource}; return submit;`)(...values);
     await submit('hi'); await submit('/cost');
@@ -804,11 +802,11 @@ test('mountAgentView mounts Chat only: no Terminal view, no switch, and the opti
 });
 
 test('the server\'s own sentence for a missing or signed-out client is shown as it is; the table is only the fallback', () => {
-  const sentence = 'Helper is set to use Codex, and Codex isn\'t signed in yet. Sign in under Settings > Model/Provider, or switch Helper to Claude Code there.';
+  const sentence = 'Helper is set to use Codex, and Codex isn\'t signed in yet. Sign in under Settings > Agents, or switch Helper to Claude Code there.';
   assert.equal(runtime.refusalText('cli_not_signed_in', sentence), sentence);
   assert.equal(runtime.refusalText('cli_unavailable', '  ' + sentence + ' '), sentence);
-  assert.match(runtime.refusalText('cli_not_signed_in'), /isn’t signed in yet\. Sign in under Settings > Model\/Provider/);
-  assert.match(runtime.refusalText('cli_unavailable', ''), /Download it under Settings > Model\/Provider/);
+  assert.match(runtime.refusalText('cli_not_signed_in'), /isn’t signed in yet\. Sign in under Settings > Agents/);
+  assert.match(runtime.refusalText('cli_unavailable', ''), /Download it under Settings > Agents/);
   // only these codes carry a sentence written for the owner; any other code keeps the dashboard's own wording
   assert.equal(runtime.refusalText('open_busy', 'Something internal'), 'Several sessions are starting right now. Try again in a moment.');
   assert.equal(runtime.refusalText('cli_unavailable', 'x'.repeat(500)).includes('xxxx'), false);
@@ -894,7 +892,7 @@ test('a limit shows the notice with its two buttons, and the sign-in state is re
   assert.equal(t.ui.el.hidden, false);
   assert.match(t.box().querySelector('.mchat-notice-text').textContent, /^Claude usage limit reached\. It resets Nov 28, 7pm \(America\/New_York\)\.Signed in as owner@example\.com \(Max\)\. Every agent on Claude Code is waiting\.$/);
   assert.deepEqual(t.labels(), ['Switch Claude account', 'Use Codex for Ada']);
-  assert.equal(t.buttons()[1].className, 'quiet');
+  assert.equal(t.buttons()[1].className, 'btn-line btn-sm');
   assert.equal(t.buttons()[0].getAttribute('aria-label'), 'Switch the Claude Code account');
   t.ui.update(limited());
   t.ui.update(limited());

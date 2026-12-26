@@ -6,6 +6,8 @@ function aglivePath(agentId, tail = '') { return `/root/agents/${encodeURICompon
 const AGLIVE_BUTTONS = ['left', 'middle', 'right'];
 const AGLIVE_SEND_MS = 40;
 const AGLIVE_LEAVE_MS = 600;
+// A view that broke off is opened again by itself after the first of these, once. One that then stays up for the second may do so again.
+const AGLIVE_AGAIN_MS = 1000, AGLIVE_STEADY_MS = 10000;
 
 function agliveModifiers(event) {
   return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
@@ -118,27 +120,39 @@ function agliveTabLabel(tab) {
 
 // Mounts the view in `body`. `current()` says whether this mount is still the one on screen; `onDispose(fn)`
 // registers its teardown; `bar` is the caller's own controls, wired by `wire(host)`; `expand()`, when given, adds a button at the bar's
-// right end that the caller answers (a full-screen view). Returns nothing: every state, including failure, is drawn in `body`.
+// right end that the caller answers (a full-screen view). `again` marks a view opened by itself after one broke off.
+// Returns nothing: every state, including failure, is drawn in `body`.
 const AGLIVE_ICON_EXPAND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
 const AGLIVE_ICON_KEYBOARD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5.5" width="19" height="13" rx="2"/><path d="M6.5 9.5h.01M10.2 9.5h.01M13.8 9.5h.01M17.5 9.5h.01M6.5 12.5h.01M10.2 12.5h.01M13.8 12.5h.01M17.5 12.5h.01M8.5 15.5h7"/></svg>';
 async function agliveMount(agentId, body, options) {
-  const {current, onDispose, tab = null, bar = '', wire = () => {}, expand = null} = options;
-  let source = null, sender = null, disposed = false, resized = null, resizeTimer = 0;
-  const ended = new AbortController();
-  const dispose = () => { disposed = true; ended.abort(); source?.close(); source = null; sender?.stop(); sender = null; resized?.disconnect(); resized = null; clearTimeout(resizeTimer); };
+  const {current, onDispose, tab = null, bar = '', wire = () => {}, expand = null, again = false} = options;
+  let source = null, sender = null, disposed = false, resized = null, resizeTimer = 0, againTimer = 0;
+  const ended = new AbortController(), waiting = new AbortController();
+  // Closes the open view: the server allows only a few at once, so this comes before another one is opened.
+  const stop = () => { ended.abort(); source?.close(); source = null; sender?.stop(); sender = null; resized?.disconnect(); resized = null; clearTimeout(resizeTimer); };
+  const dispose = () => { disposed = true; stop(); waiting.abort(); clearTimeout(againTimer); };
   onDispose(dispose);
   const alive = () => !disposed && current();
-  const status = (message, role = 'status') => {
-    body.innerHTML = `<section class="agfocus-desktop-view agbrowser aglive"><div class="agbrowser-bar">${bar}<span class="agbrowser-actions">` +
-      `<button type="button" class="quiet agbrowser-reconnect" data-live-reconnect aria-label="Reconnect">${typeof AGBROWSER_ICON_RECONNECT === 'string' ? AGBROWSER_ICON_RECONNECT : 'Reconnect'}</button></span></div>` +
-      `<p class="${role === 'alert' ? 'ferr' : 'muted'}" role="${role}">${esc(message)}</p></section>`;
-    body.querySelector('[data-live-reconnect]').onclick = () => { dispose(); agliveMount(agentId, body, {...options, tab: null}); };
+  const remount = (next, byItself = false) => { dispose(); agliveMount(agentId, body, {...options, tab: next, again: byItself}); };
+  // One line in place of the picture, with Reconnect beside it unless something is on its way already.
+  const status = (message, role = 'status', busy = false) => {
+    body.innerHTML = `<section class="agfocus-desktop-view agbrowser aglive"><div class="agbrowser-bar">${bar}</div>` +
+      `<p class="aglive-status ${role === 'alert' ? 'ferr' : 'muted'}" role="${role}"><span>${esc(message)}</span>${busy ? '' : '<button type="button" class="btn-line btn-sm" data-live-reconnect>Reconnect</button>'}</p></section>`;
+    if (!busy) body.querySelector('[data-live-reconnect]').onclick = () => remount(null);
     wire(body);
   };
-  status('Loading browser…');
+  // Tries again when the owner comes back to this tab or the network does.
+  const tryOnReturn = next => {
+    const back = () => { if (!document.hidden && alive()) remount(next, true); };
+    document.addEventListener('visibilitychange', back, {signal: waiting.signal});
+    window.addEventListener('online', back, {signal: waiting.signal});
+  };
+  status(again ? 'Connection lost. Reconnecting…' : 'Loading browser…', 'status', true);
   let tabs;
   try { tabs = coreData(await api(aglivePath(agentId))).tabs; } catch (error) {
-    if (alive()) status(error.message || 'The browser could not be loaded.', 'alert');
+    if (!alive()) return;
+    status(error.message || 'The browser could not be loaded.', 'alert');
+    if (again || navigator.onLine === false) tryOnReturn(tab);
     return;
   }
   if (!alive()) return;
@@ -146,14 +160,13 @@ async function agliveMount(agentId, body, options) {
   const watched = tabs.find(item => item.id === tab) || tabs[0];
   body.innerHTML = `<section class="agfocus-desktop-view agbrowser aglive"><div class="agbrowser-bar">${bar}` +
     `<select class="aglive-tabs" data-live-tabs aria-label="Browser tab"></select>` +
-    `<span class="agbrowser-actions"><button type="button" class="quiet agbrowser-keyboard" data-live-keyboard aria-label="Keyboard" title="Keyboard">${AGLIVE_ICON_KEYBOARD}</button>${typeof expand === 'function' ? `<button type="button" class="quiet agbrowser-expand" data-live-expand aria-label="View full screen" title="View full screen">${AGLIVE_ICON_EXPAND}</button>` : ''}` +
+    `<span class="agbrowser-actions"><span class="aglive-leave" aria-hidden="true">Press Esc twice to leave</span><button type="button" class="quiet agbrowser-keyboard" data-live-keyboard aria-label="Keyboard" title="Keyboard">${AGLIVE_ICON_KEYBOARD}</button>${typeof expand === 'function' ? `<button type="button" class="quiet agbrowser-expand" data-live-expand aria-label="View full screen" title="View full screen">${AGLIVE_ICON_EXPAND}</button>` : ''}` +
     `<button type="button" class="quiet agbrowser-reconnect" data-live-reconnect aria-label="Reconnect">${typeof AGBROWSER_ICON_RECONNECT === 'string' ? AGBROWSER_ICON_RECONNECT : 'Reconnect'}</button></span></div>` +
-    `<div class="agbrowser-stage aglive-stage"><img class="aglive-screen" data-live-screen tabindex="0" alt="${esc(agliveTabLabel(watched))}" draggable="false">` +
-    `<textarea class="aglive-typer" data-live-typer tabindex="-1" aria-label="Type into the page" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea></div></section>`;
+    `<div class="agbrowser-stage aglive-stage"><img class="aglive-screen" data-live-screen tabindex="0" alt="" aria-label="${esc(agliveTabLabel(watched))}" aria-description="Press Escape twice to leave" draggable="false">` +
+    `<textarea class="aglive-typer" data-live-typer tabindex="-1" aria-label="Type into the page" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea><p class="aglive-first" role="status" data-live-first>Waiting for the first picture…</p></div></section>`;
   const screen = body.querySelector('[data-live-screen]'), picker = body.querySelector('[data-live-tabs]'), stage = body.querySelector('.aglive-stage'), typer = body.querySelector('[data-live-typer]');
   let typed = '';
   const freshTyper = () => { typed = typer.value = AGLIVE_PAD; typer.setSelectionRange(typed.length, typed.length); };
-  const remount = next => { dispose(); agliveMount(agentId, body, {...options, tab: next}); };
   wire(body);
   const paintTabs = list => {
     picker.innerHTML = list.map(item => `<option value="${esc(item.id)}"${item.id === watched.id ? ' selected' : ''}>${esc(agliveTabLabel(item))}</option>`).join('');
@@ -166,7 +179,7 @@ async function agliveMount(agentId, body, options) {
   if (expander) expander.onclick = () => expand(watched.id);
 
   const size = {width: 0, height: 0};
-  let view = null;
+  let view = null, shownAt = 0;
   sender = agliveSender((events, order) => post(aglivePath(agentId, '/input'), {view, events, order}));
   const push = event => { if (view && size.width) sender.push(event); };
   let width = agliveWidth(stage), newest = 0;
@@ -185,6 +198,7 @@ async function agliveMount(agentId, body, options) {
     // The page's shape, width over height, for a host that holds the picture to a height (a Signoff's card does, in signoffs.css).
     if (picture.width > 0 && picture.height > 0) { const shape = String(picture.width / picture.height); if (stage.dataset.shape !== shape) { stage.dataset.shape = shape; stage.style.setProperty('--aglive-ratio', shape); } }
     screen.src = 'data:image/jpeg;base64,' + picture.data;
+    if (!shownAt) { shownAt = Date.now(); body.querySelector('[data-live-first]')?.remove(); }
     if (Number.isInteger(picture.n)) { newest = picture.n; received(); }
   });
   // The stage changed size (a pane dragged wider, the window resized): once it has settled, the server is told the new width.
@@ -201,11 +215,22 @@ async function agliveMount(agentId, body, options) {
     resized.observe(stage);
   }
   // The server could not open the view (too many open, the browser stopped); it says why in plain words.
-  source.addEventListener('refused', event => { if (alive()) { const message = data(event)?.message; dispose(); status(message || 'The live view could not be opened.', 'alert'); } });
+  source.addEventListener('refused', event => { if (alive()) { const message = data(event)?.message; stop(); status(message || 'The live view could not be opened.', 'alert'); } });
   source.addEventListener('tabs', event => { const list = data(event); if (Array.isArray(list) && alive()) paintTabs(list); });
-  source.addEventListener('closed', () => { if (alive()) { dispose(); status('This tab was closed. Reconnect to see the browser’s other pages.'); } });
-  // EventSource would retry by itself and open a second view; one failure ends this view and offers Reconnect.
-  source.onerror = () => { if (alive()) { dispose(); status('The live view stopped. Reconnect to continue.', 'alert'); } };
+  source.addEventListener('closed', () => { if (alive()) { stop(); status('This tab was closed. Reconnect to see the browser’s other pages.'); } });
+  // EventSource would retry by itself and open a second view, so a failure always closes this one first. It is then opened again
+  // once; if that breaks off too, the owner's Reconnect, or their return to this tab or the network's, opens the next.
+  source.onerror = () => {
+    if (!alive()) return;
+    stop();
+    if (again && !(shownAt && Date.now() - shownAt >= AGLIVE_STEADY_MS)) {
+      status('The live view stopped.', 'alert');
+      tryOnReturn(watched.id);
+      return;
+    }
+    status('Connection lost. Reconnecting…', 'status', true);
+    againTimer = setTimeout(() => { if (alive()) remount(watched.id, true); }, AGLIVE_AGAIN_MS);
+  };
 
   const mouse = (event, action, extra = {}) => push({type: 'mouse', action, ...aglivePoint(event, screen.getBoundingClientRect(), size),
     buttons: event.buttons & 31, modifiers: agliveModifiers(event), ...extra});

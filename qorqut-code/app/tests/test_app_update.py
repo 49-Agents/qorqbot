@@ -509,5 +509,15 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(client.get("/api/root/app-update").status_code, 403)
 
 
+    def test_check_now_asks_for_the_release_and_says_when_it_was_checked(self):
+        account._release_cache.clear()
+        self.assertEqual(self.view()["checked"], {"at": None, "failed": False})
+        with mock.patch.object(account, "_call", return_value={"version": VERSION}):
+            checked = self.act("check")
+        self.assertEqual(checked["available"]["version"], VERSION)
+        self.assertIsInstance(checked["checked"]["at"], float)
+        self.assertFalse(checked["checked"]["failed"])
+
+
 if __name__ == "__main__":
     unittest.main()

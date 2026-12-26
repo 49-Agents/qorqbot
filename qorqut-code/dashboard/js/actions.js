@@ -52,7 +52,7 @@ function acDiscussionMount(host, action, options = {}) {
   const data = { messages: [], participants: [], cursor: null, loading: false };
   let alive = true, seq = 0;
   host.innerHTML = `<div class="ac-revisions"><label>Version<select aria-label="Action version">${Array.from({ length: action.revision }, (_, i) => action.revision - i).map(n => `<option value="${n}">${n === action.revision ? "Current" : `Version ${n}`}</option>`).join("")}</select></label><div class="ac-revision-text" role="status"></div></div>
-    <div class="ac-follow"><button type="button" class="quiet" data-follow="true">Follow</button><button type="button" class="quiet" data-follow="false">Unfollow</button></div>
+    <div class="ac-follow"><button type="button" class="btn-line btn-sm" data-follow="true">Follow</button><button type="button" class="btn-line btn-sm" data-follow="false">Unfollow</button></div>
     <div class="ac-chat"></div><p class="muted ac-private-note">Comments from the owner go through the private conversation with Ordubashy.</p><p class="ferr" role="alert" hidden></p>`;
   const error = host.querySelector(".ferr");
   const fail = (e, load = false) => { if (alive) { error.textContent = uiFailure(e, {load}); error.hidden = false; } };
@@ -103,7 +103,7 @@ function acDiscussionMount(host, action, options = {}) {
     } catch (e) { if (alive) out.textContent = ""; fail(e, true); }
   };
   host.querySelectorAll("[data-follow]").forEach(button => button.onclick = async () => {
-    try { await op("actions_follow", { action_id: action.action_id, following: button.dataset.follow === "true", idempotency_key: newRequestId() }); toast(button.dataset.follow === "true" ? "Following this action." : "Unfollowed this action."); if (alive) error.hidden = true; }
+    try { await op("actions_follow", { action_id: action.action_id, following: button.dataset.follow === "true", idempotency_key: newRequestId() }); say(button.dataset.follow === "true" ? "Following this action." : "No longer following this action.", { at: button }); if (alive) error.hidden = true; }
     catch (e) { fail(e); }
   });
   const handle = { host, layout: () => { if (alive) chat.layout(); },

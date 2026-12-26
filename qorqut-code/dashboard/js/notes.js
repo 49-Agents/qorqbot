@@ -61,13 +61,16 @@ const ntEditingLocked = id => ntReadOnly() || ntUploadingIds.has(id) || ntUpload
 let ntLoadedScope = null;
 let ntRestoredProject = null;           // list key whose saved selection we've already applied this session
 let ntListOff = ls("ntlistoff") === "1";   // sidebar collapsed, persisted
-let ntEditState = null;             // { id, project, title0, lines0[], statuses0(json), lines[], statuses{}, dirty, saving, countdown }
-let ntIdleT = null, ntTickT = null; // autosave idle/countdown timers
+let ntEditState = null;             // { id, project, title0, lines0[], statuses0(json), lines[], statuses{}, dirty, saving, error, conflict }
+let ntSaveT = null;                 // the save that waits for a pause in typing
 
 // icons (notes-local; the generic ICO_PIN/ICO_PENCIL used in the context menu below come
 // from js/agents.js, same as journal's).
 const NT_ICO_PIN_TINY = `<svg class="ntpt" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>`;
 const NT_ICO_PINOFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M15 9.34V6a2 2 0 0 0 0-4H9.55"/><path d="M9 9.35V6a2 2 0 0 1 2-2h1.53"/><path d="m2 2 20 20"/><path d="M9.51 9.51 5 15.24V16a1 1 0 0 0 1 1h9.53"/></svg>`;
+
+const NT_ICO_MORE = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>`;
+const NT_ICO_EYE = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`;
 
 // ---- helpers
 const ntWords = c => { const s = String(c || "").trim(); return s ? s.split(/\s+/).length : 0; };
@@ -237,30 +240,31 @@ async function ntLoadAll() {
   if (ntActive() && ntGeneration === generation && ntListKey() === key) ntPatchSidebar();
 }
 async function ntCreate(fields, project = ntScope()) {
-  if (ntTargetMissing(project)) { toast("Couldn't save. Try again"); return null; }
+  if (ntTargetMissing(project)) { ntSay('This project is unavailable.'); return null; }
   const r = await post(ntEndpoint(project), {...(fields || {}), ...ntTarget(project)});
-  if (r && r.error) { toast("Couldn't save. Try again"); return null; }
+  if (r && r.error) { ntSay(`The page was not created. ${r.error}`); return null; }
   return r;
 }
-async function ntPatch(project, id, fields, current = () => true, pin) {
-  const before = ntById(id) || {}, editing = ntEditState;
+// The result of something the owner did in the list, at the bottom of the Journal's own pane.
+const ntSay = (text, options = {}) => say(text, {at: nt$('#tbody'), error: true, ...options});
+// A page save finishes after its tab is closed when its body is small enough for the browser to carry (64 KB at a time).
+const ntKeepalive = body => new TextEncoder().encode(JSON.stringify(body)).length < 60000 ? {keepalive: true} : {};
+// `refused(reply)` takes a refusal instead of the message at the bottom of the pane: the open page's own save shows it beside the text.
+async function ntPatch(project, id, fields, current = () => true, pin, refused = null) {
+  const before = ntById(id) || {};
   const reads = ntPageReads.get(ntPageKey(id)), lastRead = ntRead;
   const body = {expected_revision: before.revision, expected_content_hash: before.content_hash, ...ntTarget(project), ...fields};
   let r;
   try {
     if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
-    r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}`, body);
+    r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}`, body, ntKeepalive(body));
   }
   catch(error) { r={error:error.message || 'Could not save this page.'}; }
   const active = current();
   if (r?.error || (!r && pin)) {
-    const message = pin ? pin.rejected(active) : active && "Couldn't save. Try again";
-    if (!message) return null;
-    toast(message);
-    if (active && editing && ntEditState === editing && editing.project === project && editing.id === id
-        && editing.revision === body.expected_revision && editing.content_hash === body.expected_content_hash) {
-      editing.error = message; ntPaintSaveState();
-    }
+    if (refused) { refused(r); return null; }
+    const message = pin ? pin.rejected(active) : active && `Not saved. ${r.error}`;
+    if (message) ntSay(message);
     return null;
   }
   // A pin belongs to its mounted row even after the editor has changed.
@@ -284,10 +288,11 @@ async function ntPatch(project, id, fields, current = () => true, pin) {
   }
   return r;
 }
-async function ntDeleteReq(id, version = ntById(id) || {}, project = ntScope()) {
-  if (ntTargetMissing(project)) { toast("Couldn't save. Try again"); return null; }
-  const r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}/delete`, {expected_revision:version.revision,expected_content_hash:version.content_hash,...ntTarget(project)});
-  if (r && r.error) { toast("Couldn't save. Try again"); return null; }
+// `action` is "delete" (archive the page) or "restore" (bring an archived one back). Resolves the page as it then is, or throws.
+async function ntArchiveReq(action, id, version, project) {
+  if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
+  const r = await post(`${ntEndpoint(project)}/${encodeURIComponent(id)}/${action}`, {expected_revision:version.revision,expected_content_hash:version.content_hash,...ntTarget(project)});
+  if (!r || r.error) throw new Error(r?.error || 'Qorqbot did not answer.');
   return r;
 }
 
@@ -303,10 +308,9 @@ function ntLoadingHtml() {
 function ntLoadError() {
   const body = nt$("#tbody"); if (!body) return;
   body.removeAttribute('aria-busy');
-  if (ntLoadedScope === ntListKey()) { toast("Couldn't refresh notes. Try again."); return; }
+  if (ntLoadedScope === ntListKey()) return;   // the pages already listed stay; the next read brings what is new
   body.className = 'tbody nt';
-  body.innerHTML = '<div class="nt-load-error" role="status"><p>Couldn’t load notes.</p><button class="btn" type="button">Try again</button></div>';
-  body.querySelector('button').onclick = ntOpenView;
+  body.replaceChildren(stateBlock('failed', 'Couldn’t load notes.', {run: ntOpenView}));
 }
 function ntOpenView() {
   if (ls("ntlistoff") == null && ntPaneWidth() <= 760) ntListOff = true;
@@ -341,13 +345,14 @@ function ntOpenView() {
       if (!current() || ntLoadedScope !== key || ntSel !== selected) return;
       if (landed || ntById(wanted)) ntSetSel(wanted); else ntSel = null;   // gone: no selection, as before
     }
-    if ((changed || wanted) && !ntEditState?.dirty && !ntEditState?.saving) ntRender();
+    // Another read of the same list can land first: it takes the change, and this one still has the "Loading notes" to replace.
+    if (changed || wanted || nt$('.nt-loading')) ntRepaint();
   }).catch(() => { if (current()) ntLoadError(); });
 }
 // Leaving the view releases the editor. Navigation inside it keeps accepting edits until the next page is ready.
 async function ntFlush({detach = true} = {}) {
   const s = ntEditState; if (!s) return true;
-  ntClearTimers();
+  clearTimeout(ntSaveT);
   if ((s.dirty || s.saving) && !await ntSaveNow()) return false;
   if (ntEditState !== s || s.dirty || s.saving) return false;
   if (detach) ntEditState = null;
@@ -373,6 +378,13 @@ function ntRender() {
     ntWireDetail(body, n);
   }
   if (arriving) body.classList.add('nt-arriving');
+}
+// A background read came in. The open page is rebuilt only when it has a newer text and nothing unsaved; otherwise just the list
+// beside it changes, so a caret resting in the page stays where it is.
+function ntRepaint() {
+  const s = ntEditState, n = ntSel ? ntById(ntSel) : null;
+  if (s && n && s.id === n.id && s.project === ntScope() && nt$('#ntdoc') && (s.dirty || s.saving || s.revision >= n.revision)) ntRenderCurrent();
+  else ntRender();
 }
 // non-typing refreshes (pin, rename): patch sidebar/meta in place, never rebuild the homepage or the
 // open lines editor from a background write
@@ -409,7 +421,7 @@ function ntHomeHtml() {
   return `<div class="jrhome notes-home">
     <div class="jrhhead">
       <div><div class="jrsub">${n} ${n === 1 ? "page" : "pages"}</div></div>
-      ${ntReadOnly() ? "" : `<button id="ntnew" class="btn" type="button">${ICO_PLUS}Create new</button>`}
+      ${ntReadOnly() ? "" : `<button id="ntnew" class="btn-main" type="button">${ICO_PLUS}New page</button>`}
     </div>
     ${writingHeatmapHtml(heatEntries)}
     ${sec("Focus", NT_ICO_PIN_TINY, pinned)}
@@ -447,7 +459,7 @@ function ntRowHtml(n) {
     : `<span class="ntrttl">${esc(n.title && n.title.trim() ? n.title : "Untitled")}</span>`;
   return `<div class="ntrow ${n.id === ntSel ? "on" : ""}" data-id="${esc(n.id)}">
     ${title}<span class="ntrtime">${esc(ntShortTime(n.updatedAt))}</span>
-    ${ntReadOnly() ? "" : `<button class="ntrowdel" type="button" data-id="${esc(n.id)}" aria-label="Archive page" data-tip="Archive page">${aicon('archive','currentColor',16)}</button>`}
+    ${ntReadOnly() ? "" : `<button class="ntrowmenu" type="button" data-id="${esc(n.id)}" aria-haspopup="menu" aria-label="Page menu">${NT_ICO_MORE}</button>`}
   </div>`;
 }
 // Pinned pages first, then the rest by the month they were last edited; the list's order is kept inside each group.
@@ -472,7 +484,7 @@ function ntWireListRows(list) {
   if (!list) return;
   list.querySelectorAll(".ntrow").forEach(row => {
     row.onclick = e => {
-      if (e.target.closest(".ntrowdel, .ntrttl-in")) return;
+      if (e.target.closest(".ntrowmenu, .ntrttl-in")) return;
       // A click selects; the second click of a double-click renames. The row is tracked by id because the
       // selection repaints the list, so the browser's own dblclick may land on a row that no longer exists.
       const now = Date.now(), last = ntLastRowClick;
@@ -480,10 +492,14 @@ function ntWireListRows(list) {
       if (last && last.id === row.dataset.id && now - last.at < 500) { ntStartRename(row.dataset.id); return; }
       ntSelect(row.dataset.id);
     };
-    row.ondblclick = e => { if (e.target.closest(".ntrowdel")) return; ntStartRename(row.dataset.id); };
+    row.ondblclick = e => { if (e.target.closest(".ntrowmenu")) return; ntStartRename(row.dataset.id); };
     row.oncontextmenu = e => { e.preventDefault(); ntCtxMenu(e.clientX, e.clientY, row.dataset.id); };
   });
-  list.querySelectorAll(".ntrowdel").forEach(b => b.onclick = e => { e.stopPropagation(); ntDeleteFlow(b.dataset.id); });
+  list.querySelectorAll(".ntrowmenu").forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const at = b.getBoundingClientRect();
+    ntCtxMenu(at.left, at.bottom + 4, b.dataset.id);
+  });
   const input = list.querySelector(".ntrttl-in");
   if (input) {
     input.oninput = () => { if (ntRenaming) { ntRenaming.value = input.value; ntRenaming.start = input.selectionStart; ntRenaming.end = input.selectionEnd; } };
@@ -548,28 +564,44 @@ function ntMetaHtml(n) {
   const category = ntProjectScope() && (author || ntReadOnly()) ? `<span class="ntmeta-category">${[author ? `by ${esc(author)}` : "", ntReadOnly() ? "Read only" : ""].filter(Boolean).join(" · ")}</span> ` : "";
   return `${category}${facts} <${filingTag} id="ntfiling">${ntFilingHtml(n)}</${filingTag}>`;
 }
-function ntRingSvg(nn) {
-  const total = 8, frac = Math.max(0, Math.min(1, nn / total)), r = 6, c = 2 * Math.PI * r, off = c * (1 - frac);
-  return `<svg width="16" height="16" viewBox="0 0 16 16" class="ntring"><circle cx="8" cy="8" r="${r}" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="2"/><circle cx="8" cy="8" r="${r}" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="${c}" stroke-dashoffset="${off}" transform="rotate(-90 8 8)"/></svg>`;
-}
-function ntSaveHtml() {
-  const s = ntEditState; if (!s) return "";
-  if (s.saving) return `<button class="btn ntsavepill busy" type="button" disabled>Saving…</button>`;
-  if (s.dirty) return `<button class="btn ntsavepill" type="button">${s.countdown != null ? ntRingSvg(s.countdown) : ""}Save</button>`;
-  return "";  // nothing to save: no pill at all, same as Discard
-}
+// One small word beside the pages button, only while the open page is not saved. A refusal also gets its reason above the text.
 function ntPaintSaveState() {
-  const el = nt$("#ntsavewrap"); if (!el) return;
-  el.innerHTML = ntSaveHtml();
-  const btn = el.querySelector(".ntsavepill"); if (btn) btn.onclick = () => ntSaveNow();
-  // Discard only exists while there are unsaved changes: hidden otherwise, not just disabled
-  const disc = nt$("#ntdiscard"); if (disc) disc.hidden = !ntEditState || !ntEditState.dirty;
-  const error = nt$('#nterror');
-  if (error) {
-    error.hidden = !ntEditState || !ntEditState.error;
-    error.querySelector('span').textContent = ntEditState && ntEditState.error || '';
-    error.querySelector('button').onclick = async()=>{await ntFetch();if(ntActive())ntRender();};
-  }
+  const s = ntEditState, word = nt$("#ntsavestate"), box = nt$('#nterror');
+  const text = !s ? "" : s.error ? "Not saved" : s.dirty || s.saving ? "Saving…" : "";
+  if (word && word.textContent !== text) { word.textContent = text; word.classList.toggle('failed', text === "Not saved"); }
+  if (!box) return;
+  box.hidden = !s?.error;
+  if (box.hidden) return;
+  box.querySelector('span').textContent = s.conflict ? 'This page was changed somewhere else, so your text is not saved.' : `Your text is not saved. ${s.error}`;
+  const [retry, other] = box.querySelectorAll('button');
+  retry.textContent = s.conflict ? 'Keep my text' : 'Try again';
+  retry.onclick = () => void (s.conflict ? ntKeepMine(s) : ntSaveNow());
+  other.hidden = !s.conflict;
+  other.onclick = () => void ntTakeOther(s);
+}
+// The page as the server has it now, or null: what a page in conflict is compared with, or replaced by.
+async function ntReadCurrent(s) {
+  const at = nt$('#nterror');
+  try {
+    const row = await api(`${ntEndpoint(s.project)}/${encodeURIComponent(s.id)}`
+      + (s.project !== '/root' ? `?target_project_id=${encodeURIComponent(ntProjectId(s.project))}` : ''));
+    if (row?.id === s.id) return ntEditState === s ? row : null;
+    throw new Error(row?.error);
+  } catch (error) { if (ntEditState === s) ntSay(`Could not read the page. ${error?.message || error?.error || ''}`, {at}); return null; }
+}
+async function ntKeepMine(s) {
+  const row = await ntReadCurrent(s);
+  if (!row) return;
+  s.revision = row.revision; s.content_hash = row.content_hash;   // the owner has seen that there is another text and chose this one
+  await ntSaveNow();
+}
+async function ntTakeOther(s) {
+  const row = await ntReadCurrent(s);
+  if (!row) return;
+  clearTimeout(ntSaveT);
+  ntEditState = null;
+  if (ntById(s.id)) ntPublishList(ntNotes.map(n => n.id === s.id ? row : n));
+  if (ntActive()) ntRender();
 }
 function ntPatchMeta() {
   const n = ntById(ntSel); if (!n) return;
@@ -593,10 +625,9 @@ function ntDetailHtml(n) {
       <div class="ntedinner">
         <div class="ntedhead">
           <button id="ntnavtoggle" class="nticon ntnavtoggle" type="button" aria-controls="ntside" aria-expanded="${!ntListOff}" aria-label="${ntListOff ? 'Show' : 'Hide'} Journal pages">${aicon('list','currentColor',16)}</button>
+          <span id="ntsavestate" class="ntsavestate"></span>
           <textarea id="nttitle" class="nttitlein" rows="1" placeholder="Untitled"></textarea>
           <div class="ntedctrls" id="ntedctrls">
-            <button id="ntdiscard" class="btn quiet" type="button" hidden>Discard</button>
-            <span class="ntsavewrap" id="ntsavewrap"></span>
             ${ntReadOnly() ? "" : `<span id="ntuploadwrap">${ntUploadButton(n)}</span>`}
             ${ntScope() === "/root" ? `<button id="ntvisibility" class="nticon ntvisibility${n.ordubashyVisible !== false ? ' on' : ''}" type="button" role="switch" aria-checked="${n.ordubashyVisible !== false}" aria-label="Allow Ordubaşı to review this entry" title="${n.ordubashyVisible !== false ? 'Visible to Ordubaşı' : 'Hidden from Ordubaşı'}">${agentGlyph({role:{id:'ordubashy'}},18)}</button>` : ""}
             ${ntReadOnly() ? "" : `<button id="ntdel" class="nticon" type="button" aria-label="Archive page" data-tip="Archive page">${aicon('archive','currentColor',16)}</button>`}
@@ -604,7 +635,7 @@ function ntDetailHtml(n) {
         </div>
         <div class="ntmeta" id="ntmeta">${ntMetaHtml(n)}</div>
         ${ntScope() === "/root" ? "" : `<div id="nt-work" class="small" aria-label="Related context"></div>`}
-        <div id="nterror" class="ferr" role="alert" hidden><span></span><button class="ghost" type="button">Reload page</button></div>
+        <div id="nterror" class="ferr" role="alert" hidden><span></span><button class="btn-line btn-sm" type="button">Try again</button><button class="btn-line btn-sm" type="button" hidden>Use the other version</button></div>
         <div class="nthr"></div>
         <div class="nteditorhint">Enter: new block · Shift+Enter: continue this block</div>
         <div class="ntlinewrap" id="ntlinewrap">
@@ -715,10 +746,9 @@ function ntWireDetail(root, n) {
   // as the owner left it instead of being replaced by the stored revision.
   const kept = ntEditState && ntEditState.dirty && !ntEditState.saving
     && ntEditState.id === n.id && ntEditState.project === ntScope() ? ntEditState : null;
-  if (kept) kept.countdown = null;
   ntEditState = kept || {
     id: n.id, project: ntScope(), revision:n.revision, content_hash:n.content_hash, title0: n.title || "", lines0: lines.slice(), statuses0: JSON.stringify(statuses),
-    lines: lines.slice(), statuses, dirty: false, saving: false, countdown: null,
+    lines: lines.slice(), statuses, dirty: false, saving: false,
   };
   ntEditState.title = kept ? kept.title || "" : n.title || "";
   if (ntScope() === '/root' && ntGetUploadAttempt(n.id)) ntUploadUncertainIds.add(n.id);
@@ -732,6 +762,7 @@ function ntWireDetail(root, n) {
     locked: () => ntEditingLocked(ntSel),
     changed: () => { if (ntEditState !== es) return; es.dirty = true; ntSchedule(); },
     save: () => ntSaveNow(),
+    blur: () => ntFocusLeft(es),
     extra: {
       get: () => titleEl.value,
       focus: () => document.activeElement === titleEl ? {title: true, start: titleEl.selectionStart, end: titleEl.selectionEnd} : null,
@@ -766,23 +797,14 @@ function ntWireDetail(root, n) {
     if (e.key === "Enter") { e.preventDefault(); titleEl.blur(); }
     else if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "S")) { e.preventDefault(); ntSaveNow(); }
   };
-  titleEl.onblur = event => { if (ntEditState && ntEditState.dirty && !event.relatedTarget?.closest('#nterror, #ntdiscard')) ntSaveNow(); };
+  titleEl.onblur = () => setTimeout(() => ntFocusLeft(es), 0);
 
   const create = root.querySelector("#ntnew2"); if (create) create.onclick = () => ntCreateNew(true);
-  const archive = root.querySelector("#ntdel"); if (archive) archive.onclick = () => ntDeleteFlow(n.id);
-  root.querySelector("#ntdiscard").onclick = () => ntDiscard();
+  const archive = root.querySelector("#ntdel"); if (archive) archive.onclick = () => void ntArchive(n.id);
   const visibility = root.querySelector("#ntvisibility");
-  if (visibility) visibility.onclick = async event => {
-    const button = event.currentTarget, generation = ntGeneration;
-    button.disabled = true;
-    try {
-      if (!await ntFlush()) return;
-      const current = ntById(n.id);
-      if (!current) return;
-      const saved = await ntPatch('/root', n.id, {ordubashy_visible: current.ordubashyVisible === false});
-      if (saved && ntGeneration === generation) await ntFetch();
-      if (ntGeneration === generation && ntActive() && ntSel === n.id) ntRender();
-    } finally { button.disabled = false; }
+  if (visibility) visibility.onclick = async () => {
+    visibility.disabled = true;
+    try { await ntToggleVisibility(n.id); } finally { visibility.disabled = false; }
   };
 
   const search = root.querySelector("#ntsearch");
@@ -803,71 +825,79 @@ function ntWireDetail(root, n) {
   ntRestoreRename();    // a full repaint re-creates the field a rename owns: put its caret back
 
   ntWireUpload(); ntWatchFiling();
-  ntPaintSaveState();   // the wrapper's innerHTML was built before ntEditState existed — patch it now
+  ntPaintSaveState();   // a draft kept from before still says that it is not saved, and is tried again
+  if (kept && !kept.conflict) ntSaveIn(NT_SAVE_MS);
 }
 
 
 // The lines editor itself (blocks, task lines, status balls, bold, dividers, undo) is js/lines-editor.js, shared with Focus notes.
 let ntEditor = null;                // the open page's lines editor
 
-// ---- autosave (idle 4s → 8s visible countdown → save; Ctrl/Cmd+S, Ctrl/Cmd+Enter, title blur save now)
-function ntClearTimers() { clearTimeout(ntIdleT); clearTimeout(ntTickT); ntIdleT = ntTickT = null; }
+// ---- saving: a second after the last key, and at once when the focus leaves the Journal or the page goes to the background.
+// Ctrl/Cmd+S and Ctrl/Cmd+Enter save too. The server keeps one version for a stretch of writing, not one per save.
+const NT_SAVE_MS = 1000, NT_RETRY_MS = 15000;
 function ntGrow(ta) { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; }
+function ntSaveIn(ms) { clearTimeout(ntSaveT); ntSaveT = setTimeout(() => void ntSaveNow(), ms); }
 function ntSchedule() {
   ntEditor?.record();
-  ntClearTimers();
-  if (ntEditState) ntEditState.countdown = null;
   ntPaintSaveState(); ntPaintUpload();
-  ntIdleT = setTimeout(() => ntCountdown(8), 4000);
+  // A page in conflict waits for the owner's choice; saving it again would only be refused again.
+  if (!ntEditState?.conflict) ntSaveIn(NT_SAVE_MS);
 }
-function ntCountdown(n) {
-  const s = ntEditState; if (!s) return;
-  if (n <= 0) { s.countdown = null; return void ntSaveNow(); }
-  s.countdown = n; ntPaintSaveState();
-  ntTickT = setTimeout(() => ntCountdown(n - 1), 1000);
+// Focus that only moved within the Journal (its list, a page being renamed) is not leaving: the pause in typing saves that.
+function ntFocusLeft(es) {
+  if (ntEditState !== es || !es.dirty || es.conflict) return;
+  if (document.hasFocus() && nt$('#tbody')?.contains(document.activeElement)) return;
+  void ntSaveNow();
 }
 async function ntSaveNow() {
   const s = ntEditState; if (!s) return false;
-  if (s.saving) {
-    await s.savePromise;
-    if (ntEditState !== s || s.error) return false;
+  // One write of a page at a time: the save, rename or pin under way gives this one its revision.
+  const before = s.saving ? s.savePromise : s.rowWrite;
+  if (before) {
+    const saving = s.saving;
+    await before;
+    if (ntEditState !== s || (saving && s.error)) return false;
     return ntSaveNow();
   }
-  ntClearTimers();
+  clearTimeout(ntSaveT);
   const titleEl = nt$("#nttitle"); if (!titleEl) return;
   ntPruneStatuses(s);
   const title = titleEl.value, content = s.lines.join("\n");
   const statusesJson = JSON.stringify(s.statuses);
-  if (title === s.title0 && content === s.lines0.join("\n") && statusesJson === s.statuses0) { s.dirty = false; s.countdown = null; ntPaintSaveState(); return true; }
-  s.saving = true; s.error=null; ntPaintSaveState();
-  s.savePromise=ntPatch(s.project, s.id, { title, content, statuses: JSON.parse(statusesJson),expected_revision:s.revision,expected_content_hash:s.content_hash });
+  if (title === s.title0 && content === s.lines0.join("\n") && statusesJson === s.statuses0) { s.dirty = false; s.error = null; s.conflict = false; ntPaintSaveState(); return true; }
+  s.saving = true; s.error = null; s.conflict = false; ntPaintSaveState();
+  let refusal = null;
+  s.savePromise = ntPatch(s.project, s.id, { title, content, statuses: JSON.parse(statusesJson),expected_revision:s.revision,expected_content_hash:s.content_hash },
+    undefined, undefined, reply => { refusal = reply; s.error = reply.error; });
   const r = await s.savePromise;
   if (ntEditState !== s) return;   // navigated away while saving
   s.saving = false;
   if (r) {
     s.lastSaved = r;
     s.title0 = title; s.title = title; s.lines0 = content.split('\n'); s.statuses0 = statusesJson; s.revision=r.revision; s.content_hash=r.content_hash;
-    s.dirty = titleEl.value!==title || s.lines.join('\n')!==content || JSON.stringify(s.statuses)!==statusesJson; s.countdown = null;
+    s.dirty = titleEl.value!==title || s.lines.join('\n')!==content || JSON.stringify(s.statuses)!==statusesJson;
     if(s.dirty)ntSchedule();
     ntPatchMeta(); ntPatchSidebar();
+  } else {
+    s.dirty = true; s.error ||= 'Qorqbot did not answer.';
+    s.conflict = refusal?.httpStatus === 409 || ['revision_conflict', 'conflict'].includes(refusal?.coreError?.code);
+    if (!s.conflict) ntSaveIn(NT_RETRY_MS);   // a restart or a lost connection ends by itself
   }
   ntPaintSaveState();
   return !!r && !s.dirty;
 }
-// revert to the last-saved snapshot, cancel any pending autosave, rebuild the lines column and repaint
-// the save pill back to idle; a no-op (button stays disabled) while there's nothing unsaved to drop
-function ntDiscard() {
-  const s = ntEditState; if (!s || !s.dirty) return;
-  ntClearTimers();
-  s.dirty = false; s.saving = false; s.countdown = null;
-  s.lines = s.lines0.slice(); s.statuses = JSON.parse(s.statuses0);
-  const titleEl = nt$("#nttitle");
-  if (titleEl) { titleEl.value = s.title0; ntGrow(titleEl); }
-  s.title = s.title0;
-  ntEditor?.render();
-  ntEditor?.record();
-  ntPaintSaveState(); ntPaintUpload();
-}
+// The page is hidden or closed: what is typed is sent at once, and the browser finishes the request. Leaving with something still
+// unsaved asks first.
+const ntUnsaved = () => !!ntEditState && (ntEditState.dirty || ntEditState.saving);
+const ntSaveLeaving = () => { if (ntEditState?.dirty && !ntEditState.conflict) void ntSaveNow(); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) ntSaveLeaving(); });
+window.addEventListener('pagehide', ntSaveLeaving);
+window.addEventListener('beforeunload', event => {
+  if (!ntUnsaved()) return;
+  ntSaveLeaving();
+  event.preventDefault(); event.returnValue = '';
+});
 
 // ---- selection / navigation / create
 function ntSelect(id) { return ntNavigate({id}); }
@@ -891,7 +921,7 @@ async function ntNavigate({id, create, rename}) {
       id = made.id;
       await ntFetch(current);
     } catch (_) {
-      if (current()) toast(id ? "Couldn't refresh notes. Try again." : "Couldn't save. Try again");
+      if (current()) ntSay(id ? 'The page was created, but the list could not be read. Try again.' : 'The page was not created. Try again.');
       return;
     }
     if (!current()) return;
@@ -947,7 +977,7 @@ async function ntTogglePin(n) {
     }
     ntRenderPin(id);
     if (ntSel && !nt$(`#ntside:not([hidden]) .ntrow[data-id="${CSS.escape(id)}"]`)) return;
-    if (!ntSel || ntSel === id) return current && "Couldn't save. Try again";
+    if ((!ntSel || ntSel === id) && !current) return;
     return `Couldn’t ${pin.pinned ? 'pin' : 'unpin'} ${row.title?.trim() || 'the page'}. Try again.`;
   };
   try { await ntUpdateRow(n, {pinned: pin.pinned}, pin); }
@@ -955,22 +985,40 @@ async function ntTogglePin(n) {
 }
 async function ntUpdateRow(n, fields, pin) {
   const {project, selected, edit, current} = ntCaptureView();
-  const {id, revision, content_hash} = n;
-  const request = {...fields, expected_revision: revision, expected_content_hash: content_hash};
-  const r = await ntPatch(project, id, request, current, pin);
-  if (!current() || !r) return;
-  // A sidebar row can be newer than the draft. Only advance the editor that saw
-  // this exact base, and apply a rename together with its version before the next save.
-  if (edit && selected === id && edit.id === id && edit.project === project && r.id === id
-      && edit.revision === revision && edit.content_hash === content_hash) {
-    edit.lastSaved = r;
-    edit.revision = r.revision; edit.content_hash = r.content_hash;
-    if ('title' in fields) {
-      edit.title0 = edit.title = r.title;
-      const field = nt$("#nttitle");
-      if (field) { field.value = r.title; ntGrow(field); }
+  const id = n.id, open = edit && selected === id && edit.id === id && edit.project === project;
+  if (open && edit.saving) {
+    // The page's own save lands first and gives this change its revision.
+    while (edit.saving && current()) await edit.savePromise;
+    if (!current()) return;
+    n = ntById(id);
+    if (!n) return;
+    if (pin && ntPendingPins.get(pin.page) === pin) {
+      pin.row = n; pin.confirmed = {pinned: n.pinned, revision: n.revision, content_hash: n.content_hash};
+      n.pinned = pin.pinned; ntRenderPin(id);
     }
   }
+  const {revision, content_hash} = n;
+  const request = {...fields, expected_revision: revision, expected_content_hash: content_hash};
+  const write = (async () => {
+    const r = await ntPatch(project, id, request, current, pin);
+    // A sidebar row can be newer than the draft. Only advance the editor that saw
+    // this exact base, and apply a rename together with its version before the next save.
+    if (current() && r && open && r.id === id && edit.revision === revision && edit.content_hash === content_hash) {
+      edit.lastSaved = r;
+      edit.revision = r.revision; edit.content_hash = r.content_hash;
+      if ('title' in fields) {
+        edit.title0 = edit.title = r.title;
+        const field = nt$("#nttitle");
+        if (field) { field.value = r.title; ntGrow(field); }
+      }
+    }
+    return r;
+  })();
+  if (open) {
+    const pending = edit.rowWrite = Promise.allSettled([edit.rowWrite, write]).then(() => { if (edit.rowWrite === pending) edit.rowWrite = null; });
+  }
+  const r = await write;
+  if (!current() || !r) return;
   if ('title' in fields) ntPatchSidebar();
   // A refresh from an earlier toggle must not replace a later pending choice.
   const refresh = () => current() && (!pin || ntPendingPins.get(pin.page) === pin);
@@ -1003,43 +1051,59 @@ async function ntFinishRename(save, moveToBody = false) {
   if (!save || !n || value === (n.title || "").trim()) return;
   return ntUpdateRow(n, {title: value});
 }
-// Kept callable under its old name: the page menu's Rename now starts the in-place rename.
-function ntRenameFlow(n) { ntStartRename(n.id); }
-function ntDeleteFlow(id) {
-  const n = ntById(id); if (!n) return;
-  const version = {revision:n.revision,content_hash:n.content_hash}, project = ntScope();
-  const title = n.title && n.title.trim() ? n.title : "Untitled";
-  modal({
-    title: "Archive page?",
-    body: `<p>Archive "${esc(title)}"?</p>`,
-    actions: [
-      { label: "Cancel", onClick: close => close() },
-      { label: "Archive", primary: true, onClick: async close => {
-        close();
-        const r = await ntDeleteReq(id,version,project); if (!r) return;
-        let nextId = null;
-        if (ntSel === id) {
-          const ordered = ntListGroups(ntFilterNotes()).flatMap(g => g.rows);
-          const idx = ordered.findIndex(x => x.id === id);
-          if (idx >= 0) nextId = (ordered[idx + 1] || ordered[idx - 1] || {}).id || null;
-        }
-        await ntFetch();
-        if (ntSel === id) ntSetSel(nextId);
-        ntRender();
-      } },
-    ],
-  });
+// Archives at once; the line at the bottom of the pane brings the page back.
+async function ntArchive(id) {
+  const project = ntScope(), generation = ntGeneration, here = () => ntGeneration === generation && ntActive() && ntScope() === project;
+  if (ntSel === id && !await ntFlush({detach: false})) { ntSay('The page has unsaved text, so it was not archived.'); return; }
+  const n = ntById(id); if (!n || !here()) return;
+  let archived;
+  try { archived = await ntArchiveReq('delete', id, n, project); }
+  catch (error) { if (here()) ntSay(`The page was not archived. ${error.message}`); return; }
+  if (!here()) return;
+  let nextId = null;
+  if (ntSel === id) {
+    const ordered = ntListGroups(ntFilterNotes()).flatMap(g => g.rows);
+    const idx = ordered.findIndex(x => x.id === id);
+    if (idx >= 0) nextId = (ordered[idx + 1] || ordered[idx - 1] || {}).id || null;
+  }
+  const open = ntSel === id;
+  if (open) { ntEditState = null; ntSetSel(nextId); }
+  ntPublishList(ntNotes.filter(x => x.id !== id));
+  if (ntTotal) ntTotal -= 1;
+  if (open || !ntSel) ntRender(); else ntRenderCurrent();
+  ntSay('Archived.', {error: false, ms: 9000, action: {label: 'Undo', run: async () => {
+    try { await ntArchiveReq('restore', id, archived, project); }
+    catch (error) { throw new Error(`The page is still archived. ${error.message}`); }
+    if (!here()) return;
+    await ntFetch();
+    if (open && here() && ntById(id)) await ntSelect(id); else if (here()) ntRenderCurrent();
+  }}});
+  try { await ntFetch(here); if (here()) ntRepaint(); } catch (_) { /* the list is already right; the next read confirms it */ }
+}
+// A page hidden from Ordubashy is left out of what it may read in the Journal.
+async function ntToggleVisibility(id) {
+  const project = ntScope(), generation = ntGeneration, here = () => ntGeneration === generation && ntActive() && ntScope() === project;
+  if (ntSel === id && !await ntFlush({detach: false})) return;
+  const n = ntById(id); if (!n || !here()) return;
+  const hide = n.ordubashyVisible !== false;
+  await ntUpdateRow(n, {ordubashy_visible: !hide});
+  const button = nt$("#ntvisibility"), row = ntById(id);
+  if (!here() || !row || (row.ordubashyVisible === false) !== hide) return;
+  if (button && ntSel === id) { button.classList.toggle('on', !hide); button.setAttribute('aria-checked', String(!hide)); }
+  ntSay(hide ? 'Ordubashy no longer reads this page.' : 'Ordubashy can read this page.', {error: false});
 }
 function ntCtxMenu(x, y, id) {
   const n = ntById(id); if (!n || ntReadOnly()) return;
   ctxMenu(x, y, [
-    { label: "Rename", icon: ICO_PENCIL, onClick: () => ntRenameFlow(n) },
+    { label: "Rename", icon: ICO_PENCIL, onClick: () => ntStartRename(n.id) },
     { label: n.pinned ? "Unpin" : "Pin", icon: n.pinned ? NT_ICO_PINOFF : ICO_PIN, onClick: () => ntTogglePin(n) },
     ...(ntMount && ntMount.root.closest && ntMount.root.closest(".agent-journal-host") ? [] : [{ label: "Add to Context", icon: ICO_UPLOAD, onClick: () => ntDoUpload(n.id) }]),
     ...(ntProjectScope() && typeof recordMoveOpen === 'function' ? [{ label: "Move to project…", icon: RECORD_MOVE_ICON,
       onClick: () => recordMoveOpen({kind: 'note', record: {id: n.id, title: n.title}, sourceSlug: ntScope(), sourceProjectId: ntProjectId(ntScope()),
         onMoved: async () => { await ntFetch(); if (ntSel === n.id) ntSetSel(null); ntRender(); }}) }] : []),
-    { label: "Archive", icon: aicon('archive','currentColor',16), onClick: () => ntDeleteFlow(n.id) },
+    ...(ntScope() === '/root' ? [{ label: n.ordubashyVisible === false ? "Show to Ordubashy" : "Hide from Ordubashy", icon: NT_ICO_EYE,
+      onClick: () => void ntToggleVisibility(n.id) }] : []),
+    { label: "Archive", icon: aicon('archive','currentColor',16), onClick: () => void ntArchive(n.id) },
   ]);
 }
 
@@ -1058,11 +1122,11 @@ function ntUploadButton(n) {
     const content = ntEditState?.id === n.id ? ntEditState.lines.join("\n") : n.content;
     const disabled = busy || !String(content || "").trim();
     const label = busy ? "Submitting…" : attempt ? "Retry" : "Add to Context";
-    return `<button class="btn" id="ntupload" type="button"${disabled ? " disabled" : ""}>${ICO_UPLOAD}${label}</button>`;
+    return `<button class="btn-line btn-sm" id="ntupload" type="button"${disabled ? " disabled" : ""}>${ICO_UPLOAD}${label}</button>`;
   }
   const disabled = busy || (!dirty && (!n.content.trim() || (n.uploadId && !n.changedSinceUpload)));
   const label = busy ? "Submitting…" : n.uploadId ? "Send updated version" : "Add to Context";
-  return `<button class="btn" id="ntupload" type="button"${disabled ? " disabled" : ""}>${ICO_UPLOAD}${label}</button>`;
+  return `<button class="btn-line btn-sm" id="ntupload" type="button"${disabled ? " disabled" : ""}>${ICO_UPLOAD}${label}</button>`;
 }
 function ntFilingHtml(n) {
   if (ntScope() === '/root') {
@@ -1090,7 +1154,7 @@ function ntWireUpload() {
     const project = ntScope();
     if (!await ntFlush() || ntScope() !== project) return;
     state.ctx = "_source/" + n.uploadId;
-    openTasks(false); goTab("context");
+    goTab("context");
   };
   const retry = nt$("#ntretry"); if (retry) retry.onclick = () => ntRetryFiling(n.uploadId);
 }
@@ -1104,7 +1168,7 @@ function ntRetryFiling(uploadId) {
   const live = () => ntGeneration === generation && ntActive() && ntScope() === where && ntListKey() === listKey && ntSel === noteId && !!wrap && wrap.isConnected && nt$("#ntuploadwrap") === wrap;
   return srcAct({scope, op: 'context_retry', target: uploadId, live,
     inspect: srcRevisionInspect(scope, uploadId, shown), success: 'Requested.',
-    report: (text, tone) => { if (tone !== 'info' && live()) toast(text); },
+    report: (text, tone) => { if (tone !== 'info' && live()) ntSay(text, {at: wrap}); },
     refresh: async quiet => { if (quiet === true || !live()) return; await ntFetch(); if (!live()) return; ntPaintUpload(); ntWatchFiling(); }});
 }
 function ntPaintUpload() {
@@ -1143,13 +1207,13 @@ async function ntDoUpload(id) {
     if (r?.error || r?.status === 'error') {
       if (scope === '/root') ntClearUploadAttempt(id);
       ntUploadUncertainIds.delete(id);
-      toast("Couldn't save. Try again");
+      ntSay(`The page was not added to the Context queue. ${typeof r.error === 'string' ? r.error : ''}`);
       return;
     }
     if (r?.status === "signoff_required") {
       if (scope === '/root') ntClearUploadAttempt(id);
       ntUploadUncertainIds.delete(id);
-      toast("This change is awaiting signoff."); return;
+      ntSay('This waits for your approval.', {error: false}); return;
     }
     if (!['accepted', 'ok'].includes(r?.status)) throw new Error('The filing response was uncertain.');
     if (scope === '/root') ntClearUploadAttempt(id);
@@ -1160,12 +1224,12 @@ async function ntDoUpload(id) {
       const fresh = ntById(id), es = ntEditState;
       if (fresh && es?.id === id && es.project === scope) { es.revision = fresh.revision; es.content_hash = fresh.content_hash; }
     }
-    toast("Added to the Context queue.");
+    ntSay('Added to the Context queue.', {error: false});
     ntWatchFiling();
   } catch (error) {
     uncertain = scope === '/root' && Boolean(attempt);
     if (uncertain) ntUploadUncertainIds.add(id);
-    toast(uncertain ? "Couldn't confirm. Try again" : "Couldn't save. Try again");
+    ntSay(uncertain ? 'It is not known whether the page reached the Context queue. Press Retry to check.' : 'The page was not added to the Context queue. Try again.');
   }
   finally {
     ntUploadingIds.delete(id);
@@ -1217,7 +1281,7 @@ function journalMount(root, options = {}) {
   ntGeneration++;   // a new editor: reads started by any earlier one can no longer land in it
   // Keep the last successful list for this same scope so reopening paints immediately.
   // Responses still belong to their original generation; drafts and timers remain mount-owned.
-  ntClearTimers(); clearTimeout(ntFilingPoll); ntFilingPoll = null;
+  clearTimeout(ntSaveT); clearTimeout(ntFilingPoll); ntFilingPoll = null;
   if (ntLoadedScope !== mount.scope) { ntNotes = []; ntLoadedScope = null; ntNext = null; ntTotal = null; ntLoadedPages = 0; }
   ntSel = null; ntSearch = ''; ntRestoredProject = null;
   if (ntEditState && !ntEditState.dirty) ntEditState = null;   // an unsaved draft stays until its own entry is shown
@@ -1245,7 +1309,7 @@ function journalDispose() {
   ntEditor?.destroy(); ntEditor = null;
   ntSplitDispose?.(); ntSplitDispose = null;
   ntRenaming = null;
-  ntClearTimers(); clearTimeout(ntFilingPoll); ntFilingPoll = null;
+  clearTimeout(ntSaveT); clearTimeout(ntFilingPoll); ntFilingPoll = null;
   const edit = ntEditState;
   const finish = saved => {
     if (ntMount === mount) {

@@ -33,7 +33,7 @@ class QorqbotGuideTest(unittest.TestCase):
 
     def test_it_describes_both_ways_agents_run_and_no_terminal_start_by_the_owner(self):
         text = qorqbot_guide.SKILL
-        for phrase in ("Qorqbot downloads Claude Code and Codex itself", "**Settings > Model/Provider**", "closes after 15 idle minutes",
+        for phrase in ("Qorqbot downloads Claude Code and Codex itself", "**Settings > Agents**", "closes after 15 idle minutes",
                        "**End session**", "stays off until the owner", "**How agents run**", "**Managed sessions (recommended)**",
                        "**Terminals (legacy)**", "the default", "under the current settings permissions", "tmux",
                        "Claude Code roster",
@@ -46,7 +46,7 @@ class QorqbotGuideTest(unittest.TestCase):
 
     def test_it_matches_the_dashboard_and_default_project_policy(self):
         flat = " ".join(qorqbot_guide.SKILL.split())
-        for current in ("**Model/Provider**", "Choose **Day** or **Week**", "appear in **Testing mode**",
+        for current in ("**Agents**", "Choose **Day** or **Week**", "appear in **Testing mode**",
                         "Follow any Signoff the policy requires",
                         "company name for work", "product-email preference"):
             self.assertIn(current, flat)

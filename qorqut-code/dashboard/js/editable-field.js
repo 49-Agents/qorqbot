@@ -57,7 +57,7 @@ function efMount(root, opts = {}) { for (const el of root.querySelectorAll('.edi
 function efSettle(root) { for (const el of root.querySelectorAll('.editable-field')) { const api = el._ef; if (api) { api.saved = el.value; api.rest(); api.grow(); } } }
 // The Save / Discard pair. `attrs` are the data attributes the owner finds the buttons by.
 function efActionsHtml({save = 'data-ef-save', discard = 'data-ef-discard'} = {}) {
-  return `<div class="ef-actions" hidden><button type="button" class="ef-btn ef-discard" ${discard}>Discard</button><button type="button" class="ef-btn ef-save" ${save}>Save</button></div>`;
+  return `<div class="ef-actions" hidden><button type="button" class="btn-sm ef-btn ef-discard" ${discard}>Discard</button><button type="button" class="btn-main btn-sm ef-btn ef-save" ${save}>Save</button></div>`;
 }
 function efActions(el, {isDirty, onSave, onDiscard}) {
   if (el._efActions) return el._efActions;

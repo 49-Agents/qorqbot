@@ -204,7 +204,7 @@ class RuntimeSwitch:
     def _codex_sentence(codex) -> str:
         names = [item["name"] for item in codex]
         return (f"{names_of(names)} {_plural(names, 'uses', 'use')} Codex. Only Claude Code agents can run in terminals. "
-                "Set them to Claude Code under Client, model and effort first.")
+                "Set them to Claude Code under Each agent first.")
 
     def _busy(self) -> list:
         """Agents with a running turn or a waiting question in the current mode: ``[{"agent_id", "name"}]``."""

@@ -27,7 +27,7 @@ function loadStatusHelpers() {
 }
 
 function renderExecutionNotice(s, { executionOption = true } = {}) {
-  const start = source.indexOf('if (options.execution && s.category === "platform_action" && s.state !== "pending")');
+  const start = source.indexOf('if (s.category === "platform_action" && s.state !== "pending")');
   const endMarker = 'controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;\n    }';
   const end = source.indexOf(endMarker, start) + endMarker.length;
   assert.ok(start > 0 && end > start, 'Expected execution notice block in signoffs.js');

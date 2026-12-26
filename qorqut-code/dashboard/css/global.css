@@ -1,12 +1,8 @@
 .global-content { padding: 36px 40px; min-width: 0; overflow-y: auto; }
-.global-eyebrow { color: var(--fg-2); font-size: 11px; letter-spacing: .09em; text-transform: uppercase; }
+.global-eyebrow { color: var(--fg-2); font-size: 12px; letter-spacing: .09em; text-transform: uppercase; }
 .global-heading { margin: 24px 0 40px; }
 .global-heading h1 { font-size: 30px; line-height: 1.25; letter-spacing: -.035em; font-weight: 600; margin: 0 0 12px; }
 .global-heading p { color: var(--fg-2); font-size: 14px; margin: 0; max-width: 560px; }
-.global-archived-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line-2); border-radius: 16px; }
-.global-archived-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; }
-.global-archived-list li + li { border-top: 1px solid var(--line); }
-.global-archived-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .global-content button:focus-visible { outline: 2px solid var(--fg); outline-offset: -2px; }
 @media (max-width: 950px) { .global-content { padding: 28px 24px; } }
 @media (max-width: 480px) { .global-content { padding: 24px 16px; } .global-heading h1 { font-size: 25px; } }
@@ -19,10 +15,9 @@
 
 /* Registered global agents share the project pages' type, spacing and controls. */
 .global-agents { grid-template-columns: 240px minmax(0, 1fr); min-width: 0; }
-.global-agents h1 { margin: 0; font-size: 20px; }
-.global-agents .item.agent { width: calc(100% - 20px); text-align: left; height: auto; background: none; color: var(--fg-2); font-weight: 400; transform: none; }
-.global-agents .item.agent:hover { background: var(--hover); color: var(--fg); }
-.global-agents .item.agent.on { background: rgba(247,247,247,.06); color: var(--fg); }
+.global-agents .item.agent { width: calc(100% - 20px); text-align: left; height: auto; background: none; color: var(--fg-2); font-weight: 400; }
+@media (hover:hover) { .global-agents .item.agent:hover { background: var(--hover); color: var(--fg); } }
+.global-agents .item.agent.on { background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); }
 /* Testing mode OFF keeps the real Overseer avatar but dims it in the roster. */
 .global-agents .overseer-coming-soon-entry .identity-avatar { opacity: .4; }
 /* The global agents form one roster that takes the height it needs and scrolls when the navigation body is short.
@@ -38,13 +33,11 @@
   /* agentpane.css keeps Global agents as three columns at this width; give them one full-height row
      so the navigation (roster, search, list) has the whole column instead of a 145px strip. */
   .split.global-agents { grid-template-rows: minmax(0, 1fr); }
-  .global-agents .ctop { padding: 10px 16px 4px; }
   .global-agent-session .chat.agentchat { padding: 8px 12px 12px; }
 }
 
 /* Compact Global navigation: an icon strip (114px, 134px on wide screens). Agent names are accessible labels only;
    no presence or connection balls are drawn. */
-.global-agents .listcol .ctop { padding: 12px 10px 8px; align-items: flex-start; text-align: left; }
 .global-agents .listcol button.item.agent { width: calc(100% - 12px); margin: 0 auto; padding-left: 4px; padding-right: 4px; }
 .global-agents .item.agent .nm { position: relative; flex: 0 1 auto; max-width: 100%; justify-content: flex-start; }
 .global-agents .global-roster .item.agent { justify-content: flex-start; }

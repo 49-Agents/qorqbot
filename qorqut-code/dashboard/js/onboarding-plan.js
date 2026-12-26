@@ -1,49 +1,18 @@
-// Pure walkthrough navigation: chapters, resume position, progress labels and key handling. No DOM access, so it is unit tested
-// with `node --test dashboard/tests/*.test.js`. Each step has an `id`, a `chapter` and optionally a `progressStep`, the id
-// saved for it when it shares progress with an earlier step.
+// Pure walkthrough navigation: resume position, readiness of the hello and key handling. No DOM access, so it is unit tested
+// with `node --test dashboard/tests/*.test.js`. Each step has an `id`, which is also the name its progress is saved under.
 const onboardingPlan = (() => {
-  const saveId = step => step.progressStep || step.id;
-  function chapters(steps) {
-    const list = [];
-    steps.forEach((step, index) => {
-      if (!list.length || list[list.length - 1].id !== step.chapter) list.push({id: step.chapter, start: index, end: index});
-      else list[list.length - 1].end = index;
-    });
-    return list;
-  }
-  function chapterAt(steps, index) {
-    const list = chapters(steps);
-    const position = list.findIndex(c => index >= c.start && index <= c.end);
-    return {...list[position], number: position + 1, total: list.length, step: index - list[position].start + 1,
-      count: list[position].end - list[position].start + 1};
-  }
-  // First step of the next chapter, or -1 when this is the last chapter.
-  function nextChapter(steps, index) {
-    const list = chapters(steps), current = list.findIndex(c => index >= c.start && index <= c.end);
-    return current + 1 < list.length ? list[current + 1].start : -1;
-  }
   const RETIRED_START = new Set(['start', 'terminal', 'managed-start']);
   const RETIRED_BEFORE_HELLO = new Set(['projects', 'signoffs', 'settings', 'privacy', 'connect-overview', 'browser-setup', 'attention',
     'activity', 'calendar', 'learning', 'context', 'connectors', 'connect-more', 'journal']);
   // Where an interrupted walkthrough continues: the first step saved under that id, else the beginning.
   function resumeIndex(steps, saved) {
     if (!saved || saved.status !== 'in_progress') return 0;
-    const find = id => steps.findIndex(step => saveId(step) === id);
+    const find = id => steps.findIndex(step => step.id === id);
     let index = find(saved.step);
-    // The retired Todo board and Activity/Inbox steps, and the retired Calendar step (no calendar can be connected from the app
-    // yet), resume at Projects, the step that now follows Focus.
-    if (index < 0 && ['attention', 'activity', 'calendar'].includes(saved.step)) index = find('projects');
-    // The Learning Applier steps are retired while it is unavailable; their chapter continues at Settings.
-    if (index < 0 && ['learning', 'context'].includes(saved.step)) index = find('settings');
     // The retired start steps (the folder consent, the terminal launch and the managed start) continue at the step that
     // follows Ordubashy's introduction.
     if (index < 0 && RETIRED_START.has(saved.step)) index = find('focus');
-    // The retired connector steps resume at the browser step, now the end of the tour.
-    if (index < 0 && ['connectors', 'connect-more'].includes(saved.step)) index = find('browser-setup');
-    // The retired Journal step (a Testing mode view) continues at the step that followed it.
-    if (index < 0 && saved.step === 'journal') index = find('projects');
-    // Every step between Focus and the hello is retired: progress saved at one of them, or at a step that used to resume
-    // there, continues at the hello.
+    // Progress saved at any retired step between Focus and the hello continues at the hello.
     if (index < 0 && RETIRED_BEFORE_HELLO.has(saved.step)) index = find('chat');
     return index < 0 ? 0 : index;
   }
@@ -68,11 +37,11 @@ const onboardingPlan = (() => {
   function helloMissing(clients, readiness, agent = 'Ordubashy') {
     if (!readiness || !clients || typeof clients !== 'object') return '';
     if (readiness.state === 'none') {
-      return `${agent} needs Claude Code or Codex to answer, and neither is ready: Claude Code ${clientProblem(clients.claude)}, and Codex ${clientProblem(clients.codex)}. Open Settings > Model/Provider to fix one, then come back and say hello.`;
+      return `${agent} needs Claude Code or Codex to answer, and neither is ready: Claude Code ${clientProblem(clients.claude)}, and Codex ${clientProblem(clients.codex)}. Open Settings > Agents to fix one, then come back and say hello.`;
     }
     if (readiness.state === 'chosen' && CLIENT_NAMES[readiness.client]) {
       const name = CLIENT_NAMES[readiness.client], other = CLIENT_NAMES[readiness.client === 'claude' ? 'codex' : 'claude'];
-      return `${agent} is set to use ${name}, and ${name} ${clientProblem(clients[readiness.client])}. Open Settings > Model/Provider to fix it, or switch ${agent} to ${other} there, then say hello.`;
+      return `${agent} is set to use ${name}, and ${name} ${clientProblem(clients[readiness.client])}. Open Settings > Agents to fix it, or switch ${agent} to ${other} there, then say hello.`;
     }
     return '';
   }
@@ -93,6 +62,6 @@ const onboardingPlan = (() => {
     event.preventDefault(); list[next].focus();
     return 'tab';
   }
-  return {chapters, chapterAt, nextChapter, resumeIndex, saveId, helloReadiness, helloMissing, clientReady, stepsFor, helloLive, handleKey};
+  return {resumeIndex, helloReadiness, helloMissing, clientReady, stepsFor, helloLive, handleKey};
 })();
 if (typeof module !== 'undefined') module.exports = onboardingPlan;

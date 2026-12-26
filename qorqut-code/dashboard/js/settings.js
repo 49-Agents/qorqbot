@@ -8,11 +8,11 @@ const envCurrent = p => envView === p && p.pane.isConnected && envScope() === p.
 // have every section; a project has only its environment overrides.
 const SETTINGS_SECTIONS = [
   {id: 'connections', title: 'Connections', icon: 'M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0ZM12 17v5'},
-  {id: 'agents', title: 'Model/Provider', icon: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6'},
+  {id: 'agents', title: 'Agents', icon: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6'},
   {id: 'appearance', title: 'Appearance', icon: 'M12 3a9 9 0 1 0 0 18ZM12 3a9 9 0 0 1 0 18'},
   {id: 'notifications', title: 'Notifications', icon: 'M8 15v-3c0-2 1-2 1-5a3 3 0 1 1 6 0c0 3 1 3 1 5v3M5 15h14l2 4H3ZM5 22h14'},
   {id: 'environment', title: 'Environment', icon: 'm8 6-6 6 6 6m8-12 6 6-6 6'},
-  {id: 'walkthrough', title: 'Walkthrough', icon: 'M5 3l14 9-14 9Z'},
+  {id: 'projects', title: 'Projects', icon: 'M3 7V5h6l2 2h10v12H3Z'},
   {id: 'about', title: 'About & privacy', icon: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM12 16v-5M12 8h.01'},
 ];
 const SETTINGS_SECTION_KEY = 'qorqbot:settings-section';
@@ -23,11 +23,19 @@ function settingsRow({label, help = '', control = '', keywords = '', attrs = ''}
     <div class="st-row-text"><div class="st-label">${label}</div>${help ? `<div class="st-help">${help}</div>` : ''}</div>
     <div class="st-control">${control}</div></div>`;
 }
-const settingsChoice = (name, options, current) => `<div class="st-choice" role="radiogroup" aria-label="${esc(name)}">${options.map(([value, label]) =>
+const settingsChoice = (name, options, current) => `<div class="seg" role="radiogroup" aria-label="${esc(name)}">${options.map(([value, label]) =>
   `<button type="button" role="radio" aria-checked="${value === current}" data-choice="${esc(name)}" data-value="${esc(value)}">${esc(label)}</button>`).join('')}</div>`;
 const settingsSwitch = (name, on, label) => `<label class="set-switch"><input type="checkbox" role="switch" data-switch="${esc(name)}" aria-label="${esc(label)}"${on ? ' checked' : ''}><span class="set-switch-track" aria-hidden="true"></span></label>`;
 // One headed group of a section: the record panels' section head, then its rows.
 const settingsGroup = (title, inner, search = '') => `<div class="record-section"${search ? ` data-search="${esc(search)}"` : ''}><div class="record-section-head"><h4>${title}</h4></div>${inner}</div>`;
+
+// Where this computer keeps its notification settings. In a browser tab the browser decides, not the computer.
+function notificationSettingsPlace(platform = navigator.platform || '', agent = navigator.userAgent || '') {
+  if (!/Electron/i.test(agent)) return 'your browser’s settings for this page';
+  if (/mac/i.test(platform)) return 'System Settings > Notifications';
+  if (/win/i.test(platform)) return 'Settings > System > Notifications';
+  return 'your computer’s notification settings';
+}
 
 async function renderSettings(c) {
   envView?.testing?.unsubscribe?.();
@@ -35,22 +43,22 @@ async function renderSettings(c) {
   const pane = document.createElement("div");
   pane.className = "pane settingspane" + (global ? " st-global" : "");
   const p = envView = { pane, scope, global, url: global ? "/root/env" : "/project/" + encodeURIComponent(state.project) + "/env",
-    rows: [], inherited: [], loaded: false, saving: false, dirty: false, testing: null };
+    rows: [], inherited: [], shownInherited: new Set(), loaded: false, saving: false, dirty: false, saveRun: null, leaving: null, testing: null };
   const sections = global ? SETTINGS_SECTIONS : SETTINGS_SECTIONS.filter(section => section.id === 'environment');
   const environment = `
     <p class="st-help">${global ? "Shared defaults for all projects and Global agents. Projects can override individual values." : "Global values are inherited automatically. Override a value for this project, or use Global again."}</p>
     <div class="envrows" id="envrows"></div>
-    <button class="cx-link envadd" id="envadd" disabled>+ Add variable</button>
-    <span class="ef-actions"><button class="ef-btn ef-save" id="envsave" disabled>Save</button></span>
+    <div class="envactions"><button type="button" class="btn-line btn-sm" id="envadd" disabled>Add variable</button>
+      <button type="button" class="btn-main btn-sm" id="envsave" disabled>Save</button></div>
     <div class="set-note muted small" id="envnote" role="status"></div>
     <p class="st-help">Changes apply to new agent sessions and later jobs. Agents already running keep their current environment.</p>`;
   const look = appearance.get(), alerts = desktopNotify.prefs();
   const body = {
     connections: `<div class="st-block" data-search="connections browser websites extensions openrouter voice input microphone treg whatsapp google gmail slack" data-connectors-slot></div>`,
     agents: `${global ? settingsGroup('Agent sessions', '<div class="st-rows" data-agent-mode></div>') : ''}
-      ${settingsGroup('Clients', `<div class="st-rows" data-agent-clients></div>${global ? '<div class="st-rows" data-agent-extras></div>' : ''}`)}
-      <div class="record-section" data-search="agents model provider account switch client effort claude codex"><div class="record-section-head"><h4>Client, model and effort</h4></div>
-        <p class="st-help">What each agent runs on. Leave a field empty to use the default.</p><div data-agent-options></div>
+      ${settingsGroup('Claude Code and Codex', `<div class="st-rows" data-agent-clients></div>${global ? '<div class="st-rows" data-agent-extras></div>' : ''}`)}
+      <div class="record-section" data-search="agents model provider account switch client effort claude codex"><div class="record-section-head"><h4>Each agent</h4></div>
+        <p class="st-help">The client, model and effort each agent runs on. Leave a field empty to use the default.</p><div data-agent-options></div>
         <div class="ao-list" data-context-filing></div><p class="ao-foot">${esc(agentOptions.NOTE)}</p></div>
       ${global ? settingsGroup('Experimental', settingsRow({label: 'Testing mode', keywords: 'testing overseer global agent roster chat workspace experimental',
         help: 'Show Overseer in the Global agent roster and enable its chat and workspace. Also shows the Timeline, Journal, Files, Explorer, Expert agents and Agentic layer views in Ordubashy’s pane. Off by default.<span class="set-testing-note" id="set-testing-note" role="status"></span>',
@@ -72,13 +80,13 @@ async function renderSettings(c) {
       ${settingsRow({label: 'Failed routines', keywords: 'notify alert routine failed failure error desktop',
         help: 'When a routine run fails.', control: settingsSwitch('routines', alerts.routines, 'Desktop notifications for failed routines')})}
       ${settingsRow({label: 'Test', keywords: 'notification permission test', help: '<span data-notify-status></span>',
-        control: '<button type="button" class="quiet" data-notify-test>Send a test</button>'})}`),
+        control: '<button type="button" class="btn-line btn-sm" data-notify-test>Send a test</button>'})}`),
     environment: settingsGroup('Environment variables', environment, 'environment variables api keys env secrets token'),
-    walkthrough: settingsGroup('Walkthrough', `${settingsRow({label: 'Take the walkthrough again', keywords: 'tour onboarding help guide tutorial',
-        help: 'A short, interactive tour of your workspace.', control: '<button type="button" class="quiet" data-onboarding-replay>Start</button>'})}
-      ${settingsRow({label: 'One chapter', keywords: 'tour chapter onboarding', help: 'Replay just one part.',
-        control: `<div class="st-chapters">${onboarding.chapters().map(chapter => `<button type="button" class="quiet" data-onboarding-chapter="${esc(chapter.id)}">${esc(chapter.title)}</button>`).join('')}</div>`})}`),
-    about: settingsGroup('About', '<div class="st-rows" data-about><p class="st-help">Loading…</p></div>') +
+    projects: settingsGroup('Archived projects', `<p class="st-help">An archived project keeps its saved work here until you restore it.</p><div class="st-rows" data-project-restore></div>`,
+      'archived projects archive restore bring back deleted project'),
+    about: settingsGroup('About', `<div class="st-rows"><div data-about><p class="st-help">Loading…</p></div>
+      ${settingsRow({label: 'Take the walkthrough again', keywords: 'tour onboarding help guide tutorial walkthrough',
+        help: 'Three short cards about your workspace.', control: '<button type="button" class="btn-line btn-sm" data-onboarding-replay>Start</button>'})}</div>`) +
       settingsGroup('Privacy', `<p class="st-label">Private by design. Your work stays on this computer.</p>
         <p class="st-help">Qorqbot’s servers know only your sign-in email, whether you use it for personal or work, and a daily check that it is running. Never your conversations, files, records or what your agents do.</p>
         <ul class="st-help"><li>You sign in on each service’s own page, or give Ordubashy the password when it asks so it can sign in for you. Qorqbot has no password store and its servers never see your passwords; website sessions stay in your agents’ private browsers on this computer.</li>
@@ -148,22 +156,14 @@ async function renderSettings(c) {
   }
   settingsShowSection = id => { if (pane.isConnected && sections.some(section => section.id === id)) show(id); };
   pane.querySelectorAll('[data-section-link]').forEach(link => link.addEventListener('click', () => show(link.dataset.sectionLink)));
-  pane.querySelector('[data-show-section]')?.addEventListener('click', event => show(event.currentTarget.dataset.showSection));
   search?.addEventListener('input', filter);
   // Rows that arrive later (connectors, CLI status, About) join the current search.
   pane.addEventListener('connectors-painted', filter);
   pane.addEventListener('settings-painted', filter);
   search?.addEventListener('keydown', event => { if (event.key === 'Escape' && search.value) { event.stopPropagation(); search.value = ''; filter(); } });
   paintSections();
-  // Walkthrough
-  pane.querySelector('[data-onboarding-replay]')?.addEventListener('click', () => {
-    if (p.dirty || p.saving) { toast('Save your environment changes before starting the walkthrough.'); return; }
-    onboarding.start();
-  });
-  pane.querySelectorAll('[data-onboarding-chapter]').forEach(button => button.addEventListener('click', () => {
-    if (p.dirty || p.saving) { toast('Save your environment changes before starting the walkthrough.'); return; }
-    onboarding.start(button.dataset.onboardingChapter);
-  }));
+  // Walkthrough: it leaves this page, so unsaved environment changes are asked about first.
+  pane.querySelector('[data-onboarding-replay]')?.addEventListener('click', async () => { if (await settingsCanLeave()) onboarding.start(); });
   // Appearance
   pane.querySelectorAll('[data-choice]').forEach(button => button.addEventListener('click', () => {
     appearance.set({[button.dataset.choice]: button.dataset.value});
@@ -172,13 +172,16 @@ async function renderSettings(c) {
   // Timezone: saved when the field changes to an installed zone; applies here at once.
   const zoneInput = pane.querySelector('#set-timezone'), zoneNote = pane.querySelector('#set-timezone-note');
   if (zoneInput) {
-    const paintZone = () => { zoneNote.textContent = ownerTimezoneOffset(SJ_ZONE) ? '(' + ownerTimezoneOffset(SJ_ZONE) + ' now)' : ''; zoneNote.classList.remove('error'); };
+    const paintZone = (saved = false) => {
+      const offset = ownerTimezoneOffset(SJ_ZONE);
+      zoneNote.textContent = [saved ? 'Saved.' : '', offset ? `(${offset} now)` : ''].filter(Boolean).join(' '); zoneNote.classList.remove('error');
+    };
     paintZone();
     zoneInput.addEventListener('change', async () => {
       const zone = zoneInput.value.trim();
       if (zone === SJ_ZONE) return;
       zoneInput.disabled = true;
-      try { await ownerTimezoneSave(zone); paintZone(); toast('Timezone set to ' + SJ_ZONE + '.'); }
+      try { await ownerTimezoneSave(zone); paintZone(true); }
       catch (error) { zoneInput.value = SJ_ZONE; zoneNote.textContent = uiFailure(error); zoneNote.classList.add('error'); }
       zoneInput.disabled = false;
     });
@@ -188,7 +191,7 @@ async function renderSettings(c) {
     const el = pane.querySelector('[data-notify-status]'); if (!el) return;
     const permission = desktopNotify.permission();
     el.textContent = permission === 'granted' ? 'Allowed by your computer.' : permission === 'denied'
-      ? 'Blocked by your computer. Allow notifications for Qorqbot in System Settings > Notifications.' : permission === 'unsupported'
+      ? `Blocked. Allow notifications for Qorqbot in ${notificationSettingsPlace()}.` : permission === 'unsupported'
       ? 'This browser can’t show desktop notifications.' : 'Your computer asks once when you turn one on.';
   };
   notifyStatus();
@@ -201,16 +204,17 @@ async function renderSettings(c) {
   pane.querySelector('[data-notify-test]')?.addEventListener('click', async () => {
     if (desktopNotify.permission() === 'default' && desktopNotify.supported()) await Notification.requestPermission();
     notifyStatus();
-    if (!desktopNotify.send({kind: 'test', title: 'Qorqbot', body: 'Notifications are working.', force: true}))
-      toast(desktopNotify.permission() === 'denied' ? 'Notifications are blocked for Qorqbot.' : 'Notifications aren’t available here.');
+    const sent = desktopNotify.send({kind: 'test', title: 'Qorqbot', body: 'Notifications are working.', force: true});
+    if (sent) pane.querySelector('[data-notify-status]').textContent = `Sent. If nothing appeared, look in ${notificationSettingsPlace()}.`;
   });
   if (global) {
-    connectorsPanel.mount(pane.querySelector('[data-connectors-slot]'), {compact: true, rows: true});
+    connectorsPanel.mount(pane.querySelector('[data-connectors-slot]'));
     paintAgentMode(pane); paintAgentClients(pane); void paintAgentOptions(pane); paintContextFiling(pane); void paintAbout(pane);
+    void projectRestoreMount(pane.querySelector('[data-project-restore]'), {painted: () => pane.dispatchEvent(new Event('settings-painted'))});
   }
   pane.querySelector("#envsave").onclick = () => saveEnv(p);
   pane.querySelector("#envadd").onclick = () => {
-    p.rows.push({ key: "", value: "" }); envDirty(p); paintEnv(p);
+    p.rows.push({ key: "", value: "", shown: true }); envDirty(p); paintEnv(p);
     pane.querySelector(".envrow:last-child .ek")?.focus();
   };
   await loadEnv(p);
@@ -223,7 +227,7 @@ function testingModeNote(p, message, {error = false, retry = false} = {}) {
   testing.note.classList.toggle("error", error && !!message);
   if (retry) {
     const button = document.createElement("button");
-    button.type = "button"; button.className = "btn quiet set-testing-retry"; button.textContent = "Retry";
+    button.type = "button"; button.className = "btn-line btn-sm set-testing-retry"; button.textContent = "Try again";
     button.onclick = () => loadTestingMode(p);
     testing.note.append(" ", button);
   }
@@ -279,17 +283,17 @@ async function saveTestingMode(p) {
   }
 }
 
-// Model/Provider section (id `agents`): how agents run (js/agent-mode.js) comes first because it changes what the rows below mean; the extra rows
+// Agents section: how agents run (js/agent-mode.js) comes first because it changes what the rows below mean; the extra rows
 // (the extra-rows script) appear only when agents run the legacy way.
 function paintAgentMode(pane) {
   const host = pane.querySelector('[data-agent-mode]'); if (!host) return;
-  const panel = agentMode.mount(host, {toast});
+  const panel = agentMode.mount(host);
   panel.root.addEventListener('agent-mode-painted', () => pane.dispatchEvent(new Event('settings-painted')));
   const extras = pane.querySelector('[data-agent-extras]'); if (!extras) return;
-  agentTrustRow.mount(extras, {toast, onChange: () => pane.dispatchEvent(new Event('settings-painted'))});
+  agentTrustRow.mount(extras, {onChange: () => pane.dispatchEvent(new Event('settings-painted'))});
 }
 
-// Model/Provider section: Claude Code and Codex, downloaded and signed in from here (js/agent-clients.js).
+// Agents section: Claude Code and Codex, downloaded and signed in from here (js/agent-clients.js).
 function paintAgentClients(pane) {
   const host = pane.querySelector('[data-agent-clients]'); if (!host) return;
   const panel = agentClients.mount(host);
@@ -323,7 +327,7 @@ function paintContextFiling(pane) {
 function settingsAccountRow(account) {
   if (!account.signed_in) {
     return settingsRow({label: 'Qorqbot account', keywords: 'account sign in email login license',
-      help: 'Not signed in.', control: '<button type="button" class="quiet" data-account-signin>Sign in</button>'});
+      help: 'Not signed in.', control: '<button type="button" class="btn-line btn-sm" data-account-signin>Sign in</button>'});
   }
   const info = account.account || {};
   const license = accountGate.licenseMessage(account);
@@ -333,7 +337,12 @@ function settingsAccountRow(account) {
     ? `For work${info.company ? ` at ${esc(info.company)}` : ''}.${note} ${link}`
     : `Personal use.${note}`;
   return settingsRow({label: 'Qorqbot account', keywords: 'account sign in email login license commercial paid plan',
-    help: `${esc(info.email || '')} · ${use}`, control: '<button type="button" class="quiet" data-account-signout>Sign out</button>'});
+    help: `${esc(info.email || '')} · ${use}
+      <div class="cx-key st-ask" data-account-ask hidden><p class="cx-note" data-tone="info">Sign out of Qorqbot? You’ll need a new code from your email to sign in again.</p>
+        <div class="cx-key-actions"><button type="button" class="btn-main btn-sm" data-account-signout>Sign out</button>
+          <button type="button" class="btn-line btn-sm" data-account-stay>Stay signed in</button></div>
+        <p class="cx-note" data-account-failed role="alert" hidden></p></div>`,
+    control: '<button type="button" class="btn-line btn-sm" data-account-leave>Sign out</button>'});
 }
 function settingsAccountRefresh() {
   const pane = document.querySelector('.settingspane');
@@ -348,7 +357,7 @@ async function paintAbout(pane) {
   try { account = await accountGate.read(); } catch (_) { /* Shown without the account row. */ }
   const appView = typeof appUpdate === 'undefined' ? null : await appUpdate.refresh();
   if (!host.isConnected) return;
-  const copy = value => value ? `<button type="button" class="quiet" data-copy="${esc(value)}">Copy path</button>` : '';
+  const copy = value => value ? `<button type="button" class="btn-line btn-sm" data-copy="${esc(value)}">Copy path</button>` : '';
   const update = !appView?.supported && account && account.update
     ? ` · <a href="${esc(account.update.url)}" target="_blank" rel="noopener noreferrer">Qorqbot ${esc(account.update.version)} is available</a>` : '';
   host.innerHTML = settingsRow({label: 'Version', keywords: 'version update release', help: esc(view.version || 'Development server') + update}) +
@@ -359,18 +368,26 @@ async function paintAbout(pane) {
     (view.logs_folder ? settingsRow({label: 'Logs', keywords: 'logs debug troubleshoot path', help: `<code>${esc(view.logs_folder)}</code>`, control: copy(view.logs_folder)}) : '');
   if (typeof appUpdate !== 'undefined') appUpdate.mount(host.querySelector('[data-app-update]'), {onPaint: () => pane.dispatchEvent(new Event('settings-painted'))});
   pane.dispatchEvent(new Event('settings-painted'));
+  // Signing out asks once more in the row; a sign-out that fails says so there and nothing else changes.
+  const ask = host.querySelector('[data-account-ask]'), leave = host.querySelector('[data-account-leave]');
+  const askSignOut = open => { ask.hidden = !open; leave.hidden = open; (open ? ask.querySelector('[data-account-stay]') : leave).focus(); };
+  leave?.addEventListener('click', () => askSignOut(true));
+  ask?.querySelector('[data-account-stay]').addEventListener('click', () => askSignOut(false));
   host.querySelector('[data-account-signout]')?.addEventListener('click', async event => {
-    event.target.disabled = true;
-    try { await accountGate.send('logout', {}); } catch (_) { /* Repainted below either way. */ }
+    const button = event.currentTarget, failed = ask.querySelector('[data-account-failed]');
+    button.disabled = true; failed.hidden = true;
+    try { await accountGate.send('logout', {}); }
+    catch (error) {
+      button.disabled = false;
+      failed.textContent = error.message || 'The sign-out did not work. Try again.'; failed.hidden = false;
+      return;
+    }
     if (typeof attentionQueue !== 'undefined') attentionQueue.forgetSignoffs?.();
     paintAbout(pane);
     accountGate.enforce();
   });
   host.querySelector('[data-account-signin]')?.addEventListener('click', () => accountGate.signIn());
-  host.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(button.dataset.copy); button.textContent = 'Copied'; } catch (_) { button.textContent = 'Select and copy'; }
-    setTimeout(() => { if (button.isConnected) button.textContent = 'Copy path'; }, 2000);
-  }));
+  host.querySelectorAll('[data-copy]').forEach(button => button.addEventListener('click', () => copyFrom(button, button.dataset.copy)));
 }
 
 function envError(p, message, retry = false) {
@@ -378,7 +395,7 @@ function envError(p, message, retry = false) {
   note.textContent = message;
   if (retry) {
     const button = document.createElement("button");
-    button.className = "quiet"; button.id = "envretry"; button.textContent = "Retry";
+    button.type = "button"; button.className = "btn-line btn-sm"; button.id = "envretry"; button.textContent = "Try again";
     button.onclick = () => loadEnv(p); note.append(" ", button);
   }
 }
@@ -405,7 +422,7 @@ function paintEnv(p) {
   const inherited = new Map(p.inherited.map(row => [row.key, row.value]));
   const local = new Set(p.rows.map(row => row.key.trim()));
   const shown = [
-    ...p.inherited.filter(row => !local.has(row.key)).map(row => ({ ...row, inherited: true })),
+    ...p.inherited.filter(row => !local.has(row.key)).map(row => ({ ...row, inherited: true, shown: p.shownInherited.has(row.key) })),
     ...p.rows.map((row, index) => ({ ...row, index })),
   ];
   p.pane.querySelector("#envrows").innerHTML = shown.map(row => {
@@ -413,12 +430,22 @@ function paintEnv(p) {
     const source = row.inherited ? "Global" : override ? "Project override" : p.global ? "Global" : "Project";
     return `<div class="envrow" data-index="${row.index ?? ""}">
       <div class="envkey"><input class="ek mono ef-control" aria-label="Variable name" placeholder="KEY" value="${esc(row.key)}" ${row.inherited ? "disabled" : override ? "readonly" : ""} spellcheck="false"><span class="envsource">${source}</span></div>
-      <input class="ev mono ef-control" aria-label="Value for ${esc(row.key || "new variable")}" placeholder="value" value="${esc(row.value)}" ${row.inherited ? "disabled" : ""} spellcheck="false">
+      <div class="envvalue"><input type="${row.shown ? 'text' : 'password'}" class="ev mono ef-control" aria-label="Value for ${esc(row.key || "new variable")}" placeholder="value" value="${esc(row.value)}" ${row.inherited ? "disabled" : ""} autocomplete="off" spellcheck="false">
+        <button type="button" class="envshow" aria-pressed="${!!row.shown}" aria-label="${row.shown ? 'Hide' : 'Show'} the value of ${esc(row.key || "new variable")}">${row.shown ? 'Hide' : 'Show'}</button></div>
       <button class="envdel" type="button" data-key="${esc(row.key)}" data-action="${row.inherited ? "override" : "remove"}" aria-label="${row.inherited ? "Override " : override ? "Use Global for " : "Remove "}${esc(row.key || "variable")}">${row.inherited ? "Override" : override ? "Use Global" : "×"}</button>
     </div>`;
   }).join("") || '<p class="muted small">No environment variables yet.</p>';
   p.pane.querySelectorAll(".envrow").forEach(row => {
-    const button = row.querySelector("button");
+    const button = row.querySelector(".envdel"), show = row.querySelector(".envshow"), field = row.querySelector(".ev");
+    // Saved values are often API keys: each stays covered until the owner presses its Show.
+    show.onclick = () => {
+      const shown = field.type === "password", name = row.querySelector(".ek").value || "new variable";
+      field.type = shown ? "text" : "password";
+      if (row.dataset.index) p.rows[Number(row.dataset.index)].shown = shown;
+      else if (shown) p.shownInherited.add(button.dataset.key); else p.shownInherited.delete(button.dataset.key);
+      show.textContent = shown ? "Hide" : "Show"; show.setAttribute("aria-pressed", String(shown));
+      show.setAttribute("aria-label", `${shown ? "Hide" : "Show"} the value of ${name}`);
+    };
     if (button.dataset.action === "override") {
       button.onclick = () => {
         p.rows.push({ key: button.dataset.key, value: inherited.get(button.dataset.key) });
@@ -429,7 +456,7 @@ function paintEnv(p) {
     }
     const index = Number(row.dataset.index), key = row.querySelector(".ek");
     key.oninput = () => { p.rows[index].key = key.value; key.classList.toggle("bad", !!key.value.trim() && !ENV_KEY_JS.test(key.value.trim())); envDirty(p); };
-    row.querySelector(".ev").oninput = e => { p.rows[index].value = e.target.value; envDirty(p); };
+    field.oninput = e => { p.rows[index].value = e.target.value; envDirty(p); };
     button.onclick = () => { p.rows.splice(index, 1); envDirty(p); paintEnv(p); };
   });
   p.pane.querySelector("#envsave").disabled = !p.loaded || p.saving || !p.dirty;
@@ -437,22 +464,61 @@ function paintEnv(p) {
   if (p.saving) p.pane.querySelectorAll("#envrows input, #envrows button").forEach(el => el.disabled = true);
 }
 
-async function saveEnv(p = envView) {
-  if (!p || !envCurrent(p) || !p.loaded || p.saving) return;
+// Resolves true when the rows are saved.
+function saveEnv(p = envView) {
+  if (!p || !envCurrent(p) || !p.loaded || p.saving) return Promise.resolve(false);
   const pairs = p.rows.map(row => ({ key: row.key.trim(), value: row.value })).filter(row => row.key);
-  if (pairs.some(row => !ENV_KEY_JS.test(row.key))) return envError(p, "Use letters, digits and underscores for keys; do not start with a digit.");
-  if (new Set(pairs.map(row => row.key)).size !== pairs.length) return envError(p, "Each variable name must be unique.");
+  // A value without a name cannot be saved, and dropping it would lose what was typed.
+  if (p.rows.some(row => !row.key.trim() && row.value)) { envError(p, "Give the new variable a name."); return Promise.resolve(false); }
+  if (pairs.some(row => !ENV_KEY_JS.test(row.key))) { envError(p, "Use letters, digits and underscores for keys; do not start with a digit."); return Promise.resolve(false); }
+  if (new Set(pairs.map(row => row.key)).size !== pairs.length) { envError(p, "Each variable name must be unique."); return Promise.resolve(false); }
   p.saving = true; paintEnv(p);
-  try {
-    const r = await post(p.url, { pairs });
-    if (!envCurrent(p)) return;
-    if (r.error || !Array.isArray(r.pairs)) throw new Error(r.error || "Could not save environment.");
-    p.rows = r.pairs.map(row => ({ ...row })); p.inherited = (r.inherited || []).map(row => ({ ...row }));
-    p.dirty = false; envError(p, ""); toast("Environment saved");
-  } catch (error) {
-    if (envCurrent(p)) envError(p, error.message || "Could not save environment.");
-  } finally {
-    p.saving = false;
-    if (envCurrent(p)) paintEnv(p);
-  }
+  p.saveRun = (async () => {
+    try {
+      const r = await post(p.url, { pairs });
+      if (!envCurrent(p)) return true;
+      if (r.error || !Array.isArray(r.pairs)) throw new Error(r.error || "Could not save environment.");
+      p.rows = r.pairs.map(row => ({ ...row })); p.inherited = (r.inherited || []).map(row => ({ ...row }));
+      p.dirty = false; envError(p, ""); say("Environment saved.", {at: p.pane});
+      return true;
+    } catch (error) {
+      if (envCurrent(p)) envError(p, error.message || "Could not save environment.");
+      return false;
+    } finally {
+      p.saving = false;
+      if (envCurrent(p)) paintEnv(p);
+    }
+  })();
+  return p.saveRun;
 }
+
+// ---- leaving with unsaved environment changes
+// Every way out of Settings asks here (js/agent-workspace.js `agentWorkspaceCanLeave`). Resolves true when the page may go.
+// One question at a time: Back fires more than one event, and each waits for the same answer.
+function settingsCanLeave() {
+  const p = envView;
+  if (!p || !p.pane.isConnected || !(p.dirty || p.saving)) return Promise.resolve(true);
+  if (!p.leaving) p.leaving = askEnvLeave(p).finally(() => { p.leaving = null; });
+  return p.leaving;
+}
+async function askEnvLeave(p) {
+  if (p.saving) await p.saveRun;
+  if (!p.dirty) return true;
+  const answer = await new Promise(resolve => {
+    const choose = value => close => { resolve(value); close(); };
+    modal({title: 'Save your environment variables?', width: 460, body: '<p>You changed environment variables and haven’t saved them.</p>',
+      actions: [{label: 'Stay', quiet: true, onClick: choose('stay')}, {label: 'Discard', quiet: true, onClick: choose('discard')},
+        {label: 'Save', primary: true, onClick: choose('save')}],
+      onOpen: el => el.querySelector('.mfoot .primary').focus(), onClose: () => resolve('stay')});
+  });
+  if (answer === 'discard') { p.dirty = false; return true; }
+  if (answer === 'save' && await saveEnv(p)) return true;
+  // The page stays: the address follows it back (the Back button had changed it already), and the variables are in view.
+  const home = p.global ? '#/global/settings' : '#' + p.scope;
+  if (location.hash !== home) { history.replaceState(null, '', home); ls('workspace-route', home); }
+  if (p.global) settingsShowSection('environment');
+  return false;
+}
+window.addEventListener('beforeunload', event => {
+  if (envView?.pane.isConnected && (envView.dirty || envView.saving)) { event.preventDefault(); event.returnValue = ''; }
+});

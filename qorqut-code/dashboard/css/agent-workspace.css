@@ -4,7 +4,7 @@
 .workspace-back { flex:none; padding:8px 14px 0; }
 .workspace-back[hidden] { display:none; }
 .workspace-back button { height:32px; padding:0 10px; border:0; border-radius:6px; font-size:13px; color:var(--fg-2); }
-.workspace-back button:hover { color:var(--fg); background:var(--hover); }
+@media (hover:hover) { .workspace-back button:hover { color:var(--fg); background:var(--hover); } }
 
 /* Icon rail. The lookup expands out over the chat instead of widening the rail. */
 .agent-workspace-app .split.global-agents.agsplit { --ag-divider-width:9px; grid-template-columns:76.8px minmax(0,var(--ag-chat-fr)) var(--ag-divider-width) minmax(0,var(--ag-pane-fr)); }
@@ -15,9 +15,6 @@
 .agent-workspace-app .overseer-gated > .agent-pane-divider,
 .agent-workspace-app .overseer-gated > .agpad { display:none !important; }
 .agent-workspace-app .global-agents > .listcol { position:relative; padding:10px 0; border-right:1px solid var(--line); overflow:visible; z-index:8; }
-.agent-workspace-app .global-agents .ctop { padding:0 0 9px; align-items:center; }
-.agent-workspace-app .global-agents .ctop .global-eyebrow,
-.agent-workspace-app .global-agents .ctop h1 { display:none; }
 .agent-workspace-app .global-agents .global-nav-body { overflow:visible; }
 .agent-workspace-app .global-agents .global-primary { max-height:calc(100vh - 208px); flex:0 1 auto; }
 .agent-workspace-app .global-agents .global-roster { gap:8.4px; }
@@ -30,7 +27,6 @@
 .agent-workspace-app .global-agents .global-workspace-links { padding-top:9px; }
 .agent-workspace-app .global-agents .global-workspace-links .item.agent { width:64.8px; min-height:62.4px; justify-content:center; padding:7.2px 3.6px; border-radius:6px; }
 .agent-workspace-app .global-agents .global-workspace-links .item.agent .nm { flex-direction:column; justify-content:center; gap:4px; width:100%; }
-.agent-workspace-app .global-agents .global-workspace-links .item.agent .tt { font-size:10px; }
 .agent-workspace-app .global-agents .nm > .chat-unread-dot { width:6px; height:6px; top:-2px; right:-4px; }
 
 /* Chat keeps its native history, composer, attachments and session controls (message and composer styling: css/chat-view.css). */
@@ -41,6 +37,14 @@
 .agent-workspace-app .agsplit > .agpad { --ag-pane-zoom:.9; zoom:var(--ag-pane-zoom); --ag-ctl:calc(var(--nav-control-size) * .95 / .9); --ag-ctl-icon:calc(var(--nav-control-icon) * .95 / .9); --ag-ctl-radius:calc(var(--nav-control-radius) * .95 / .9); --ag-ctl-padding:calc(6px * .95 / .9); }
 /* Pane tabs share one shape and selected fill. */
 .agent-workspace-app .agpad .ttab { min-width:var(--ag-ctl); padding:var(--ag-ctl-padding); border-radius:var(--ag-ctl-radius); }
+.agent-workspace-app .agpad .ttab > svg { flex:none; }
+/* The selected tab names itself; in a narrow pane its name gives way first, down to the icon. */
+.agent-workspace-app .agsplit:not(.phone-compact) > .agpad > .thead .ttab.on { flex:0 1 auto; width:auto; gap:7px; padding-right:10px; font:500 var(--text-s)/1 var(--sans); }
+.agent-workspace-app .agsplit:not(.phone-compact) > .agpad > .thead .ttab.on::before { content:attr(aria-label); order:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; line-height:1.4; }
+/* How much waits for the owner (js/waiting-mark.js), on the Focus tab and the phone's Screens button. */
+.waiting-count { order:2; flex:none; box-sizing:border-box; min-width:18px; height:18px; padding:0 4px; border-radius:9px; background:var(--fg); color:var(--bg); font:600 12px/18px var(--sans); text-align:center; letter-spacing:0; }
+.waiting-count[data-blocking="true"] { background:var(--danger); color:#fff; }
+.agent-workspace-app .agsplit:not(.phone-compact) > .agpad .ttab:not(.on) > .waiting-count { position:absolute; top:0; right:-2px; min-width:16px; height:16px; padding:0 3px; line-height:16px; }
 .agent-workspace-app .agpad .tind { border-radius:var(--ag-ctl-radius); background:var(--nav-selected); }
 .agent-workspace-app .agpad .tind::before { display:none; }
 .agent-workspace-app .agpad .tbody { padding:5px 23px 21px; }
@@ -62,7 +66,6 @@
 .agent-workspace-app .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip { width:40px; height:40px; min-height:40px; padding:8px; border-radius:5px; zoom:.9; }
 .agent-workspace-app .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip svg { width:18px; height:18px; }
 .agent-workspace-app .agfocus .attention-empty { padding:12px 0; }
-.agent-workspace-app .agfocus .agfocus-card { border-radius:0; }
 .agent-workspace-app .ball.agfocus-task-state .core{transform:scale(.55)}
 .agent-workspace-app .agfocus .agfocus-task-state:focus-visible .core{transform:scale(1.1)}
 .agent-workspace-app .agfocus .agfocus-dock{border:0}
@@ -77,9 +80,9 @@
 .agent-project-picker { display:flex; flex:0 1 150px; align-items:center; min-width:70px; max-width:150px; height:30px; margin-left:auto; }
 .agent-project-picker select { min-width:0; width:100%; border:0; outline-offset:3px; background:var(--bg); color:var(--fg); padding:4px 2px; font-size:12px; text-overflow:ellipsis; }
 .agent-project-sections { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--line); padding:0 0 1px; }
-.agent-project-sections button { display:flex; align-items:center; justify-content:center; width:34px; height:34px; padding:8px; color:var(--fg-2); background:none; border-radius:4px 4px 0 0; transform:none; }
+.agent-project-sections button { display:flex; align-items:center; justify-content:center; width:34px; height:34px; padding:8px; color:var(--fg-2); background:none; border-radius:4px 4px 0 0; }
 .agent-project-sections button svg { width:17px; height:17px; }
-.agent-project-sections button:hover { color:var(--fg); background:var(--hover); }
+@media (hover:hover) { .agent-project-sections button:hover { color:var(--fg); background:var(--hover); } }
 .agent-project-sections button[aria-pressed="true"] { box-shadow:inset 0 -1px var(--fg); color:var(--fg); }
 .agent-project-screen { flex:1; min-height:0; display:flex; padding-top:10px; }
 .agent-workspace-frame { flex:1; min-width:0; min-height:0; width:100%; height:100%; border:0; background:var(--bg); }
@@ -103,7 +106,6 @@
 .agent-pane-embedded .global-context .crows .item { width:auto; padding:6px 9px; margin:0; }
 .agent-pane-embedded .global-context .crows .item .tt { display:none; }
 .agent-pane-embedded .global-context .ctxview { padding:10px 0 0; flex:1; min-height:300px; }
-.agent-pane-embedded .global-context #global-context-upload { display:flex; width:32px; height:32px; padding:8px; }
 .agent-pane-embedded .data-workspace { padding:0; }
 @media (min-width:701px) {
   .agent-workspace-app .global-agents:not(.pad-off) > .agent-pane-divider { display:block; }
@@ -142,6 +144,7 @@
 .agent-nav-overlay-mode > .agpad { grid-column:3; grid-row:1; }
 .agent-nav-overlay-mode > .overseer-coming-soon { grid-column:1 / -1; grid-row:1; }
 .agent-workspace-app .global-agents .agent-nav-trigger { position:fixed; top:10px; left:12px; z-index:1000; display:grid; place-items:center; width:44px; height:44px; min-height:44px; margin:0; padding:6px; border:1px solid var(--line-2); border-radius:12px; background:color-mix(in srgb,var(--bg) 88%,transparent); backdrop-filter:blur(16px); box-shadow:0 2px 12px #0002; color:var(--fg); }
+.agent-nav-trigger > .chat-unread-dot { position:absolute; top:5px; right:5px; margin:0; }
 .agent-nav-trigger .identity-avatar { width:28px; height:28px; border:0; background:none; }
 .agent-nav-trigger > svg, .agent-nav-trigger .identity-avatar svg { width:28px; height:28px; }
 .agent-workspace-app .global-agents > .listcol.agent-nav-overlay { position:fixed; inset:0 auto 0 0; width:400px; max-width:calc(100vw - 24px); max-height:none; height:auto; min-height:0; margin:0; padding:12px; box-sizing:border-box; overflow:visible; border:0; border-right:1px solid color-mix(in srgb,var(--fg) 18%,transparent); border-radius:0; background:color-mix(in srgb,var(--bg) 92%,transparent); box-shadow:0 16px 48px #0005; color:var(--fg); }
@@ -164,6 +167,8 @@
 .agent-nav-overlay .agent-nav-working i { width:5px; height:5px; }
 .agent-nav-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; line-height:1.4; }
 .agent-workspace-app .global-agents .agent-nav-overlay .global-workspace-links { flex:none; margin-top:auto; padding-top:8px; }
+.agent-nav-hint { margin:8px 10px 2px; color:var(--fg-3); font-size:12px; line-height:1.4; }
+@media (hover:none) { .agent-nav-hint { display:none; } }
 @media (max-width:700px) {
   .agent-workspace-app .split.global-agents.agsplit.agent-nav-overlay-mode { grid-template-columns:minmax(0,1fr); }
   .agent-workspace-app .global-agents.agent-nav-overlay-mode > .global-agent-session { grid-column:1; grid-row:1; }
@@ -179,8 +184,9 @@
 .agent-nav-timeline-status { margin:4px 0 0; color:var(--fg-2); font-size:12px; }
 .agent-nav-timeline [hidden] { display:none; }
 .agent-nav-chart { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:8px; flex:none; }
-.agent-nav-timeline .agent-nav-chart-day { display:flex; flex-direction:column; gap:6px; align-items:center; width:100%; height:auto; min-width:0; padding:6px 2px; border:0; border-radius:8px; background:transparent; color:var(--fg-2); font-size:10px; box-shadow:none; }
-.agent-nav-timeline .agent-nav-chart-day:hover,.agent-nav-timeline .agent-nav-chart-day[aria-pressed="true"] { background:var(--hover); color:var(--fg); }
+.agent-nav-timeline .agent-nav-chart-day { display:flex; flex-direction:column; gap:6px; align-items:center; width:100%; height:auto; min-width:0; padding:6px 2px; border:0; border-radius:8px; background:transparent; color:var(--fg-2); font-size:11px; font-weight:400; }
+.agent-nav-timeline .agent-nav-chart-day[aria-pressed="true"] { background:var(--hover); color:var(--fg); }
+@media (hover:hover) { .agent-nav-timeline .agent-nav-chart-day:hover { background:var(--hover); color:var(--fg); } }
 .agent-nav-chart-count { font-size:12px; color:var(--fg); }
 .agent-nav-chart-track { display:flex; align-items:flex-end; height:70px; width:100%; max-width:24px; border-bottom:1px solid var(--line); }
 .agent-nav-chart-track i { display:block; width:100%; border-radius:4px 4px 0 0; background:color-mix(in srgb,var(--fg) 65%,transparent); }
@@ -191,7 +197,7 @@
 .agent-nav-charts section { display:flex; flex-direction:column; min-width:0; }
 .agent-nav-charts .agent-nav-chart { margin-top:auto; }
 .agent-nav-charts h3 { margin:0 0 8px; font-size:12px; font-weight:500; color:var(--fg); letter-spacing:0; text-transform:none; }
-.agent-nav-tasks-status { margin:0 0 8px; font-size:11px; line-height:1.4; color:var(--fg-2); }
+.agent-nav-tasks-status { margin:0 0 8px; font-size:12px; line-height:1.4; color:var(--fg-2); }
 .agent-nav-tasks-chart .agent-nav-chart-track i { background:color-mix(in srgb,var(--ok) 75%,var(--fg)); }
 @media(max-width:1100px) { .agent-nav-charts { grid-template-columns:minmax(0,1fr); gap:16px; } }
 @media(max-height:650px) { .agent-nav-timeline { overflow-y:auto; } .agent-nav-events { flex:none; max-height:220px; } }

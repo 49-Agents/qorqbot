@@ -33,9 +33,9 @@ function renderGlobalContextPeople(host) {
   const generation = ++globalContextBaseGeneration, route = location.hash, signal = pageReads.signal;
   host.innerHTML = `<section class="global-context-base global-context-people"><header class="global-context-base-head"><h2>People</h2></header>
     <div class="global-context-people-tools"><span class="global-context-base-status" role="status">Loading people…</span><input type="search" aria-label="Search Global people" placeholder="Search people…" autocomplete="off"></div>
-    <button type="button" class="bt global-context-base-reload" hidden>Reload people</button><div class="global-context-people-list"></div></section>`;
+    <div class="global-context-people-list"></div></section>`;
   const status = host.querySelector('.global-context-base-status'), search = host.querySelector('input[type=search]');
-  const reload = host.querySelector('.global-context-base-reload'), list = host.querySelector('.global-context-people-list');
+  const list = host.querySelector('.global-context-people-list');
   const current = () => globalContextBaseCurrent(generation, host, route, signal);
   let people = [];
   const paint = () => {
@@ -51,7 +51,7 @@ function renderGlobalContextPeople(host) {
     list.querySelectorAll('[data-ref]').forEach(button => button.onclick = () => { routeTo(globalContextObjectRoute(button.dataset.ref)); });
   };
   async function load() {
-    reload.disabled = true; reload.hidden = true; status.textContent = 'Loading people…'; list.replaceChildren();
+    status.textContent = 'Loading people…'; list.replaceChildren();
     try {
       const page = await ctxReadFindAll({kind:'root'}, '', signal);
       if (!current()) return;
@@ -59,14 +59,11 @@ function renderGlobalContextPeople(host) {
       paint();
     } catch (error) {
       if (!current()) return;
-      status.textContent = 'Could not load people. Retry';
-      list.replaceChildren(); reload.hidden = false;
-    } finally {
-      if (generation === globalContextBaseGeneration) reload.disabled = false;
+      status.textContent = '';
+      list.replaceChildren(stateBlock('failed', 'Could not load people.', {run: load}));
     }
   }
   search.oninput = paint;
-  reload.onclick = load;
   load();
 }
 
@@ -80,6 +77,6 @@ function renderGlobalContextObject(host) {
 }
 
 function globalContextBaseRouteError(host) {
-  host.innerHTML = `<section class="global-context-base"><div class="empty global-context-route-error" role="alert">Unavailable</div><button type="button" class="bt">Back to Graph</button></section>`;
+  host.innerHTML = `<section class="global-context-base"><div class="empty global-context-route-error" role="alert">This record is not available.</div><button type="button" class="btn-line btn-sm">Back to Graph</button></section>`;
   host.querySelector('button').onclick = () => { routeTo(globalContextBaseRoute('graph')); };
 }

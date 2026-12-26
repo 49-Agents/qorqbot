@@ -60,12 +60,16 @@ test('rendered times, columns, provider ranges and navigation follow UTC in diff
         try {
           assert.equal(await page.locator('.calendar-clock').textContent(),'2:54 AM');
           assert.equal(await page.locator('.calendar-clock').getAttribute('title'),'UTC');
-          // Week view is the default on a wide pane and starts on Monday.
+          // The Calendar opens on today; Week starts on Monday and gives the days the side column's room.
+          assert.deepEqual(await page.locator('.calendar-day').evaluateAll(list=>list.map(day=>day.dataset.calendarDay)),['2026-11-11']);
+          await page.locator('[data-calendar-view="7"]').click();
+          await page.waitForFunction(()=>document.querySelectorAll('.calendar-event').length > 1 && !document.querySelector('.calendar-status').textContent);
           assert.deepEqual(await page.locator('.calendar-dayheads .calendar-dayhead-name').allTextContents(),['Mon','Tue','Wed','Thu','Fri','Sat','Sun']);
           assert.deepEqual(await page.locator('.calendar-dayheads .calendar-dayhead-num').allTextContents(),['9','10','11','12','13','14','15']);
           assert.equal(await page.locator('.calendar-dayhead.is-today .calendar-dayhead-num').textContent(),'11');
           assert.equal(await page.locator('.calendar-range').textContent(),'9 – 15 November');
           assert.deepEqual(await page.locator('[data-calendar-view]').evaluateAll(list=>list.map(b=>b.textContent)),['Day','Week']);
+          // The way back to today is in the month under the title, not a button of its own.
           for (const gone of ['today','refresh','add']) assert.equal(await page.locator(`[data-calendar-${gone}]`).count(),0);
           const block = page.locator('.calendar-day[data-calendar-day="2026-11-11"] .calendar-event').filter({hasText:'Planning session'});
           assert.equal(await block.count(),1);
@@ -104,6 +108,18 @@ test('rendered times, columns, provider ranges and navigation follow UTC in diff
           await page.locator('[data-calendar-next]').click();
           assert.equal(await page.locator('.calendar-day').first().getAttribute('data-calendar-day'),'2026-11-16');
           assert.equal(await page.locator('.calendar-now').count(),0);
+          // The title opens the month; a day or Today goes there and the Week stays.
+          const title = page.locator('[data-calendar-title]'), pop = page.locator('.calendar-month-pop');
+          await title.click();
+          assert.equal(await pop.locator('.calendar-monthday.is-today').getAttribute('data-calendar-date'),'2026-11-11');
+          await pop.locator('[data-calendar-date="2026-11-25"]').click();
+          assert.equal(await page.locator('.calendar-day').first().getAttribute('data-calendar-day'),'2026-11-23');
+          await title.click(); await pop.locator('[data-month-today]').click();
+          assert.equal(await page.locator('.calendar-day').first().getAttribute('data-calendar-day'),'2026-11-09');
+          assert.equal(await pop.count(),0);
+          await title.click(); await page.keyboard.press('Escape');
+          assert.equal(await pop.count(),0);
+          await page.locator('[data-calendar-rail-toggle]').click();
           await page.locator('[data-month-next]').click();
           // A day chosen in the mini month opens as a Day view.
           await page.locator('[data-calendar-date="2026-12-01"]').click();
@@ -129,12 +145,14 @@ test('a UTC browser renders app-local overnight segments on their correct dates'
     try {
       const {page,errors} = await fixture(browser,'UTC','America/New_York');
       assert.equal(await page.locator('.calendar-clock').textContent(),'9:54 PM');
+      await page.locator('[data-calendar-view="7"]').click();
+      await page.waitForFunction(()=>document.querySelectorAll('.calendar-event').length > 1);
       assert.equal(await page.locator('.calendar-day').first().getAttribute('data-calendar-day'),'2026-11-09');
       const block = page.locator('.calendar-day[data-calendar-day="2026-11-10"] .calendar-event').filter({hasText:'Planning session'});
       assert.match(await block.getAttribute('title'),/9:00 PM – 12:00 AM/);
       assert.equal(await page.locator('.calendar-day[data-calendar-day="2026-11-11"] .calendar-event').count(),0);
       assert.equal(await page.locator('.calendar-all-day-cell').nth(2).textContent(),'Veterans Day');
-      assert.equal(await page.evaluate(()=>calls.find(c=>c.url.endsWith('calendar_events_list')).args.start),'2026-11-09T05:00:00.000Z');
+      assert.deepEqual(await page.evaluate(()=>calls.filter(c=>c.url.endsWith('calendar_events_list')).map(c=>c.args.start)),['2026-11-10T05:00:00.000Z','2026-11-09T05:00:00.000Z']);
       assert.deepEqual(errors,[]);
     } finally { await browser.close(); }
   });

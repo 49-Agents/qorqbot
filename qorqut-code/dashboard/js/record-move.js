@@ -2,11 +2,11 @@
 // the destination is one the owner chose (the Task move's destination list), the preview is a read-only snapshot, and Move
 // is sent only for the exact preview on screen with one idempotency key per attempt; a transport failure retries that key.
 const RECORD_MOVE_KINDS = {
-  table: {preview: 'tables_move_to_project_preview', move: 'tables_move_to_project', key: 'table_ids', listed: 'tables', noun: 'table',
-    counts: [['rows', 'rows'], ['uploads', 'uploaded files'], ['crm_entries', 'CRM entries'], ['versions', 'history captures'],
-      ['comments', 'comments'], ['project_links', 'project links'], ['historical_relationships', 'links kept in this project as history']]},
-  note: {preview: 'notes_move_to_project_preview', move: 'notes_move_to_project', key: 'document_ids', listed: 'notes', noun: 'note',
-    counts: [['versions', 'earlier versions'], ['project_links', 'project links'], ['historical_relationships', 'links kept in this project as history']]},
+  table: {preview: 'tables_move_to_project_preview', move: 'tables_move_to_project', key: 'table_ids', noun: 'table',
+    counts: [['rows', 'row', 'rows'], ['uploads', 'uploaded file', 'uploaded files'], ['crm_entries', 'CRM entry', 'CRM entries'],
+      ['versions', 'earlier version', 'earlier versions'], ['comments', 'comment', 'comments'], ['project_links', 'project link', 'project links']]},
+  note: {preview: 'notes_move_to_project_preview', move: 'notes_move_to_project', key: 'document_ids', noun: 'note',
+    counts: [['versions', 'earlier version', 'earlier versions'], ['project_links', 'project link', 'project links']]},
 };
 
 const RECORD_MOVE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="M2 13h10"/><path d="m9 16 3-3-3-3"/></svg>';
@@ -15,11 +15,10 @@ const RECORD_MOVE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="
 // onMoved(destination, result) runs after the server confirmed the move.
 function recordMoveOpen({kind, record, sourceSlug, sourceProjectId, onMoved = null} = {}) {
   const spec = RECORD_MOVE_KINDS[kind];
-  if (!spec || !record?.id || !sourceProjectId) { toast('Only a project’s tables and notes can be moved.'); return null; }
+  if (!spec || !record?.id || !sourceProjectId) { say('Only a project’s tables and notes can be moved.', {error: true}); return null; }
   let alive = true, el = null, closeModal = null, targets = null, destinationId = '', preview = null, generation = 0;
   let pending = false, attempt = null, failure = '', notice = '';
   const call = (operation, args) => taskMoveCall(operation, args, sourceSlug);
-  const text = (tag, className, value) => { const node = document.createElement(tag); if (className) node.className = className; node.textContent = String(value ?? ''); return node; };
   const body = `<div class="tmove"><p class="tmove-source" data-move-source></p>
     <label class="tmove-field">Destination project<select data-move-destination aria-label="Destination project" disabled><option value="">Loading projects…</option></select></label>
     <div class="tmove-preview" data-move-preview aria-live="polite"></div><p class="ferr" role="alert" data-move-error hidden></p></div>`;
@@ -35,18 +34,17 @@ function recordMoveOpen({kind, record, sourceSlug, sourceProjectId, onMoved = nu
       select.value = destinationId;
     }
     const box = el.querySelector('[data-move-preview]'); box.replaceChildren();
-    if (notice) box.append(text('p', 'tmove-notice', notice));
-    if (destinationId && !preview && !failure) box.append(text('p', 'muted', 'Reading what would move…'));
+    if (notice) box.append(elt('p', 'tmove-notice', notice));
+    if (destinationId && !preview && !failure) box.append(elt('p', 'muted', 'Reading what would move…'));
     if (preview) {
-      box.append(text('p', 'tmove-route', `From ${preview.source?.name} to ${preview.destination?.name}`));
-      const counts = document.createElement('ul'); counts.className = 'tmove-counts';
-      for (const [key, noun] of spec.counts) counts.append(text('li', '', `${preview.counts?.[key] ?? 0} ${noun}`));
-      box.append(counts);
-      if (preview.visibility?.summary) box.append(text('p', 'tmove-visibility', preview.visibility.summary));
+      box.append(elt('p', 'tmove-route', moveSentence(`this ${spec.noun}`, preview.counts, spec.counts, preview.destination?.name)));
+      const history = moveHistorySentence(preview.counts?.historical_relationships);
+      if (history) box.append(elt('p', 'tmove-detach', history));
+      if (preview.visibility?.summary) box.append(elt('p', 'tmove-visibility', preview.visibility.summary));
       if ((preview.blockers || []).length) {
         const list = document.createElement('ul'); list.className = 'tmove-blockers'; list.setAttribute('role', 'alert');
-        for (const blocker of preview.blockers) list.append(text('li', '', blocker.message || blocker.code));
-        box.append(text('p', 'tmove-blocked', 'This move is blocked:'), list);
+        for (const blocker of preview.blockers) list.append(elt('li', '', blocker.message || blocker.code));
+        box.append(elt('p', 'tmove-blocked', 'This move is blocked:'), list);
       }
     }
     const error = el.querySelector('[data-move-error]'); error.hidden = !failure; error.textContent = failure;
@@ -84,7 +82,7 @@ function recordMoveOpen({kind, record, sourceSlug, sourceProjectId, onMoved = nu
       pending = false;
       try { clearEtagCache(); storeInvalidateAll(); } catch (_) { /* the caches are an optimisation */ }
       const open = alive; closeModal?.();
-      toast(`Moved to ${data.destination.name}.`);
+      say(`Moved to ${data.destination.name}.`);
       if (open) onMoved?.(data.destination, data);
     } catch (error) {
       pending = false;

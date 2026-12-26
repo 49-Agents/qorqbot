@@ -172,8 +172,8 @@ async function _taskStateDrain(entry) {
     const result = await _taskStateRequest(`${_taskStatePath(entry.scope)}/tasks_update`, args);
     if (result?.status === "accepted" || result?.status === "signoff_required") {
       const error = new Error(result.status === "signoff_required"
-        ? "Submitted for approval; state has not changed."
-        : "Submitted awaiting confirmation; state has not changed.");
+        ? "Waiting for approval. The status has not changed."
+        : "Sent, but not confirmed yet. The status has not changed.");
       error.code = result.status;
       throw error;
     }

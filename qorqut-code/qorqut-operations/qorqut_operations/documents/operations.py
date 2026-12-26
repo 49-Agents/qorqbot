@@ -94,7 +94,7 @@ MUTATIONS = {
         TARGET: UUID}, ("path", TARGET)),
     "notes_update": ({"document_id": UUID, "body": BODY, "edits": NOTE_EDITS, "append": BODY, "metadata": NOTE_META,
         "expected_content_hash": HASH, TARGET: UUID}, ("document_id",)),
-    "notes_delete": ({"document_id": UUID, "expected_content_hash": HASH, TARGET: UUID}, ("document_id",)),
+    "notes_delete": ({"document_id": UUID, "expected_content_hash": HASH, "restore": {"type": "boolean"}, TARGET: UUID}, ("document_id",)),
     "context_document_update": ({"document_id": UUID, "body": BODY, "expected_content_hash": HASH}, ("document_id", "body")),
     "context_topics_create": (TOPIC, ("title", "slug")),
     "context_topics_move": ({"document_id": UUID, "parent_id": UUID, "slug": SLUG}, ("document_id", "slug")),
@@ -339,8 +339,11 @@ class DocumentSources:
         """One registered document edit or archive: the single implementation behind note, document and instruction updates."""
         ctx = builder.ctx
         if builder.operation.endswith("delete"):
+            restore = args.get("restore") is True
+            if restore and not row["archived"]:
+                raise DomainError("invalid_transition", "This note is not archived")
             self.store.archive(builder, uow, row, expected_revision=options.expected_revision,
-                              expected_content_hash=args.get("expected_content_hash"), namespace=namespace)
+                              expected_content_hash=args.get("expected_content_hash"), namespace=namespace, archived=not restore)
             return
         edits = args.get("changes", args.get("metadata", {}))
         if "ordubashy_visible" in edits and row["kind"] not in JOURNAL_KINDS:

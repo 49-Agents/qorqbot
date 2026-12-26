@@ -28,8 +28,6 @@ const slashCommands = (() => {
     if (!item || item.where !== 'unavailable') return null;
     return `${item.name} isn’t available when Qorqbot runs ${label}.`;
   }
-  // The refusal for a command the agent cannot run; the one call the composer makes.
-  const refusal = (session, item, label) => unavailableRefusal(item, label);
 
   // These two built-ins run through Qorqbot's conversation endpoints rather than the agent's client.
   function sessionCommand(item) {
@@ -99,6 +97,6 @@ const slashCommands = (() => {
       },
     };
   }
-  return {match, command, unavailableRefusal, refusal, sessionCommand, sessionCommandByName, attach, MAX_SHOWN};
+  return {match, command, unavailableRefusal, sessionCommand, sessionCommandByName, attach, MAX_SHOWN};
 })();
 if (typeof module !== 'undefined') module.exports = slashCommands;

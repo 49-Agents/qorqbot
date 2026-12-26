@@ -59,7 +59,8 @@ is nearly all words it just said.
 is playing, nor for 1.5 seconds after; after a question they wait 8 seconds, or until it is answered.
 
 **The call belongs to the page, not the pane.** The owner can go to any other view; a bar there shows state, time, Mute
-and Hang up. A call in another tab can be hung up from the pane. Closing the tab ends the call, and a call whose page is
+and Hang up. When Hang up fails, the pane's message line says so, and the bar stays with the same words and "Try again" while
+the pane is off screen. A call in another tab can be hung up from the pane. Closing the tab ends the call, and a call whose page is
 gone or cut off for 20 seconds ends itself. After hang up nothing is recorded or transcribed.
 
 Audio and recordings are not written to disk or logged by the service. `times.jsonl` holds delays only.

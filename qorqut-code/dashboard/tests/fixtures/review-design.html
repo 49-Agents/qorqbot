@@ -11,7 +11,6 @@
 <link rel="stylesheet" href="../../css/search-field.css">
 <link rel="stylesheet" href="../../css/tasks.css">
 <link rel="stylesheet" href="../../css/conversation.css">
-<link rel="stylesheet" href="../../css/timeline-panel.css">
 <link rel="stylesheet" href="../../css/safe-links.css">
 <link rel="stylesheet" href="../../css/agent-focus.css">
 <link rel="stylesheet" href="../../css/writing.css">
@@ -24,8 +23,6 @@
 <link rel="stylesheet" href="../../css/record-lists.css">
 <link rel="stylesheet" href="../../css/task-move.css">
 <link rel="stylesheet" href="../../css/signoffs.css">
-<link rel="stylesheet" href="../../css/uploads.css">
-<link rel="stylesheet" href="../../css/side.css">
 <link rel="stylesheet" href="../../css/context.css">
 <link rel="stylesheet" href="../../css/review-cards.css">
 <link rel="stylesheet" href="../../css/project-progress.css">
@@ -81,7 +78,7 @@ const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
 let sequence=0;
 const newRequestId = () => 'request-'+(++sequence);
 const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', T_VIEW_ICON={signoffs:''};
-const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
 const base = (id,input,title) => ({id,state:'pending',category:'input_request',operation_name:'signoffs_input_create',review_project_id:null,status_revision:1,proposal_revision:1,
   payload_hash:'hash-'+id,actionable:true,title,created_at:'2026-11-12T12:00:00Z',input,input_kind:input.kind,attention:{notify:1,urgent:0,blocking:0},preview:{changes:[]}});
 const report = id => base(id,{title:'Daily report, 12 Nov',kind:'acknowledge',selection_mode:'none',choices:[],selection_required:false,notes_required:false,response_policy:'owner_only',
@@ -111,6 +108,7 @@ function conversationMount(host,source,adapter) {
   return host._conversation={expand(){record.expanded=true;},refresh(){},dispose(){record.disposed=true;}};
 }
 </script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/chat-view.js"></script>
 <script src="../../js/relative-time.js"></script>
 <script>

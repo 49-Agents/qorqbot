@@ -22,7 +22,6 @@ function ownerTimezoneOffset(zone, at = new Date()) {
 function ownerTimezoneApply(result) {
   sjConfigure(result.timezone);
   if (state.session) { state.session.operational_timezone = result.timezone; state.session.operational_timezone_source = result.source; }
-  document.dispatchEvent(new CustomEvent('operational-timezone-changed', {detail: result}));
 }
 async function ownerTimezoneSave(zone) {
   const result = coreData(await post(OWNER_TZ_ENDPOINT, {timezone: zone}));

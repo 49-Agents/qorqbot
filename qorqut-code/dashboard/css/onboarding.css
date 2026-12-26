@@ -8,77 +8,50 @@
 .onboarding-outline::after { content:""; position:absolute; inset:-1.5px; border-radius:inherit; border:1.5px solid rgba(245,240,232,.55); animation:tour-pulse 2.2s ease-out infinite; }
 .onboarding-outline.is-empty { border-color:transparent; box-shadow:0 0 0 200vmax rgba(4,4,4,.8); }
 .onboarding-outline.is-empty::after { display:none; }
-.onboarding-card.is-wide { width:440px; }
 .onboarding-card .onboarding-private { display:flex; gap:10px; align-items:flex-start; margin-top:16px; padding:11px 13px; border-radius:11px;
   background:rgba(107,170,130,.1); border:1px solid rgba(107,170,130,.3); color:#d7e8dc; font-size:12.5px; line-height:1.5; }
 .onboarding-private svg { flex:none; width:18px; height:18px; margin-top:1px; color:var(--ok); }
 .onboarding-private b { color:var(--ok); font-weight:600; }
 .onboarding-card { position:absolute; width:350px; max-width:calc(100vw - 32px); max-height:calc(100dvh - 32px); overflow:auto; padding:24px; pointer-events:auto; color-scheme:dark; background:#171717; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:18px; box-shadow:0 16px 80px rgba(0,0,0,.5); animation:tour-in .16s ease-out; }
 .onboarding-card h2 { margin:17px 0 10px; max-width:290px; font-size:23px; font-weight:500; text-transform:none; color:var(--fg); line-height:1.2; letter-spacing:-.035em; }
-/* The first-Signoff card has no chapter header above its title, so the title starts at the card's top padding. */
+/* The first-Signoff card has nothing above its title, so the title starts at the card's top padding. */
 .onboarding-card .onboarding-signoff-title { margin-top:0; }
 .onboarding-card p { margin:0; font-size:13px; line-height:1.65; color:#c0c0c0; }
 .onboarding-card .onboarding-hint { margin-top:13px; font-size:12px; color:#909090; }
-.onboarding-step-head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
-.onboarding-chapter { font:10px var(--mono); color:#909090; text-transform:uppercase; letter-spacing:.06em; }
-.onboarding-footer>div:first-child { gap:10px; }
-.onboarding-instructions { padding-left:19px; margin:15px 0 0; font-size:13px; line-height:1.6; color:#c0c0c0; }
-.onboarding-instructions li + li { margin-top:9px; }
 .onboarding-card, .onboarding-shade, .onboarding-outline { transition:left .3s ease, top .3s ease, width .3s ease, height .3s ease; }
-.onboarding-count { flex:none; font:10px var(--mono); color:var(--accent); }
-.onboarding-count span { color:#737373; }
-.onboarding-progress { display:flex; gap:4px; margin-top:13px; }
-.onboarding-progress i { height:2px; flex:1; background:rgba(255,255,255,.1); border-radius:2px; }
+.onboarding-count { font-size:12px; color:#a5a5a5; font-variant-numeric:tabular-nums; }
+.onboarding-progress { display:flex; gap:4px; margin-top:10px; }
+.onboarding-progress i { height:3px; flex:1; background:rgba(255,255,255,.1); border-radius:2px; }
 .onboarding-progress i.done { background:var(--accent); }
 /* The same text size as the Signoff buttons, and their touch size on touch screens. */
 .onboarding-card button { text-transform:none; font-size:12px; font-weight:500; height:33px; padding:0 14px; }
 @media (pointer:coarse) { .onboarding-card button { min-height:44px; min-width:44px; } }
-.onboarding-card button:hover { transform:none; }
 .onboarding-card button:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
-.onboarding-card .onboarding-action { display:flex; align-items:center; justify-content:space-between; width:100%; margin-top:20px; padding:0 12px; height:38px; border-radius:9px; background:#232323; border:1px solid rgba(255,255,255,.09); color:var(--fg); }
+.onboarding-card .onboarding-action { display:flex; align-items:center; justify-content:space-between; width:100%; margin-top:20px; padding:0 12px; height:38px; border-radius:9px; }
 .onboarding-card .onboarding-action[hidden] { display:none; }
 .onboarding-action span { color:#8c8c8c; font-size:15px; }
-.onboarding-card .onboarding-action:hover { background:#2b2b2b; }
-/* Signoffs step: an illustrative signoff drawn in the card; nothing real is created. */
-.onboarding-example { position:relative; margin-top:16px; padding:12px 14px; border-radius:10px; border:1px dashed var(--line-2, rgba(255,255,255,.14)); background:var(--wash, rgba(255,255,255,.03)); }
-.onboarding-example p { margin:0; }
-.onboarding-example-tag { position:absolute; top:10px; right:12px; font:10px var(--mono); text-transform:uppercase; letter-spacing:.07em; color:var(--fg-3); }
-.onboarding-example-from { font-size:11.5px; color:var(--fg-2); }
-.onboarding-example-title { margin-top:3px !important; font-size:14px; font-weight:600; color:var(--fg); }
-.onboarding-example-detail { margin-top:4px !important; font-size:12.5px; line-height:1.45; color:var(--fg-2); }
-.onboarding-example-actions { display:flex; gap:8px; margin-top:10px; }
-.onboarding-example-actions span { height:26px; padding:0 11px; display:inline-flex; align-items:center; border-radius:var(--r-full, 999px); font-size:11.5px; border:1px solid var(--line-2, rgba(255,255,255,.14)); color:var(--fg-2); }
-.onboarding-example-actions span:first-child { background:var(--fg); color:var(--bg); border-color:transparent; }
-.onboarding-card .onboarding-notice { color:#c9b58d; font-size:11px; margin-top:12px; }
+.onboarding-card .onboarding-notice { color:#c9b58d; font-size:12px; margin-top:12px; }
 .onboarding-notice:empty { display:none; }
 .onboarding-footer { display:flex; justify-content:space-between; align-items:center; gap:4px; padding-top:18px; margin-top:20px; border-top:1px solid rgba(255,255,255,.08); }
 .onboarding-footer>div { display:flex; gap:4px; }
-.onboarding-card .onboarding-skip { padding:0; color:#909090; font-size:11px; }
-.onboarding-card .ghost { background:transparent; color:#a5a5a5; }
-.onboarding-card .ghost:hover { color:var(--fg); background:rgba(255,255,255,.04); }
+.onboarding-card .onboarding-skip { margin-left:-14px; }
 .onboarding-card .onboarding-close { position:absolute; top:13px; right:13px; width:28px; height:28px; padding:0; font-size:20px; background:transparent; color:#818181; }
-.onboarding-card .onboarding-close:hover { color:var(--fg); }
+@media (hover:hover) { .onboarding-card .onboarding-close:hover { color:var(--fg); } }
 .onboarding.is-welcome .onboarding-card { width:420px; padding:32px; }
 .onboarding-mark svg { display:block; width:48px; height:48px; }
 .onboarding-mark { display:block; width:48px; height:48px; margin-bottom:25px; }
 .onboarding.is-welcome h2 { max-width:none; font-size:30px; margin-top:11px; margin-bottom:14px; }
-.onboarding-chapters { display:grid; gap:6px; margin-top:18px; }
-.onboarding-card .onboarding-chapter-pick { display:flex; align-items:center; justify-content:flex-start; gap:12px; width:100%; height:38px; padding:0 12px; border-radius:9px; background:#232323; border:1px solid rgba(255,255,255,.09); color:var(--fg); text-align:left; }
-.onboarding-card .onboarding-chapter-pick:hover { background:#2b2b2b; }
-.onboarding-chapter-pick span { font:10px var(--mono); color:var(--accent); }
 .onboarding-welcome-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:27px; }
 @keyframes tour-pulse { 0% { opacity:.9; transform:scale(1); } 70%,100% { opacity:0; transform:scale(1.035); } }
 @keyframes tour-in { from { opacity:0; transform:translateY(5px); } to { opacity:1; transform:none; } }
 @media (max-width:600px) {
-  .onboarding-card, .onboarding-card.is-wide { padding:20px; width:330px; }
+  .onboarding-card { padding:20px; width:330px; }
   .onboarding.is-welcome .onboarding-card { padding:26px; }
 }
 /* Short windows (900×600 and less): tighter spacing, so a step's card fits without scrolling. */
 @media (max-height:700px) {
-  .onboarding-card, .onboarding-card.is-wide { padding:18px 20px; }
+  .onboarding-card { padding:18px 20px; }
   .onboarding-card h2 { margin:12px 0 8px; font-size:21px; }
-  .onboarding-instructions { margin-top:10px; line-height:1.5; }
-  .onboarding-instructions li + li { margin-top:5px; }
   .onboarding-card .onboarding-hint { margin-top:9px; }
   .onboarding-footer { margin-top:14px; padding-top:12px; }
   .onboarding.is-welcome .onboarding-card { padding:24px; }
@@ -86,5 +59,3 @@
   .onboarding-welcome-actions { margin-top:18px; }
 }
 @media (prefers-reduced-motion:reduce) { .onboarding-card, .onboarding-shade, .onboarding-outline { animation:none; transition:none; } .onboarding-outline::after { animation:none; opacity:0; } }
-
-.onboarding-card code { font:12px var(--mono); padding:1px 5px; border-radius:4px; background:#262626; border:1px solid rgba(255,255,255,.08); color:var(--fg); }

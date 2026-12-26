@@ -15,7 +15,7 @@ const coreData = r => { if (!r || r.status === 'error') { const e = new Error('f
 let sequence=0;
 const newRequestId = () => 'request-'+(++sequence);
 const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
-const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{};
 const evil = '<img src=x onerror="window.__xss=1"><script>window.__xss=2<\/script>';
 const file = name => `/srv/projects/demo/${name}`, viewer = name => `/files/view?path=${encodeURIComponent(file(name))}`;
 const explanation = [
@@ -70,6 +70,7 @@ const agentFilePreviewOpen = async ref => { previews.push(ref); return true; };
 const agentOpenRecordReference = async ref => { records.push(ref); return true; };
 function conversationMount(host) { return host._conversation ||= {expand(){},refresh(){},dispose(){}}; }
 </script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/chat-view.js"></script>
 <script src="../../js/relative-time.js"></script>
 <script src="../../js/signoff-attachments.js"></script>
@@ -85,7 +86,7 @@ const clicks=[];
 window.addEventListener('click', event => { if (event.target.closest?.('a')) { clicks.push(event.defaultPrevented); event.preventDefault(); } }, true);
 const refs=document.getElementById('refs'), hosts={}, views={};
 for(const id of ['list','card']) {hosts[id]=document.createElement('div');hosts[id].className='ref';refs.append(hosts[id]);}
-views.list=sgCreateView({active:()=>true,body:()=>hosts.list,global:true,workspace:()=> 'scope:global',prefix:'list-'});
+views.list=sgCreateView({active:()=>true,body:()=>hosts.list,global:true,workspace:()=> 'scope:global'});
 views.list.paint();
 views.card=sgChatMount({id:'card',project_id:null},hosts.card);
 const wait = ms => new Promise(r=>setTimeout(r,ms));

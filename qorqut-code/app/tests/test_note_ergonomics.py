@@ -4,7 +4,9 @@ A folder places the note at ``notes/<folder>/<date>-<slug>.md`` (missing folders
 path is still allocated by ``free_path``), ``edits`` replaces exact old text and ``append`` adds text after one
 newline — each mode keeps ``expected_revision`` (``plans.require_revision`` through the store's write) and the
 outside-edit refusal, and only one of ``body``, ``edits`` or ``append`` may ride a call."""
+from datetime import timedelta
 import unittest
+from unittest import mock
 from pathlib import Path
 import tempfile
 
@@ -14,6 +16,8 @@ from qorqut.service.changes import ChangeFeed
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal, new_id, plain
+from qorqut_operations.document_history import files as history_files
+from qorqut_operations.document_history.text import EXTERNAL_AUTHOR
 from qorqut_operations.documents.library import SourceLibrary
 from qorqut_operations.documents.operations import DocumentSources
 from qorqut_operations.documents.store import DocumentStore
@@ -288,6 +292,76 @@ class NoteErgonomicsTests(unittest.TestCase):
                                  ctx=self.owner_ctx, revision=note['revision'])
         self.assertEqual(status, 'ok', data)
         self.assertEqual(self.read_note(document['id'], ctx=self.owner_ctx)['body'], 'Day one, revised.\nDay two.')
+
+    # -- one stretch of writing in the history ---------------------------------------------------------------------------
+
+    def journal_page(self, body='Start.'):
+        status, data = self.call('notes_create', {'title': 'Journal', 'body': body}, ctx=self.owner_ctx)
+        self.assertEqual(status, 'ok', data)
+        return data['document']['id']
+
+    def write(self, identity, body, ctx=None):
+        """As the dashboard saves an open page: on the revision and the hash it last saw."""
+        ctx = ctx or self.owner_ctx
+        shown = self.read_note(identity, ctx=ctx)
+        status, data = self.call('notes_update', {'document_id': identity, 'body': body,
+            'expected_content_hash': shown['content_hash']}, ctx=ctx, revision=shown['revision'])
+        self.assertEqual(status, 'ok', data)
+        self.assertEqual(self.read_note(identity, ctx=ctx)['body'].strip(), body.strip())   # the file takes every save
+
+    def versions(self, identity):
+        """Each version's own text (below its front matter) and author, oldest first."""
+        with self.db.read() as uow:
+            return [(row[0].split('---\n')[-1].strip(), row[1]) for row in uow.connection.execute(
+                'SELECT content,author_id FROM qdv_document_versions WHERE document_id=? ORDER BY version', (identity,))]
+
+    def test_the_saves_of_one_stretch_add_no_version_and_its_last_text_is_kept(self):
+        identity = self.journal_page()
+        for body in ('Start. One', 'Start. One two', 'Start. One two three'):
+            self.write(identity, body)
+        self.assertEqual(self.versions(identity), [('Start.', self.owner)])
+        with mock.patch.object(history_files, 'WRITING_STRETCH', timedelta(0)):      # later: the next stretch begins
+            self.write(identity, 'Another day')
+        self.assertEqual(self.versions(identity), [('Start.', self.owner), ('Start. One two three', self.owner),
+                                                   ('Another day', self.owner)])
+
+    def test_a_save_that_takes_a_passage_away_keeps_the_text_before_it(self):
+        identity, passage = self.journal_page(), 'A long thought. ' * 40
+        self.write(identity, passage)
+        self.write(identity, 'Gone')
+        self.assertEqual([text for text, _ in self.versions(identity)], ['Start.', passage.strip(), 'Gone'])
+
+    def test_text_changed_outside_is_recorded_as_such_within_a_stretch(self):
+        identity = self.journal_page()
+        self.write(identity, 'Start. Mine')
+        path = self.root / self.read_note(identity, ctx=self.owner_ctx)['path']
+        path.write_bytes(path.read_bytes().replace(b'Mine', b'Theirs'))
+        self.write(identity, 'Start. Theirs and mine')
+        self.assertEqual(self.versions(identity)[1:], [('Start. Theirs', EXTERNAL_AUTHOR), ('Start. Theirs and mine', self.owner)])
+
+    def test_an_agents_edits_are_each_a_version(self):
+        document = self.create(body='v1')
+        for text in ('v2', 'v3'):
+            status, data = self.update(document, {'append': text}, revision=self.read_note(document['id'])['revision'])
+            self.assertEqual(status, 'ok', data)
+        self.assertEqual(len(self.versions(document['id'])), 3)
+
+    # -- an archived note comes back -------------------------------------------------------------------------------------
+
+    def test_an_archived_page_comes_back_once_and_only_for_its_owner(self):
+        identity = self.journal_page()
+        def archive(ctx, **extra):
+            return self.call('notes_delete', {'document_id': identity, **extra}, ctx=ctx,
+                             revision=self.read_note(identity, ctx=self.owner_ctx)['revision'])
+        listed = lambda: [row['id'] for row in self.call('notes_list', {}, ctx=self.owner_ctx)[1]['items']]
+        self.assertEqual(archive(self.owner_ctx, restore=True)[1]['code'], 'invalid_transition')
+        self.assertEqual(archive(self.owner_ctx)[0], 'ok')
+        self.assertNotIn(identity, listed())
+        self.assertEqual(archive(self.ctx, restore=True)[1]['code'], 'not_found')
+        self.assertNotIn(identity, listed())
+        self.assertEqual(archive(self.owner_ctx, restore=True)[0], 'ok')
+        self.assertIn(identity, listed())
+        self.assertEqual(self.read_note(identity, ctx=self.owner_ctx)['body'].strip(), 'Start.')
 
 
 if __name__ == '__main__':

@@ -31,8 +31,8 @@ test('values the server would refuse never leave the page', () => {
   assert.ok(options.body('colour', 'x').error);
 });
 
-test('a refused change of client says the session must be ended first', () => {
-  assert.match(options.refusal(failure('session_open', 409)), /session is open.*End the session.*first/i);
+test('Automatic while the session is open says the session must be ended first', () => {
+  assert.match(options.refusal(failure('session_open', 409)), /session is open.*End the session.*first, then choose Automatic/i);
   assert.match(options.refusal(failure('invalid', 400, 'Choose Claude Code or Codex.')), /Choose Claude Code or Codex/);
   assert.match(options.refusal(failure('x', 404)), /isn’t available/);
   assert.match(options.refusal(null, 'model'), /model could not be saved/);
@@ -64,7 +64,7 @@ test('the controller reads every agent and sends only the changed field', async 
   assert.equal(ctl.state.loading, false); assert.equal(ctl.state.unavailable, false);
   assert.equal(await ctl.change('a1', 'effort', 'high'), true);
   assert.deepEqual(writes, [['a1', {effort: 'high'}]]);
-  assert.equal(ctl.state.rows[0].view.effort, 'high'); assert.equal(ctl.state.rows[0].saved, true);
+  assert.equal(ctl.state.rows[0].view.effort, 'high'); assert.equal(ctl.state.rows[0].saved, 'Saved.');
   // Same value again: nothing is sent.
   assert.equal(await ctl.change('a1', 'effort', 'high'), true);
   assert.equal(await ctl.change('a2', 'model', 'opus'), true);
@@ -78,16 +78,54 @@ test('a refused change keeps the old value and reads as a refusal', async () => 
   const ctl = options.controller({agents, ...io});
   await ctl.load();
   io.write = async () => { throw failure('session_open', 409); };
-  const again = options.controller({agents, read: io.read, write: io.write}); await again.load();
-  assert.equal(await again.change('a1', 'client', 'codex'), false);
+  const again = options.controller({agents, read: async () => view({client: 'claude'}), write: io.write}); await again.load();
+  assert.equal(await again.change('a1', 'client', ''), false);
   const row = again.state.rows[0];
-  assert.match(row.error, /End the session/); assert.equal(row.view.client, null); assert.equal(row.saving, false);
+  assert.match(row.error, /End the session/); assert.equal(row.view.client, 'claude'); assert.equal(row.saving, false);
   // The next successful change clears the refusal.
   again.state.rows[0].view = view();
   io.write = async (id, change) => ({...view(), ...change});
   const next = options.controller({agents, read: io.read, write: io.write}); await next.load();
   assert.equal(await next.change('a1', 'model', 'sonnet'), true);
   assert.equal(next.state.rows[0].error, '');
+});
+
+test('the other client for a running agent asks first, and the restart is sent once', async () => {
+  const both = {claude: {ready: true}, codex: {ready: true}}, writes = [], restarts = [];
+  let answer;
+  const ctl = options.controller({agents, read: async () => view({clients: both, session_open: true}),
+    write: async (id, change) => { writes.push([id, change]); return view(); },
+    restart: (id, client) => { restarts.push([id, client]); return new Promise((resolve, reject) => { answer = {resolve, reject}; }); }});
+  await ctl.load();
+  const row = ctl.state.rows[0];
+  assert.equal(await ctl.change('a1', 'client', 'codex'), false);
+  assert.equal(row.move, 'codex');
+  assert.match(options.restartQuestion(row.name, row.move).text, /^Ordubashy is running\. Restart it on Codex\? What it is doing now is interrupted/);
+  ctl.stay('a1');
+  assert.deepEqual([row.move, writes, restarts], ['', [], []], 'nothing is sent before the answer');
+  await ctl.change('a1', 'client', 'codex');
+  const first = ctl.move('a1'), second = ctl.move('a1');
+  assert.equal(await second, false);
+  answer.reject(failure('unavailable', 503, 'Codex did not start.'));
+  assert.equal(await first, false);
+  assert.deepEqual([row.move, row.error, row.saving], ['codex', 'Codex did not start.', false], 'the question stays, with the reason');
+  const again = ctl.move('a1');
+  answer.resolve({...view({client: 'codex', effective_client: 'codex', clients: both}), restarted: true});
+  assert.equal(await again, true);
+  assert.deepEqual([row.move, row.saved, row.view.client], ['', 'Restarted on Codex.', 'codex']);
+  assert.deepEqual(restarts, [['a1', 'codex'], ['a1', 'codex']]);
+  assert.deepEqual(writes, []);
+});
+
+test('a session that opened after the row was read asks too, and a client that is not connected is not offered', async () => {
+  const ctl = options.controller({agents, read: async id => view({clients: {claude: {ready: true}, codex: {ready: id === 'a1'}}, session_open: id === 'a2'}),
+    write: async () => { throw failure('session_open', 409); }, restart: async () => assert.fail('nothing restarts')});
+  await ctl.load();
+  await ctl.change('a1', 'client', 'codex');
+  assert.equal(ctl.state.rows[0].move, 'codex');
+  await ctl.change('a2', 'client', 'codex');
+  assert.equal(ctl.state.rows[1].move, '');
+  assert.match(ctl.state.rows[1].error, /Codex isn’t connected yet/);
 });
 
 test('a bad value is refused on the page and sends nothing', async () => {
@@ -113,6 +151,7 @@ test('when the routes answer 404 for every agent the section reads as unavailabl
 test('the default routes are the per-agent chat options routes', () => {
   const source = fs.readFileSync(path.join(__dirname, '../js/agent-options.js'), 'utf8');
   assert.match(source, /`\/root\/agents\/\$\{encodeURIComponent\(id\)\}\/chat\/options`/);
+  assert.match(source, /\/chat\/use-other-product`, \{client\}\)/);
   assert.match(source, /api\(base\(id\)\)/); assert.match(source, /post\(base\(id\), change\)/);
 });
 

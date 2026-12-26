@@ -5,6 +5,7 @@
 <link rel="stylesheet" href="../../css/signoffs.css">
 <link rel="stylesheet" href="../../css/attention-review.css">
 <style>body{margin:0;padding:16px;width:640px;background:var(--bg)}</style>
+<body class="agent-workspace-app">
 <div id="toasts"></div>
 <div class="agpad"><div class="tbody"><div class="agfocus agfocus-surface-open" style="height:560px;width:600px;display:flex;flex-direction:column">
   <div class="focus-signoff-queue" id="queue"></div>
@@ -21,8 +22,10 @@
 <script>
 // The few globals other dashboard files provide; every file below is the real one, and only the network is faked (signoff-speed-rig.js).
 const RW_CHAT_ICON = '', T_VIEW_ICON = {signoffs: ''}, workRelatedChips = () => {}, projectPortraitHtml = () => '';
-const remAttempts = new Map(), remVerifiedOwner = async () => 'o1', remSnoozeTime = () => new Date(Date.now() + (window.snoozeFor || 20 * 3600000));
+const remAttempts = new Map(), remVerifiedOwner = async () => 'o1',
+  laterMenu = (button, choose) => choose(new Date(Date.now() + (window.snoozeFor || 20 * 3600000)));
 </script>
+<script src="../../js/feedback.js"></script>
 <script src="../../js/signoffs.js"></script>
 <script src="../../js/attention-queue.js"></script>
 <script src="../../js/signoff-attention.js"></script>

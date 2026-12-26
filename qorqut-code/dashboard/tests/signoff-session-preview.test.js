@@ -91,7 +91,7 @@ browserTest('creation cards render plain fields with full brief and working Appr
     assert.equal(sessionCard.moreCount, 0);
     assert.doesNotMatch(sessionCard.wrapText, /Proposed change|Show all changes|\bNone\b|→/);
     assert.equal(sessionCard.fullText, await page.evaluate(() => testHarness.LONG_BRIEF));
-    assert.deepEqual(sessionCard.buttons, [['Approve', 'approve', true], ['Reject', 'reject', true]]);
+    assert.deepEqual(sessionCard.buttons, [['Later', 'later', true], ['Approve', 'approve', true], ['Reject', 'reject', true]]);
     assert.equal(sessionCard.overflow, false);
 
     if (process.env.CARD_LOOK_SHOT) {
@@ -114,7 +114,7 @@ browserTest('creation cards render plain fields with full brief and working Appr
     assert.equal(schedCard.arrowCount, 0);
     assert.equal(schedCard.moreCount, 0);
     assert.equal(schedCard.fullText, await page.evaluate(() => testHarness.SCHED_BRIEF));
-    assert.deepEqual(schedCard.buttons, [['Approve', 'approve', true], ['Reject', 'reject', true]]);
+    assert.deepEqual(schedCard.buttons, [['Later', 'later', true], ['Approve', 'approve', true], ['Reject', 'reject', true]]);
 
     // Reject button works too.
     await page.click('.sg-row[data-id="schedule"] .sg-detail-footer [data-sg="reject"]');
@@ -143,7 +143,7 @@ browserTest('creation cards render plain fields with full brief and working Appr
     assert.equal(typeCard.fullText, await page.evaluate(() => testHarness.TYPE_INSTRUCTIONS));
     assert.equal(await page.locator('.sg-row[data-id="agentType"] .sg-notice').count(), 0);
     assert.doesNotMatch(await page.locator('.sg-row[data-id="agentType"]').innerText(), /could not be loaded/);
-    assert.deepEqual(typeCard.buttons, [['Approve', 'approve', true], ['Reject', 'reject', true]]);
+    assert.deepEqual(typeCard.buttons, [['Later', 'later', true], ['Approve', 'approve', true], ['Reject', 'reject', true]]);
     assert.equal(typeCard.overflow, false);
     if (process.env.TYPE_CARD_SHOT) {
       await page.locator('.agfocus-surface').screenshot({path: process.env.TYPE_CARD_SHOT});
@@ -154,7 +154,7 @@ browserTest('creation cards render plain fields with full brief and working Appr
     assert.equal(typeEditCard.heading, 'Proposed change');
     assert.deepEqual(typeEditCard.subheadings, ['Agent type: garden-tour-film']);
     assert.ok(typeEditCard.arrowCount > 0, 'agent type edit card shows before -> after arrows');
-    assert.deepEqual(typeEditCard.buttons, [['Approve', 'approve', true], ['Reject', 'reject', true]]);
+    assert.deepEqual(typeEditCard.buttons, [['Later', 'later', true], ['Approve', 'approve', true], ['Reject', 'reject', true]]);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

@@ -1,13 +1,12 @@
 // A small owner-only walkthrough. Navigation is real; the only message the tour ever sends is the hello its last step types for the
 // owner, when the owner presses done. Progress belongs to the installation, not a browser.
 const onboarding = (() => {
-  const chapterTitles = {online: 'get started', workspace: 'your workspace', connect: 'connect your tools'};
   const pane = () => document.querySelector('#agpad');
   // One tour for everyone: Qorqbot runs every agent, and the owner only uses Chat. Ordubashy starts with the first Chat message.
   const allSteps = [
     // The agent list, Walkthrough and Settings live in the menu under the mark at the top left. Steps marked `menu`
     // hold that menu open (globalAgentNavHold) while they point into it.
-    {id: 'assistant', chapter: 'online', title: 'meet ordubashy', menu: true,
+    {id: 'assistant', title: 'meet ordubashy', menu: true,
       body: 'Ordubashy is your lead agent. Give him a goal. He carries the work forward, hands parts to helpers and brings decisions back to you. Qorqbot runs him for you, and you talk to him in Chat.',
       hint: 'This menu opens when you point at the mark at the top left. It lists your agents, Walkthrough and Settings.',
       target: () => agentButton('ordubashy'),
@@ -17,17 +16,14 @@ const onboarding = (() => {
         hint: 'This menu opens when you point at the mark at the top left. It lists your agents, Walkthrough, Terminal and Settings.'},
       // terminals-end
     },
-    {id: 'focus', chapter: 'workspace', view: 'focus', title: 'focus',
+    {id: 'focus', view: 'focus', title: 'focus',
       body: 'The right side is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
       hint: 'Only you see these notes; agents never read them.',
       target: pane},
     // The tour ends where the first conversation starts, so his questions never arrive behind the tour.
-    {id: 'chat', chapter: 'connect', title: 'say hello', hello: true,
+    {id: 'chat', title: 'say hello', hello: true,
       body: 'Type “hi, help me get set up” and press send. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
       hint: 'His replies appear here in Chat. He starts with your first message.',
-      // Neither Claude Code nor Codex is connected: nothing would answer. Settings is where one gets connected.
-      setup: {none: 'Ordubashy needs Claude Code or Codex to answer, and neither is connected yet. Connect one in Settings, then come back and say hello.',
-        chosen: name => `Ordubashy is set to use ${name}, which isn’t connected. Connect it in Settings, or choose the other one under Model/Provider, then say hello.`},
       // A first walkthrough types the hello for the owner, and done sends it.
       typed: '“hi, help me get set up” is typed in below. Press done to send it. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
       target: () => document.querySelector('#global-agent-chat .gchat-composer'),
@@ -49,8 +45,6 @@ const onboarding = (() => {
   let saved = null, writes = Promise.resolve(), observer = null, resize = null, frame = 0, previousFocus = null;
   let targetDescription = null, welcome = false, booted = false, savedInert = false, stepTargetReady = false;
   // Taking a finished walkthrough again (from Settings or the menu) never changes its saved progress.
-  // Set once a step's action opened a list in the workspace (the signoffs step), so the tour closes it when it moves on.
-  let openedList = false;
   let replay = false;
   // The agent the first message goes to when a first walkthrough finishes on the hello step; null when the owner types it.
   let greet = null, unanswered = false;
@@ -74,7 +68,7 @@ const onboarding = (() => {
       watch.observe(document.body, {childList: true, subtree: true});
     });
   }
-  function persist(status, step = onboardingPlan.saveId(steps[index])) {
+  function persist(status, step = steps[index].id) {
     if (replay) return Promise.resolve();
     saved = {status, step};
     writes = writes.catch(() => {}).then(() => post('/root/onboarding', {status, step})).then(coreData)
@@ -144,10 +138,10 @@ const onboarding = (() => {
         .then(() => globalAgentsNavigate(assistant.agent_id, {chat: true}))
         .then(() => sendHello(greet === assistant.agent_id))
         .catch(() => {});
-      toast(unanswered ? 'Walkthrough finished. Connect Claude Code or Codex in Settings, then say hello to Ordubashy in Chat.'
-        : again ? 'Walkthrough finished.' : 'You’re all set. Take the walkthrough again anytime from Settings.');
-    } else {
-      toast(again ? 'Walkthrough closed.' : 'Walkthrough skipped. Take it anytime from Settings.');
+      // Chat itself shows the rest: words are needed only when nothing can answer there yet.
+      if (unanswered) say('Connect Claude Code or Codex under Settings > Agents, then say hello to Ordubashy in Chat.');
+    } else if (!again) {
+      say('Walkthrough skipped. Take it anytime from the menu at the top left.');
     }
   }
   // Sends the typed hello when the owner left it as it is; otherwise only focuses the composer for their own first message.
@@ -166,7 +160,7 @@ const onboarding = (() => {
   function pause() {
     if (welcome || replay) { dispose(); return; }
     persist('in_progress').catch(() => {}); dispose();
-    toast('Walkthrough paused. It picks up here next time.');
+    say('Walkthrough paused. It picks up here next time.');
   }
   function focusables() {
     const selector = 'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]';
@@ -178,7 +172,7 @@ const onboarding = (() => {
   }
   function keydown(event) {
     if (!root || appDialog()) return;
-    // A list opened from the tour (the signoffs step's "open signoffs") closes on Esc first; the tour stays.
+    // The highlighted pane stays live. Something the owner opened in it closes on Esc first; the tour stays.
     if (event.key === 'Escape' && !welcome) {
       const close = document.querySelector('#agpad [data-surface-close]');
       if (visible(close)) {
@@ -244,28 +238,26 @@ const onboarding = (() => {
     }
     Object.assign(card.style, {left: px(clampX(cx)), top: px(clampY(cy))});
   }
-  // First run shows a short welcome; Walkthrough (in the agent menu and in Settings) also lists every chapter. Both work in any
-  // saved state, so a skipped or finished walkthrough can always be taken again.
+  // The card before the first step: a welcome on the first run, a shorter one from Walkthrough in the agent menu. Both work in
+  // any saved state, so a skipped or finished walkthrough can always be taken again.
   function invitation(resume = 0, menu = false) {
-    create(); setWelcome(true); describeTarget(null); card.classList.remove('is-wide');
+    create(); setWelcome(true); describeTarget(null);
     const mascot = findAgent('ordubashy');
-    const intro = resume ? `<p>You stopped at <b>${chapterTitles[steps[resume].chapter]}</b>.</p>`
-      : `<p>Qorqbot runs AI agents for you on this computer. This short tour introduces Ordubashy, shows you around and ends with your first conversation, in ${onboardingPlan.chapters(steps).length} chapters. Skip any of it, or take it again anytime from Settings.</p>`;
+    const intro = resume ? `<p>You stopped at <b>${steps[resume].title}</b>, ${resume + 1} of ${steps.length}.</p>`
+      : menu ? `<p>${steps.length} short cards: meet Ordubashy, see Focus, say hello.</p>`
+      : `<p>Qorqbot runs AI agents for you on this computer. ${steps.length} short cards introduce Ordubashy, show you around and end with your first conversation. You can skip them, or take them again anytime.</p>`;
     const promise = `<p class="onboarding-private"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12.2l2.2 2.2 4.3-4.6"/></svg><span><b>Private by design.</b> Your work stays on this computer. Qorqbot only knows your email and that it is in use.</span></p>`;
-    const list = menu ? `<div class="onboarding-chapters" aria-label="chapters">${onboardingPlan.chapters(steps).map((c, i) =>
-      `<button type="button" class="onboarding-chapter-pick" data-tour-chapter-pick="${c.start}"><span>${String(i + 1).padStart(2, '0')}</span>${chapterTitles[c.id]}</button>`).join('')}</div>` : '';
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close walkthrough">×</button>
       <div class="onboarding-mark" aria-hidden="true">${mascot ? agentGlyph(mascot, 48) : ""}</div>
       <h2 id="onboarding-title">${menu ? 'walkthrough' : 'welcome to qorqbot'}</h2>
       <p class="onboarding-notice" data-tour-notice role="status"></p>
-      ${menu && !resume ? '<p>Take the whole tour, or jump to one chapter.</p>' : intro}${menu ? '' : promise}${list}
-      <div class="onboarding-welcome-actions"><button type="button" class="ghost" data-tour-skip>${menu ? 'close' : 'skip'}</button>${resume ? '<button type="button" class="ghost" data-tour-restart>start over</button>' : ''}<button type="button" data-tour-start>${resume ? 'continue' : menu ? 'start' : 'next'}</button></div>`;
+      ${intro}${menu ? '' : promise}
+      <div class="onboarding-welcome-actions"><button type="button" data-tour-skip>${menu ? 'close' : 'skip'}</button>${resume ? '<button type="button" class="btn-line" data-tour-restart>start over</button>' : ''}<button type="button" class="btn-main" data-tour-start>${resume ? 'continue' : menu ? 'start' : 'next'}</button></div>`;
     // Closing the menu leaves saved progress as it was; only the first-run welcome records a skip.
     const close = () => menu ? dispose() : exit();
     card.querySelector('.onboarding-close').onclick = close; card.querySelector('[data-tour-skip]').onclick = close;
     card.querySelector('[data-tour-start]').onclick = () => showStep(resume);
     card.querySelector('[data-tour-restart]')?.addEventListener('click', () => showStep(0));
-    card.querySelectorAll('[data-tour-chapter-pick]').forEach(button => button.onclick = () => showStep(Number(button.dataset.tourChapterPick)));
     position(); card.querySelector('[data-tour-start]').focus({preventScroll: true});
   }
   // terminals-begin
@@ -287,24 +279,12 @@ const onboarding = (() => {
   }
   // terminals-end
   async function prepareStep(step, token) {
-    if (step.tab === 'settings') {
-      if (state.scope !== 'global' || state.globalTab !== 'settings' || !document.querySelector('.settingspane')) await selectGlobal('settings');
-      if (!isCurrent(token)) return;
-      // Settings shows one section at a time; the browser step lives in Connections.
-      if (typeof settingsShowSection === 'function') settingsShowSection('connections');
-      await waitFor(() => visible(step.target()) && step.target(), 10000);
-      // Instant, so the spotlight is placed on where the area ends up rather than mid-scroll.
-      if (isCurrent(token)) step.target().scrollIntoView({block: 'center', behavior: 'auto'});
-      return;
-    }
-    // A standalone step dims the whole screen. Every other step opens its agent view first, because its target (Chat's
-    // composer, for example) may not exist until then.
-    if (step.standalone) return;
+    // Every step opens its agent view first, because its target (Chat's composer, for example) may not exist until then.
     if (state.scope !== 'global' || state.globalTab !== 'agents' || !document.querySelector('.global-agents')) await selectGlobal('agents');
     if (!isCurrent(token)) return;
     await waitFor(() => document.querySelector('.global-agents')?.openAgent);
     if (!isCurrent(token)) return;
-    const assistant = findAgent(step.agent || 'ordubashy');
+    const assistant = findAgent('ordubashy');
     if (!assistant) throw new Error('This agent isn’t available yet. You can continue or skip.');
     // Select only; this never starts anything.
     const opened = await globalAgentsNavigate(assistant.agent_id, step.view ? {view: step.view} : {});
@@ -329,9 +309,8 @@ const onboarding = (() => {
       const hint = card.querySelector('.onboarding-hint');
       if (ready.state !== 'ready') {
         unanswered = true;
-        // What is missing, said for the clients as they are now (the step's own text is the fallback).
-        card.querySelector('#onboarding-description').textContent = onboardingPlan.helloMissing(clients, ready)
-          || (ready.state === 'chosen' ? step.setup.chosen(agentClients.NAMES[ready.client]) : step.setup.none);
+        // What is missing, said for the clients as they are now.
+        card.querySelector('#onboarding-description').textContent = onboardingPlan.helloMissing(clients, ready);
         if (hint) hint.remove();
         const open = card.querySelector('[data-tour-settings]'); if (open) open.hidden = false;
         return;
@@ -346,7 +325,7 @@ const onboarding = (() => {
       }
     }
   }
-  // Leaves the tour for Settings, Model/Provider, where Claude Code and Codex get connected. Progress stays on this step, as with Esc. The tour
+  // Leaves the tour for Settings > Agents, where Claude Code and Codex get connected. Progress stays on this step, as with Esc. The tour
   // steps aside completely (nothing of it stays on the screen to block a click) and comes back to this same step when the owner
   // leaves Settings or a client becomes ready, whichever is first.
   let comeBack = 0;
@@ -355,8 +334,8 @@ const onboarding = (() => {
     if (!replay) persist('in_progress').catch(() => {});
     const last = steps.length - 1;
     dispose();
-    toast('Connect Claude Code or Codex here. The walkthrough comes back to this step when you are done.');
     try { await selectGlobal('settings'); if (typeof settingsShowSection === 'function') settingsShowSection('agents'); } catch (_) { /* Settings opens from the menu too. */ }
+    say('Connect Claude Code or Codex here. The walkthrough comes back when one is ready.', {at: document.querySelector('.settingspane')});
     stopWatching();
     comeBack = setInterval(async () => {
       if (root) { stopWatching(); return; }                              // the tour is on screen again some other way
@@ -380,42 +359,27 @@ const onboarding = (() => {
       await card.animate([{opacity: 1}, {opacity: 0}], {duration: 120, easing: 'ease-out'}).finished.catch(() => {});
       if (!isCurrent(token)) return;
     }
-    if (openedList) { const close = document.querySelector('#agpad [data-surface-close]'); if (visible(close)) close.click(); openedList = false; }
     index = Math.max(0, Math.min(next, steps.length-1)); const step = steps[index]; greet = null; unanswered = false;
     if (!step.menu) holdMenu(false);
     card.style.opacity = '0';
-    stepTargetReady = false; setWelcome(false); describeTarget(null); card.classList.toggle('is-wide', !!step.wide);
+    stepTargetReady = false; setWelcome(false); describeTarget(null);
     persist('in_progress').catch(() => {});
-    const chapter = onboardingPlan.chapterAt(steps, index), following = onboardingPlan.nextChapter(steps, index);
-    card.innerHTML = `<div class="onboarding-step-head"><span class="onboarding-chapter">${chapterTitles[chapter.id]}</span><span class="onboarding-count">${String(chapter.number).padStart(2,'0')} <span>/ ${String(chapter.total).padStart(2,'0')}</span></span></div>
-      <div class="onboarding-progress" aria-label="chapter ${chapter.number} of ${chapter.total}, step ${chapter.step} of ${chapter.count}">${steps.slice(chapter.start, chapter.end + 1).map((_,i)=>`<i class="${chapter.start+i<=index?'done':''}"></i>`).join('')}</div>
-      <h2 id="onboarding-title">${step.title}</h2><p id="onboarding-description">${step.body}</p>${step.instructions ? `<ol class="onboarding-instructions">${step.instructions.map(text => `<li>${text}</li>`).join('')}</ol>` : ''}${step.hint ? `<p class="onboarding-hint">${step.hint}</p>` : ''}
-      ${step.example?`<div class="onboarding-example" aria-label="Example signoff"><span class="onboarding-example-tag">Example</span><p class="onboarding-example-from">${esc(step.example.agent)} asks</p><p class="onboarding-example-title">${esc(step.example.title)}</p><p class="onboarding-example-detail">${esc(step.example.detail)}</p><div class="onboarding-example-actions"><span>Approve</span><span>Decline</span></div></div>`:''}
-      ${step.action?`<button type="button" class="onboarding-action" data-tour-action disabled>${step.action}<span aria-hidden="true">↗</span></button>`:''}
-      ${step.hello?'<button type="button" class="onboarding-action" data-tour-settings hidden>open Settings &gt; Model/Provider<span aria-hidden="true">→</span></button>':''}
+    const place = `${index + 1} of ${steps.length}`;
+    card.innerHTML = `<div class="onboarding-count">${place}</div>
+      <div class="onboarding-progress" role="img" aria-label="Card ${place}">${steps.map((_, i) => `<i class="${i <= index ? 'done' : ''}"></i>`).join('')}</div>
+      <h2 id="onboarding-title">${step.title}</h2><p id="onboarding-description">${step.body}</p><p class="onboarding-hint">${step.hint}</p>
+      ${step.hello ? '<button type="button" class="btn-line onboarding-action" data-tour-settings hidden>open Settings &gt; Agents<span aria-hidden="true">→</span></button>' : ''}
       <p class="onboarding-notice" data-tour-notice role="status">Opening this part of your workspace…</p>
-      <div class="onboarding-footer"><div><button type="button" class="ghost onboarding-skip" data-tour-skip>skip</button>${following >= 0 ? '<button type="button" class="ghost onboarding-skip" data-tour-chapter>skip chapter</button>' : ''}</div><div><button type="button" class="ghost" data-tour-back ${index?'':'disabled'}>back</button><button type="button" data-tour-next disabled>${index===steps.length-1?'done':'next'}</button></div></div>`;
+      <div class="onboarding-footer"><button type="button" class="onboarding-skip" data-tour-skip>skip</button><div>${index ? '<button type="button" class="btn-line" data-tour-back>back</button>' : ''}<button type="button" class="btn-main" data-tour-next disabled>${index === steps.length - 1 ? 'done' : 'next'}</button></div></div>`;
     card.querySelector('[data-tour-skip]').onclick = () => exit();
-    card.querySelector('[data-tour-back]').onclick = () => showStep(index-1);
-    const skipChapter = card.querySelector('[data-tour-chapter]'); if (skipChapter) skipChapter.onclick = () => showStep(following);
+    card.querySelector('[data-tour-back]')?.addEventListener('click', () => showStep(index-1));
     card.querySelector('[data-tour-next]').onclick = () => index===steps.length-1 ? exit('completed') : showStep(index+1);
     card.querySelector('[data-tour-settings]')?.addEventListener('click', openSettings);
-    card.querySelector('[data-tour-action]')?.addEventListener('click', async event => {
-      const button = event.currentTarget; button.disabled = true;
-      try {
-        const result = await step.run();
-        openedList = true;
-        if (!isCurrent(token)) return;
-        notice(result || 'Opened. Continue when you’re ready.');
-      } catch (_) { if (isCurrent(token)) notice('This view couldn’t open. You can continue or try again.'); }
-      finally { if (isCurrent(token)) { button.disabled = false; schedule(); } }
-    });
     try { await prepareStep(step, token); if (isCurrent(token)) { stepTargetReady = true; notice(''); } }
     catch (error) { if (isCurrent(token)) notice(error.message || 'This area is unavailable. You can still continue.'); }
     finally {
       if (isCurrent(token)) {
         busy = false; card.querySelector('[data-tour-next]').disabled = false;
-        const action = card.querySelector('[data-tour-action]'); if (action) action.disabled = !stepTargetReady;
         position(); card.style.opacity = '1';
         if (motion) card.animate([{opacity: 0, transform: 'translateY(5px)'}, {opacity: 1, transform: 'translateY(0)'}], {duration: 260, easing: 'ease-out'});
         (card.querySelector('[data-tour-settings]:not([hidden])') || card.querySelector('[data-tour-next]')).focus({preventScroll: true});
@@ -435,7 +399,7 @@ const onboarding = (() => {
     if (!chip) return;
     hint = 'shown';
     post('/root/onboarding', {signoff_hint: 'shown'}).catch(() => {});
-    create(); setWelcome(false); stepTargetReady = false; card.classList.remove('is-wide');
+    create(); setWelcome(false); stepTargetReady = false;
     hintKey = chip.dataset.signoffGroup ? `.focus-signoff-chip[data-signoff-group="${CSS.escape(chip.dataset.signoffGroup)}"]`
       : `.focus-signoff-chip[data-signoff-key="${CSS.escape(chip.dataset.signoffKey)}"]`;
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
@@ -455,14 +419,14 @@ const onboarding = (() => {
         if (!['new','in_progress'].includes(saved.status) || root) { signoffHint(); return; }
         await waitFor(() => document.querySelector('.global-agents,.settingspane'));
         if (root || _modal) return;
-        if (!root && !_modal) invitation(onboardingPlan.resumeIndex(steps, saved));
+        invitation(onboardingPlan.resumeIndex(steps, saved));
       } catch (_) { /* A walkthrough never blocks loading the app. Settings can retry. */ }
     },
-    async start(chapter = null) {
+    // "Take the walkthrough again" in Settings: straight to the first card.
+    async start() {
       if (agentWorkspaceEmbedded()) return;
       if (root) dispose();
-      const first = chapter ? Math.max(0, steps.findIndex(step => step.chapter === chapter)) : 0;
-      index = first; create(); await showStep(first);
+      index = 0; create(); await showStep(0);
     },
     // Walkthrough in the agent menu and the desktop app's Help menu. Offers to continue an unfinished walkthrough.
     async open() {
@@ -471,6 +435,5 @@ const onboarding = (() => {
       if (root) dispose();
       invitation(onboardingPlan.resumeIndex(steps, saved), true);
     },
-    chapters: () => onboardingPlan.chapters(steps).map(c => ({id: c.id, title: chapterTitles[c.id]})),
   };
 })();

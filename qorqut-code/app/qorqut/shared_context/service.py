@@ -112,7 +112,7 @@ class ManagedCodexRunner(AppServerRunner):
 def compose_context(application, paths, settings: ContextSettings | None = None) -> integration.ContextComposition:
     """The Context composition of one instance, bound to the host's locations, eligible roles and coordinator lookup.
 
-    Without an explicit runner or ``--context-config``, filing follows the owner's choice in Settings > Model/Provider
+    Without an explicit runner or ``--context-config``, filing follows the owner's choice in Settings > Agents
     (``filing_client``): Automatic by default, which files with the client Ordubashy uses, chosen again at every attempt. An
     explicit configuration is the operator's and is kept exactly: one naming the claude executable keeps the library's own
     Claude runner (the app-server runner would start claude with Codex arguments), any other runs Codex."""

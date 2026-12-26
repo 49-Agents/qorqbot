@@ -3,8 +3,8 @@
 const AGFOCUS_POLL_MS = 60000;
 function agfocusPath(p) { return `/me/agents/${encodeURIComponent(p.agentId)}/focus`; }
 function agfocusText(el, value) { if (el && el.textContent !== value) el.textContent = value; }
-// The notes area is the Journal's pages (js/focus-journal.js); without it, the older single text (js/focus-text.js).
-const agfocusTextHost=()=>typeof focusJournal!=='undefined'?focusJournal:typeof focusText!=='undefined'?focusText:null;
+// The notes area is the Journal's pages (js/focus-journal.js).
+const agfocusNotes=()=>typeof focusJournal!=='undefined'?focusJournal:null;
 
 function agfocusQueueMount(p,queue) {
   // An agent with Focus gets launchers and the attention queue in one row; other agents keep their views and queue.
@@ -23,12 +23,12 @@ function agfocusQueueMount(p,queue) {
 
 function agfocusMount(p) {
   const body = $('#agpad-body', p.el);
-  body.innerHTML = `<div class="agfocus"><p class="agfocus-error" role="alert" hidden></p><section class="attention-queue" aria-label="New attention"></section><section class="agfocus-surface" aria-label="Browser, Desktop or Calendar" hidden><div class="agfocus-surface-bar"><button type="button" class="quiet agfocus-close" data-surface-close aria-label="Close"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span>Close</span></button><span class="agfocus-surface-title"></span></div><div class="agfocus-surface-body"></div></section><div class="agfocus-layout"><div class="agfocus-notes"></div><aside class="agfocus-dock" aria-label="Selected record" hidden><div class="agfocus-dock-content"></div></aside></div></div>`;
+  body.innerHTML = `<div class="agfocus"><p class="agfocus-error" role="alert" hidden></p><section class="attention-queue" aria-label="New attention"></section><section class="agfocus-surface" aria-label="Browser, Desktop or Calendar" hidden><div class="agfocus-surface-bar"><button type="button" class="agfocus-close" data-surface-close aria-label="Close"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span>Close</span></button><span class="agfocus-surface-title"></span></div><div class="agfocus-surface-body"></div></section><div class="agfocus-layout"><div class="agfocus-notes"></div><aside class="agfocus-dock" aria-label="Selected record" hidden><div class="agfocus-dock-content"></div></aside></div></div>`;
   const board = $('.agfocus', body);
   p.focusMount = board;
   const disposeQueue=agfocusQueueMount(p,board.querySelector('.attention-queue'));
   // Records open in the shared record workspace. Its header owns Back, the type and
-  // Chat icon tabs and the pill Close; an open record fills the area below the control rows.
+  // Chat icon tabs and Close; an open record fills the area below the control rows.
   p.focusWorkspacePaired=false;
   p.focusWorkspace=recordWorkspaceMount($('.agfocus-dock-content',board),agfocusWorkspaceOptions(p));
   const pairedUnavailable=source=>p.focusWorkspace?.invalidate?.(source) ?? false;
@@ -37,7 +37,7 @@ function agfocusMount(p) {
   window.agentWorkspacePairedUnavailable=pairedUnavailable;
   window.agentWorkspacePairedReference=pairedReference;
   window.agentWorkspacePairedClose=pairedClose;
-  const disposeText=agfocusTextHost()?.mount(p,board) || (()=>{});
+  const disposeNotes=agfocusNotes()?.mount(p,board) || (()=>{});
   $('[data-surface-close]',board).onclick=()=>agpadSurfaceClose(p);
   // Escape closes an open expansion or record.
   const escape=event=>{
@@ -50,7 +50,7 @@ function agfocusMount(p) {
   p.workspaceDispose=()=>{
     disposeQueue();
     document.removeEventListener('keydown',escape);
-    disposeText();
+    disposeNotes();
     p.focusWorkspace?.dispose();p.focusWorkspace=null;
     if(window.agentWorkspacePairedUnavailable===pairedUnavailable)delete window.agentWorkspacePairedUnavailable;
     if(window.agentWorkspacePairedReference===pairedReference)delete window.agentWorkspacePairedReference;
@@ -71,7 +71,7 @@ function agfocusRefresh(p) {
   if (!agpadActive(p) || !p.focusMount?.isConnected) return;
   p.nextFocus = Date.now() + AGFOCUS_POLL_MS;
   p.focusWorkspace?.refresh?.();
-  void agfocusTextHost()?.load(p);
+  void agfocusNotes()?.load(p);
   agfocusPaint(p);
 }
 
@@ -81,12 +81,11 @@ function agfocusPaint(p) {
   tab?.classList.toggle('agfocus-attention', p.focus?.browser?.state === 'pending');
   if (tab) tab.removeAttribute('title');
   agfocusDesktopTab(p);
-  if (p.view !== 'focus' || p.focusDetail) return;
+  if (p.view !== 'focus') return;
   const host = $('.agfocus', p.el);
   if (!host) return;
   const error = $('.agfocus-error', host);
   agfocusText(error, p.focusError || ''); error.hidden = !p.focusError;
-  agfocusTextHost()?.paint(p);
 }
 
 // The Chat area beside this pane can show a thread: the parent's when Focus runs in a frame, or this page's.
@@ -110,7 +109,7 @@ async function agfocusWorkspaceMode(p,paired) {
   return true;
 }
 // A selected record fills the board below the persistent control row. The record's own header holds
-// its pill Close, title and tabs; the agent Chat beside the pane keeps its state and stays usable.
+// its title, tabs and Close; the agent Chat beside the pane keeps its state and stays usable.
 function agfocusShowDock(p) {
   const board=p.focusMount;if(!board?.isConnected)return null;
   if(!p.focusWorkspace?.alive?.())p.focusWorkspace=recordWorkspaceMount($('.agfocus-dock-content',board),agfocusWorkspaceOptions(p));
@@ -133,7 +132,7 @@ function agfocusClearSelection(p) {
 function agfocusWorkspaceOptions(p) {
   return {entry:'focus',
     paired:!!p.focusWorkspacePaired && p.workspaceRole === 'ordubashy',
-    closeFirst:true, independentChat:true,
+    independentChat:true,
     onPairedSource:(record,parentTable)=>agfocusPairedSource(record,parentTable),
     visible:()=>agpadActive(p) && p.view==='focus' && p.focusMount && !p.focusMount.hidden,
     onClose:()=>agfocusClearSelection(p),
@@ -162,7 +161,7 @@ async function agfocusOpenRecord(p,ref) {
     project_slug:ref.project_slug,project_name:ref.project_name,label:ref.label,state:ref.state,resource_type:ref.resource_type,
     task_type:ref.task_type,revision:ref.revision}}, {can_thread:ref.can_thread});
   if(!target)return false;
-  if(target.scopeMissing){toast('This project is unavailable.');return false;}
+  if(target.scopeMissing){say('This project is not available to you.',{at:document.querySelector('.agpad'),error:true});return false;}
   const suppliedParent=ref.parent_table || ref.crm_parent || null;
   const parentTable=target.source.type==='task' && suppliedParent?.type==='table' && suppliedParent.id
     ? {type:'table',id:suppliedParent.id,project_id:suppliedParent.project_id ?? null,label:suppliedParent.label || suppliedParent.title || 'CRM'} : null;
@@ -171,8 +170,6 @@ async function agfocusOpenRecord(p,ref) {
   if(!p.focusWorkspace?.alive?.())return false;
   return p.focusWorkspace.navigate(target,{parentTable});
 }
-
-function agfocusActive(p) { return !!p && agpadActive(p) && p.view==='focus'; }
 
 // A one-time canonical Task link (/?open_task=...[&scope=global|project_id=<uuid>]#/global/agents). It validates the whole
 // route before any read, consumes it, reads the authorized Task and opens it in the shared record workspace. A link with the
@@ -216,6 +213,12 @@ async function agfocusOpenTaskLink(p,url) {
 async function agfocusOpenLinkedItem(p) {
   const url=new URL(location.href);
   if(typeof openTaskRoute==='function' && url.searchParams.has('open_task'))return agfocusOpenTaskLink(p,url);
+  // "Open in Qorqbot" on the table page (js/tables-view.js): /?table_id=<uuid>[&project_id=<uuid>]#/global/agents. No project is Global.
+  if(url.searchParams.has('table_id')) {
+    const route=tableViewRoute(url.search);url.search='';history.replaceState(null,'',url);
+    if(!route){p.focusError=p.focusLinkError='This table link is not valid.';agfocusPaint(p);return;}
+    return agfocusOpenRecord(p,{type:'table',id:route.tableId,project_id:route.projectId ?? null,resource_type:'data_tables'});
+  }
   // Links to retired Focus cards have nothing left to open.
   if(url.searchParams.has('focus_item')){url.searchParams.delete('focus_item');history.replaceState(null,'',url);}
 }
@@ -382,7 +385,7 @@ async function agfocusDesktop(p, reconnect = false, ctx = null) {
   const surface = surfaces.desktop;
   const desktop = surface && agfocusDesktopURL(surface.url);
   if (!desktop) {
-    body.innerHTML = '<section class="agfocus-desktop-view">' + agfocusDesktopBar(p, ctx) + '<p class="muted" role="status">Desktop is not configured. Set DESKTOP_CONTROL_URL in Global Settings or add Ordubashy’s desktop binding.</p></section>';
+    body.innerHTML = '<section class="agfocus-desktop-view">' + agfocusDesktopBar(p, ctx) + '<p class="muted" role="status">No desktop is set up. Add its address as DESKTOP_CONTROL_URL in Settings, under Environment.</p></section>';
     const retry = $('[data-desktop-retry]', body);
     if (retry) retry.onclick = () => agfocusDesktop(p, true, ctx);
     agbrowserWireMode(p, body);

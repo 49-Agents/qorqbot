@@ -79,7 +79,7 @@ browserTest('a card opened without the queue shows the new state of a Signoff de
   const {page,errors,close}=await open(two);
   try {
     await page.waitForSelector(STACK);
-    await page.evaluate(()=>sgFocusOpen('Signoffs',{workspace:()=> 'scope:global',global:true,execution:true,item:()=>({id:'s1',projectId:null})}));
+    await page.evaluate(()=>sgFocusOpen('Signoffs',{workspace:()=> 'scope:global',global:true,item:()=>({id:'s1',projectId:null})}));
     await page.waitForSelector(APPROVE);
     await page.evaluate(()=>{rig.signoffs.s1={...rig.signoffs.s1,state:'rejected',status_revision:2,actionable:false,decision:{kind:'reject',by:'o1',at:new Date().toISOString(),feedback:'No'}};storeNotify('signoffs',null);});
     await page.waitForFunction(()=>!document.querySelector('.sg-detail-footer [data-sg="approve"]'));

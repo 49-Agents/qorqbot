@@ -232,16 +232,20 @@ currently deliverable items. The same owner/scope checks apply to every read.
 that delivery, idempotently. `POST /api/me/attention/signoffs/<id>/snooze` takes an
 absolute timezone-aware `until` in the next 30 days. Retrying the same future
 value is safe. Snooze defers delivery, not resolution or red indicators, and keeps
-the item out of the Signoff queue in Focus until its time. The UI provides a
-four-hour snooze shortcut on the pop-up, and an **Ask tomorrow** button on question
-cards that snoozes until 9:00 the next day on the viewer's clock; the card stays
-`pending` and no agent is told. An item is delivered again when its snooze ends. Normal hourly repetition is automatic and requires no snooze action.
+the item out of the Signoff queue in Focus until its time. Every waiting card has a
+**Later** button with In 1 hour, Tomorrow 9:00, Next week and Pick a time, in the
+installation's time zone; the card stays `pending` and no agent is told. A card nobody
+set a notification for can be put off too, and nothing is sent when it returns. An item
+whose notification is on is delivered again when its snooze ends. Normal hourly repetition is automatic and requires no snooze action.
 
-The dashboard polls attention every 15 seconds and on window focus. Bell toasts
-appear bottom-right across workspaces, never navigate automatically, and provide
-explicit navigation, dismiss and snooze controls. Ordinary summaries contain
-clickable project rows. One toast is displayed at a time, the newest delivery. Project badges and the pane's urgent section
-include pending urgent/blocking items even when snoozed or notification is off.
+The dashboard polls attention every 15 seconds and on window focus. What waits is on
+the strip in Focus: each item says its name while the row has room and is an icon when
+it is full. No pop-up card announces a Signoff. An answer the server refuses says why
+where it was given: under its row in a list, or on its card, which opens again (an owner
+who is typing somewhere else by then gets one line with **Open** instead). A rejection
+that needs a reason puts the cursor in the reason box. On a touch screen one tap on a row
+decides only Approve, Acknowledge and Done; a question with real choices opens its card.
+Project badges include pending urgent/blocking items even when snoozed or notification is off.
 The configured [Telegram bridge](TELEGRAM-OWNER-BRIDGE.md) can also deliver Signoff
 notifications, and only while Telegram is set up: its posts come from the bridge, which runs only while Telegram is ready and
 switched on for an agent: a card for each item with its notification on, and one message for the daily summary. So an
@@ -257,5 +261,5 @@ change adopts no agent pin. Existing roles remain usable with explicit overrides
 Offline tests cover input/decision integrity, response races, scope,
 owner/task counts, reminders, snooze, summary timing, and HTTP/MCP. Dashboard
 browser tests exercise notes, fixed choice geometry, keyboard interaction,
-response history, badges, cross-project navigation and toast actions with
+response history, badges and cross-project navigation with
 synthetic data. No test uses production projects or provider credentials.

@@ -1,49 +1,44 @@
-// Personal task drawer aggregates the current human's project tasks.
-// state.tasks holds every Task of the selected project for its Tasks page. Every personal row
-// and mutation carries its owning project; IDs alone are not globally unique.
-// Completion holds the row briefly, and keeps its project even during navigation.
+// Task rows, state controls, the Task page of an open record, and the create forms.
+// state.tasks holds the selected project's Tasks for its Tasks page; state.myTasks the current human's Tasks of every project.
+// Every row and write carries its own project: a Task id alone does not say where it lives.
 
 // The five fixed Task states; the engine owns them and they are not configurable.
 const T_ORDER = ["open", "working", "waiting", "done"];        // the left-click cycle
 const T_CLOSED = ["done", "cancelled"];
 const T_STATES = ["open", "working", "blocked", "needs_input", "waiting", "done", "cancelled"];   // the detail's status picker
 const T_LABEL = { open: "Open", working: "Working", blocked: "Blocked", needs_input: "Needs your input", waiting: "Waiting", done: "Done", cancelled: "Cancelled" };
-const T_DONE_HOLD = 550;
 const T_DAY = 86400000;
 
 const SVG_TPLUS = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg>`;
 const SVG_TINBOX = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>`;
 
-const tShort = o => String(o || "").replace(/^(agent|human|system):/, "") || "unassigned";
-const tAssignees = t => t.owners || [];
-
+// Who a Task is assigned to, by id, and the same people as {id, kind, name}. `assignees` names them; someone it does not name
+// keeps their place without a name. Null means this copy of the Task does not say who it is assigned to.
+const tAssigneeIds = t => t.assignee_ids || [];
+function tPeople(task) {
+  if (!Array.isArray(task?.assignee_ids)) return null;
+  const named = new Map((task.assignees || []).map(person => [person.id, person]));
+  return task.assignee_ids.map(id => ({id, kind: named.get(id)?.kind || '', name: named.get(id)?.name || ''}));
+}
+// The same people as `kind:name`, how an agent's own pane and the project list compare them.
+const tAssignees = t => t.assignees?.map(person => `${person.kind}:${person.name}`) || t.owners || [];
 const tDay = s => { const [y, m, d] = String(s).slice(0, 10).split("-").map(Number); return new Date(y, (m || 1) - 1, d || 1).getTime(); };
 const tToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const tDays = due => Math.round((tDay(due) - tToday()) / T_DAY);
 const tClosed = t => T_CLOSED.indexOf(t.status) >= 0;
-// a closed row sinks to the bottom of its section, except while its completion is still being held in place
-const tSunk = t => tClosed(t) && !tCompleting.has(tKey(t)) && !taskStateSnapshot(tSlug(t), t.id).pending;
+// a closed row sinks to the bottom of its section, except while its new state is still being saved
+const tSunk = t => tClosed(t) && !taskStateSnapshot(tSlug(t), t.id).pending;
 const tNext = s => { const i = T_ORDER.indexOf(s); return i < 0 ? "open" : T_ORDER[(i + 1) % T_ORDER.length]; };
 
-let tSearch = "";
-let tSnoozeFilter = 'active';
-let tAdding = null;                 // key of the open inline add row
-let tPainting = false;              // rows are being replaced: a blur fired by that detachment is not a commit
-let tPaintSig = null;               // signature of what's currently on screen; a background refresh that still
-                                     // matches it skips the rebuild entirely (no flicker, no lost hover/tooltip)
-const tCompleting = new Set();      // ids shown done but still in place
-const tDoneT = new Map();           // presentation-only completion hold; saves start immediately
 let tGen = 0;                       // bumped when a write starts; a refresh that began before it is stale when it lands
-let tLastProject = null, tSoonT = null, tInside = false, tSearchT = null;
+let tSoonT = null;
 state.tasks = [];
-state.tasksProject = null; state.tasksError = null;   // which project state.tasks belongs to, or failed to load
+state.tasksProject = null;   // which project state.tasks belongs to
 state.myTasks = [];
-let tPersonalLoaded = false, tPersonalError = null, tFetch = 0;
+let tPersonalLoaded = false, tFetch = 0;
 let tPrincipal = null;              // principal_id of the last applied /me/tasks response; personal membership is only patched when known
 
-// ---------------------------------------------------------------- view (tabs)
-const T_VIEWS = ["tasks", "notes", "globalNotes", "projectNotes", "signoffs", "uploads", "routines"];
-const T_GLOBAL_VIEWS = ["notes", "tasks", "signoffs", "uploads", "routines"];
+// ---------------------------------------------------------------- view names and icons
 const T_VIEW_LABEL = { status: "Agent status", tasks: "Tasks", globalTasks: "Global tasks", notes: "Notes", globalNotes: "Global Notes", projectNotes: "Project notes", signoffs: "Signoffs", uploads: "Uploads", routines: "Routines", charts: "Charts", costs: "Costs", tables: "Tables", inbox: "Agent inbox", focus: "Focus", calendar: "Calendar", browser: "Browser", desktop: "Desktop", memory: "Working memory" };
 const T_VIEW_ICON = {
   workflow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12h-8M21 6H8M21 18h-8M3 6v4a2 2 0 0 0 2 2h3M3 10v6a2 2 0 0 0 2 2h3"/></svg>',
@@ -61,7 +56,6 @@ const T_VIEW_ICON = {
   routines: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
   charts: NAV_PROGRESS_ICON,
   costs: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${AICONS.calculator}</svg>`,
-  tables: typeof aicon === 'function' ? aicon('database', 'currentColor', 20) : '',
   uploads: ICO_UPLOAD,  // defined in core.js: the same glyph leads every upload button
   activity: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path></svg>`,
 };
@@ -69,39 +63,25 @@ const T_VIEW_ICON = {
 T_VIEW_ICON.actions = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 2.8 5 13.4h6.2l-.8 7.8 8.6-11h-6.2l.4-7.4Z"/></svg>`;
 T_VIEW_ICON.globalNotes = T_VIEW_ICON.projectNotes = T_VIEW_ICON.notes;
 const embeddedTaskPane = typeof embeddedAgentPane !== 'undefined' && embeddedAgentPane;
-let tView = embeddedTaskPane ? 'tasks' : globalThis.ovInitialView?.() || ls("tview") || "tasks";
+globalThis.ovInitialView?.();
+// The framed Journal sets this to 'notes' (js/agent-workspace.js); js/notes.js reads it.
+let tView = 'tasks';
 T_VIEW_ICON.globalTasks = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h7M12 3c-4 5-4 13 0 18M12 3c2 3 3 5 3 7m-4 5 3 3 7-8"/></svg>`;
-if (tView === "journal") tView = "notes";
-if (T_VIEWS.indexOf(tView) < 0) tView = "tasks";
 
-
-// notes view state (ntSel/ntNotes/ntSearch/...) lives in js/notes.js the same way.
-// uploads view state (upForm/upDone/...) lives in js/uploads.js; it has no editor, so nothing to flush.
-
-const tPanelOpen = () => { const w = $("#taskswrap"); return !!w && w.classList.contains("open"); };
 const tProject = t => t.project || (t.project_id && (state.projects || []).find(b => b.id === t.project_id || b.project_id === t.project_id)) || tProjectBySlug();
 const tSlug = t => tProject(t).slug;
 const tKey = t => JSON.stringify([t.project_id || tProject(t).id || tSlug(t), t.id]);
 const taskById = (id, project = state.project) => typeof id === 'object' ? id : [...(state.myTasks || []), ...(state.tasks || [])].find(t => tKey(t) === id || t.id === id && tSlug(t) === project);
-const tPersonalRows = () => (state.myTasks || []).filter(t => state.scope === 'global' || tSlug(t) === state.project);
 const tProjectBySlug = (project = state.project) => (state.projects || []).find(x => x.slug === project) || {};
-// the project owner as a task names them: `human:<the project's owner>`, `human:dashboard` when it carries none
-const tHuman = () => "human:" + (tProjectBySlug().owner || "dashboard");
-
 // A repaint replaces every row, so it must not fire while a dropdown is open: it would lose its anchor.
 function tEditingNow() { return !!document.querySelector(".menu"); }
-
-// Kept for old callers while their destinations are retired; never recreate a drawer.
-function openTasks() { return false; }
 
 // ---------------------------------------------------------------- data
 function refreshTasksSoon() { clearTimeout(tSoonT); tSoonT = setTimeout(refreshTasks, 500); }
 
-
-
 let tRefreshPending = null;
-// An embedded pane reads tasks only for its open drawer or its project Tasks section.
-const tReadsNeeded = () => !embeddedTaskPane || tPanelOpen() || !!document.querySelector('[data-project-task-page]');
+// An embedded pane reads tasks only for its project Tasks section.
+const tReadsNeeded = () => !embeddedTaskPane || !!document.querySelector('[data-project-task-page]');
 function refreshTasks() {
   if (!tReadsNeeded()) return Promise.resolve();
   const localNeeded = state.scope !== 'global' && !!state.project;
@@ -115,28 +95,15 @@ function refreshTasks() {
 async function tLoadTasks(localNeeded) {
   const gen = tGen, project = state.project, request = ++tFetch;
   const current = () => gen === tGen && request === tFetch;
-  const profilesBefore = globalAgentProfiles;
-  loadGlobalAgentProfiles().then(() => {
-    if (!current() || profilesBefore === globalAgentProfiles) return;
-    tPaintSig = null;
-    if (tView === 'tasks') paintTasks();
-    if (typeof _agpad !== 'undefined' && _agpad?.view === 'tasks') {
-      _agpad.bodyHtml = null; agpadPaint(_agpad);
-    }
-  }).catch(() => {}); // A directory failure must not hide otherwise usable tasks.
+  loadGlobalAgentProfiles().catch(() => {}); // A directory failure must not hide otherwise usable tasks.
   const personal = api('/me/tasks').then(data => {
     if (!current()) return;
     if (!Array.isArray(data?.tasks)) throw new Error('Invalid task feed');
     state.myTasks = data.tasks;
     tPrincipal = typeof data.principal_id === 'string' && data.principal_id ? data.principal_id : null;
-    tPersonalLoaded = true; tPersonalError = null;
+    tPersonalLoaded = true;
     state.myTasks.forEach(t => Object.assign(t, taskStateObserve(tSlug(t), t)));
-  }).catch(() => {
-    if (current()) tPersonalError = 'Could not refresh your tasks. Retry before making changes.';
-  }).then(() => {
-    if (!current()) return;
-    if (tVisSig() !== tPaintSig) paintTasks();
-  });
+  }).catch(() => {}); // The last list read stays.
   const local = localNeeded && project ? projectTasksLoad(false, current) : Promise.resolve();
   await Promise.allSettled([personal, local]);
 }
@@ -146,13 +113,6 @@ async function tFetchTask(project, id) {
   return {...result.task, project: tProjectBySlug(project)};
 }
 
-
-// a write always repaints, so let go of whatever row control is focused first
-function tRelease() {
-  const a = document.activeElement;
-  if (a && a.closest && a.closest("#taskspanel") && a.id !== "taddin" && a.id !== "tsearch") try { a.blur(); } catch (e) {}
-}
-
 // Reload the lists without holding the caller: a committed save must never wait on, or fail because of, a read.
 function tRefreshInBackground() {
   try { Promise.resolve(refreshTasks()).catch(() => {}); } catch (_) { /* the load reports its own error state */ }
@@ -160,7 +120,7 @@ function tRefreshInBackground() {
 
 // Reflect the server's canonical task in the lists it belongs to, before the background reload lands.
 // `project` is the identity captured when the write started; nothing here reads state.project for a destination.
-function tAcceptCanonical(task, project, {id = null, created = false} = {}) {
+function tAcceptCanonical(task, project, {id = null} = {}) {
   uiReads.invalidate('project-tasks:');
   tGen++;   // a full-list read that began before this acknowledgement is stale and must not overwrite it
   try {
@@ -171,88 +131,43 @@ function tAcceptCanonical(task, project, {id = null, created = false} = {}) {
     const merged = taskStateObserve(slug, task);   // an older response resolves to the newest acknowledged revision
     const same = row => row.id === merged.id && tSlug(row) === slug;
     const next = row => ({...row, ...merged, project: row.project || project});
-    if (state.tasksProject === slug && state.project === slug && Array.isArray(state.tasks)) {
-      if (state.tasks.some(same)) state.tasks = state.tasks.map(row => same(row) ? next(row) : row);
-      else if (created) state.tasks = [...state.tasks, {...merged, project}];
-    }
+    if (state.tasksProject === slug && state.project === slug && Array.isArray(state.tasks)) state.tasks = state.tasks.map(row => same(row) ? next(row) : row);
     if (tPersonalLoaded && Array.isArray(state.myTasks)) {
       const known = tPrincipal && Array.isArray(merged.assignee_ids);
       const mine = known && merged.assignee_ids.includes(tPrincipal);
       if (state.myTasks.some(same)) state.myTasks = known && !mine ? state.myTasks.filter(row => !same(row)) : state.myTasks.map(row => same(row) ? next(row) : row);
       else if (mine && project.id != null) state.myTasks = [...state.myTasks, {...merged, project}];
     }
-    if (tVisSig() !== tPaintSig) paintTasks();
     if (typeof projectTasksPaint === 'function') projectTasksPaint();
     return true;
   } catch (_) { return false; }   // the save is committed; the background reload repairs the lists
 }
 
-async function twrite(identity, body, onError) {
+// Write one Task and return the reply, or null when nothing was saved. The caller shows the reason: `onError(text, error)` when it
+// was refused or could not be confirmed, `onWaiting()` when it now waits for the owner's approval.
+async function twrite(identity, body, onError, onWaiting) {
   const task = taskById(identity); if (!task) return null;
   const project = tProject(task), slug = project.slug;
   tGen++;
   try {
     const r = await post(`/project/${encodeURIComponent(slug)}/task/${encodeURIComponent(task.id)}`, {expected_revision: task.revision, ...body});
     if (r?.error) throw Object.assign(new Error(typeof r.error === 'string' ? r.error : r.error.message), {code: r.error?.code, httpStatus: r.httpStatus});
-    if (r?.status === 'signoff_required') { toast('Submitted for project approval.'); tRefreshInBackground(); return null; }
-    tRelease(); tAcceptCanonical(r?.task, project, {id: task.id}); tRefreshInBackground();
+    if (r?.status === 'signoff_required') { onWaiting?.(); tRefreshInBackground(); return null; }
+    tAcceptCanonical(r?.task, project, {id: task.id}); tRefreshInBackground();
     if (typeof refreshSideSoon === 'function' && state.project === slug) refreshSideSoon();
     return r;
-  } catch (error) { toast(uiFailure(error)); onError?.(uiFailure(error)); tRefreshInBackground(); return null; }
-}
-
-async function tadd(fields) {
-  const slug = state.project, project = tProjectBySlug(slug);
-  tGen++;
-  const r = await post(`/project/${slug}/task`, {owner: tHuman(), ...fields});
-  if (r && r.error) { toast("Couldn't save. Try again"); return null; }
-  if (r?.status === 'signoff_required') { toast('Submitted for project approval.'); tRefreshInBackground(); return null; }
-  tAcceptCanonical(r?.task, project, {created: true}); tRefreshInBackground();
-  if (typeof refreshSideSoon === "function") refreshSideSoon();
-  return r;
-}
-
-// ---------------------------------------------------------------- search
-function tMatch(t) {
-  const q = tSearch.trim().toLowerCase();
-  return !q || String(t.title).toLowerCase().includes(q) || (t.tags || []).some(x => x.includes(q))
-    || (t.notes || []).some(n => String(n.text || "").toLowerCase().includes(q));
+  } catch (error) { onError?.(uiFailure(error), error); tRefreshInBackground(); return null; }
 }
 
 const tDotHtml = s => `<span class="sdot ${esc(s)}"></span>`;
 
-// a cheap fingerprint of every visible row's rendered fields (order matters: it doubles as a position
-// check, since a sunk task lands in a different spot than an open one). `state.project` is part of it too:
-// two empty task lists (no project picked vs. a project with nothing in it) render different copy.
-function tVisSig() {
-  return JSON.stringify([state.scope, state.project, tSnoozeFilter, tPersonalLoaded, tPersonalError, tPersonalRows().filter(tMatch).map(t =>
-    [tKey(t), t.status, t.input_version, tAssignees(t).join(','), t.title, t.due || "", (t.tags || []).join(","), t.created_by, t.created_by_name, tSunk(t), t.snoozed_until, taskSnoozed(t)])]);
-}
-
-// ---------------------------------------------------------------- assignee
-// none | human (the owner) | other (any other actor)
-function tWhoKind(o) {
-  if (!o) return "none";
-  if (o === tHuman()) return "human";
-  return "other";
-}
-
-// the dot: dashed ring unassigned, a plain dot for an agent, cream for the owner (may carry
-// their initial), gray for anyone else
-function tWhoDot(o) {
-  const kind = o?.startsWith('human:') ? 'founder' : o?.startsWith('agent:') ? 'agent' : 'unknown';
-  const name = tShort(o);
-  return identityAvatar(kind, name, {}, name);
-}
-function tAssigneeLabel(o, project = state.project) {
-  if (!o) return 'Unassigned';
-  if (o.startsWith('human:')) return tProjectBySlug(project).owner || 'Owner';
-  if (o.startsWith('agent:')) return o.slice(6) || 'Agent';
-  return 'Unavailable assignee';
-}
+// ---------------------------------------------------------------- assignees
+const tPersonName = person => person.name || 'Unavailable person';
+const tPersonAvatar = person => identityAvatar(person.kind === 'human' ? 'founder' : person.kind === 'agent' ? 'agent' : 'unknown', tPersonName(person), globalAgentProfile(person.id) || {}, tPersonName(person));
+const tAssigneeNames = task => { const people = tPeople(task); return people ? people.map(tPersonName).join(', ') || 'Unassigned' : 'Not known'; };
 function tAssigneeAvatars(task) {
-  const owners = tAssignees(task);
-  return `<span class="task-assignee-column">${owners.slice(0, 2).map(actor => `<button type="button" class="task-assignee-avatar" data-task-assignees title="Assigned to ${esc(tAssigneeLabel(actor,tSlug(task)))}">${tWhoDot(actor)}</button>`).join('')}${owners.length > 2 ? `<button type="button" class="task-assignee-avatar task-assignee-more" data-task-assignees title="${tWhoTip(task)}">+${owners.length - 2}</button>` : ''}</span>`;
+  const people = tPeople(task) || [];
+  return `<span class="task-assignee-column">${people.slice(0, 2).map(person => `<button type="button" class="task-assignee-avatar" data-task-assignees title="Assigned to ${esc(tPersonName(person))}">${tPersonAvatar(person)}</button>`).join('')}${people.length > 2 ? `<button type="button" class="task-assignee-avatar task-assignee-more" data-task-assignees title="${esc(tAssigneeNames(task))}">+${people.length - 2}</button>` : ''}</span>`;
 }
 function tAssignerAvatars(task) {
   const project = {...tProjectBySlug(tSlug(task)), ...tProject(task)};
@@ -265,29 +180,6 @@ function tAssignerAvatars(task) {
   }).join('')}</span>`;
 }
 
-const tWhoInner = o => `<span class="who inl ${tWhoKind(o)}">${tWhoDot(o)}</span>`;
-function tWho(t) {
-  const owners=tAssignees(t),o=owners[0] || '';
-  return `<button class="who ${tWhoKind(o)}" type="button" aria-label="Assignees: ${esc(owners.map(owner=>tAssigneeLabel(owner,tSlug(t))).join(', ') || 'Unassigned')}">${owners.length>1?`<span class="task-assignee-count">${owners.length}</span>`:tWhoDot(o)}</button>`;
-}
-function tWhoTip(t, detailsOnly = false) {
-  return esc(tAssignees(t).map(o=>tAssigneeLabel(o,tSlug(t))).join(', ') || 'Unassigned');
-}
-// Assignment choices are the project's assignees_list: its IDs and names are authoritative.
-// A choice also matches a task's existing kind:name owner, so current assignees stay checked.
-async function tWhoItems(project = state.project) {
-  const {assignees} = await workCall(project, 'assignees_list');
-  const items = [{ value: "", label: "Unassigned", html: `<span class="towner">${tWhoInner("")}<span class="tn">Unassigned</span></span>` }];
-  for (const person of assignees || []) {
-    const name = person.display_name || person.name || 'Unnamed', owner = `${person.kind}:${person.name || person.display_name}`;
-    const avatar = identityAvatar(person.kind === 'human' ? 'founder' : person.kind === 'agent' ? 'agent' : 'unknown', name, globalAgentProfile(person.id) || person, name);
-    items.push({ value: person.id, owner, label: name, html: `<span class="towner"><span class="who inl">${avatar}</span><span class="tn">${esc(name)}</span><span class="tsub">${person.is_owner ? 'owner' : esc(person.kind)}</span></span>` });
-  }
-  return items;
-}
-
-
-
 function tDue(t) {
   if (!t.due || tClosed(t)) return "";
   const n = tDays(t.due);
@@ -297,15 +189,13 @@ function tDue(t) {
 }
 
 function taskShowsState(task) { return !TASK_SPECIAL_TYPES.includes(task?.task_type); }
-function tBall(t, detailsOnly = false) {
+function tBall(t) {
   if (!taskShowsState(t)) return `<span class="task-type-marker">${taskTypeIcon(t.task_type)}</span>`;
   const s = t.status, label = T_LABEL[s] || s;
   return `<button class="ball ${esc(s)}" type="button"
     aria-label="Status: ${esc(label)}. Click to change."><span class="core"></span></button>`;
 }
 
-// the deadline slot is reserved on every row in every section, whether or not any task anywhere has a
-// due date, so assignee/status balls line up identically across sections
 // A child Task shows its parent work group as a chip; everything else related is reached from the detail.
 function tRelatedItems(task) {
   return task.parent ? [{type: 'task', id: task.parent.id, label: task.parent.title}] : [];
@@ -317,193 +207,54 @@ function tChips(task) {
   return `<span class="task-chips" ${related ? 'aria-label="Parent task"' : 'aria-hidden="true"'}>${related}</span>`;
 }
 
-function taskRowLayout(t, {attributes = '', leading = '', assigner = '', trailing = '', closed = false, detailsOnly = false} = {}) {
-  return `<div class="trow ${esc(t.status)}${closed ? ' off' : ''}${detailsOnly ? '' : ' personal-task'}" ${attributes}>${detailsOnly ? leading : `<span class="task-project-column">${leading}</span>`}<div class="task-headline">${tBall(t, detailsOnly)}<p class="ttl">${esc(t.title)}${customerStateChip(t)}${taskSnoozed(t) ? `<small class="task-snooze-label">${esc(taskSnoozeLabel(t))}</small>` : ''}</p></div>${assigner}${trailing}</div>`;
+// The deadline slot is reserved on every row, whether or not it has a due date, so the columns line up.
+function taskRowLayout(t, {attributes = '', leading = '', assigner = '', trailing = '', closed = false} = {}) {
+  return `<div class="trow ${esc(t.status)}${closed ? ' off' : ''} personal-task" ${attributes}><span class="task-project-column">${leading}</span><div class="task-headline">${tBall(t)}<p class="ttl">${esc(t.title)}${customerStateChip(t)}${taskSnoozed(t) ? `<small class="task-snooze-label">${esc(taskSnoozeLabel(t))}</small>` : ''}</p></div>${assigner}${trailing}</div>`;
 }
 
-function tRow(t, detailsOnly = false) {
+function tRow(t) {
   Object.assign(t, taskStateObserve(tSlug(t), t));
   const project = tProject(t);
   return taskRowLayout(t, {
-    attributes: `data-id="${esc(t.id)}" data-key="${esc(tKey(t))}" data-project="${esc(project.slug || '')}"`,
-    leading: detailsOnly ? (tDue(t) || '<span class="tdl"></span>') + tWho(t) : taskProjectLabel(project.name || project.slug),
+    attributes: `data-id="${esc(t.id)}" data-key="${esc(tKey(t))}"`,
+    leading: taskProjectLabel(project.name || project.slug),
     assigner: tAssignerAvatars(t),
-    trailing: detailsOnly ? '' : (tDue(t) || '<span class="tdl"></span>') + tAssigneeAvatars(t) + tChips(t),
-    closed: tClosed(t), detailsOnly,
+    trailing: (tDue(t) || '<span class="tdl"></span>') + tAssigneeAvatars(t) + tChips(t),
+    closed: tClosed(t),
   });
 }
 
-function tWireRows(body, detailsOnly = false) {
+function tWireRows(body) {
   body.querySelectorAll(".trow").forEach(row => {
     const t = taskById(row.dataset.key || row.dataset.id); if (!t) return;
-    const ball = row.querySelector('.ball');
-    taskStateBind(ball, tSlug(t), t);
-    if (ball) {
-      ball.onclick = event => { event.stopPropagation(); tSetStatus(t, tNext(t.work_status ?? t.status)); };
-    }
+    taskStateBind(row.querySelector('.ball'), tSlug(t), t);
     row.querySelectorAll('[data-task-related]').forEach(button=>button.onclick=event=>{
       event.stopPropagation();const item=tRelatedItems(t)[Number(button.dataset.taskRelated)];
-      if(item)contextOpenItem(tSlug(t),item).catch(e=>toast(uiFailure(e,{load:true})));
+      if(item)contextOpenItem(tSlug(t),item).catch(e=>say(uiFailure(e,{load:true}),{at:row,error:true}));
     });
     row.querySelectorAll('[data-task-assignees]').forEach(button=>button.onclick=event=>{event.stopPropagation();tDetail(t);});
-    const who = row.querySelector(".who");
-    if (who && typeof tip === "function") tip(who, () => tWhoTip(t, detailsOnly));
   });
 }
 
-const tAddRow = key => `<div class="tadd" data-b="${esc(key)}"><span class="tdl"></span><span class="who ph"><span class="wd none"></span></span><span class="ball ph"><span class="core"></span></span><input id="taddin" placeholder="Task name…" autocomplete="off" spellcheck="false"></div>`;
-
-function tSection(key, rows, { label = key, canAdd = true, detailsOnly = false } = {}) {
-  const open = rows.filter(t => !tSunk(t)), sunk = rows.filter(tSunk);
-  const heading = `<h2>${esc(label)}</h2><span class="c">${open.length}</span>`;
-  // two ways to add to this section: the heading text/count itself, or the + — both call tOpenAdd(key)
-  return `<section class="tsec" data-b="${esc(key)}">
-    <div class="tsh">
-      ${canAdd ? `<button class="tshbtn" type="button" title="Add task to ${esc(label)}" aria-label="Add task to ${esc(label)}">${heading}</button>
-      <button class="tplus" type="button" title="Add task to ${esc(label)}" aria-label="Add task to ${esc(label)}">${SVG_TPLUS}</button>` : heading}
-    </div>
-    <div class="tsi">${open.concat(sunk).map(t => tRow(t, detailsOnly)).join("")}${canAdd && tAdding === key ? tAddRow(key) : ""}</div>
-  </section>`;
-}
-
-const tTabId = (view, bodyId = "tbody") => `${bodyId === "tbody" ? "ttab" : `${bodyId}-tab`}-${view}`;
-function tTabs(views = T_VIEWS, active = tView, bodyId = "tbody") {
-  if (bodyId === 'tbody' && state.scope !== 'global') views = views.filter(v => v !== 'notes');
-  return `<div class="ttabs" role="tablist" aria-label="${bodyId === "tbody" ? "Project panel" : "Agent pane"}"><div class="tind" hidden></div>${views.map(v => {
-    const agentTasks = bodyId !== 'tbody' && v === 'globalTasks';
+const tTabId = (view, bodyId) => `${bodyId}-tab-${view}`;
+function tTabs(views, active, bodyId) {
+  return `<div class="ttabs" role="tablist" aria-label="Agent pane"><div class="tind" hidden></div>${views.map(v => {
     // An undeclared workspace type still gets a labeled, icon-free tab.
-    return `<button class="ttab${v === active ? " on" : ""}" id="${esc(tTabId(v, bodyId))}" role="tab" aria-selected="${v === active}" aria-controls="${esc(bodyId)}" type="button" data-v="${v}" aria-label="${esc(agentTasks ? 'Tasks' : T_VIEW_LABEL[v] || v)}">${T_VIEW_ICON[agentTasks ? 'tasks' : v] || ''}</button>`;
+    return `<button class="ttab${v === active ? " on" : ""}" id="${esc(tTabId(v, bodyId))}" role="tab" aria-selected="${v === active}" aria-controls="${esc(bodyId)}" type="button" data-v="${v}" aria-label="${esc(v === 'globalTasks' ? 'Tasks' : T_VIEW_LABEL[v] || v)}">${T_VIEW_ICON[v === 'globalTasks' ? 'tasks' : v] || ''}</button>`;
   }).join("")}</div>`;
 }
 
-function tHead({ view = tView, views = T_VIEWS, bodyId = "tbody", title = "", taskTools = true } = {}) {
-  const tools = view === "tasks" && taskTools;
+function tHead({ view, views, bodyId }) {
   return `<div class="thead nott">
-    ${tTabs(bodyId === "tbody" ? (state.scope === "global" ? T_GLOBAL_VIEWS : ["globalNotes", "projectNotes", ...views.filter(v => !['globalTasks', 'globalNotes', 'notes', 'projectNotes'].includes(v))]) : views.filter(v => v !== 'globalTasks' || state.scope === 'global'), view, bodyId)}
-    ${title ? `<div class="ttop"><h1>${esc(title)}</h1></div>` : ""}
-    ${tools ? `<div class="task-toolbar">${searchField({label: "Search tasks", attrs: {id: "tsearch"}})}<select id="task-snooze-filter" aria-label="Task visibility">${['active','snoozed','all'].map(v=>`<option value="${v}" ${tSnoozeFilter===v?'selected':''}>${v[0].toUpperCase()+v.slice(1)}</option>`).join('')}</select><button class="btn" id="task-new" type="button"${state.project ? "" : " hidden"}>${SVG_TPLUS}New task</button></div>` : ""}
+    ${tTabs(views.filter(v => v !== 'globalTasks' || state.scope === 'global'), view, bodyId)}
   </div><div class="tbody" id="${esc(bodyId)}" role="tabpanel" aria-labelledby="${esc(tTabId(view, bodyId))}"></div>`;
 }
 
-function tEmptyHtml(title, { sub = "", create = false } = {}) {
-  return `<div class="tempty"><div class="ic">${SVG_TINBOX}</div><p class="t">${esc(title)}</p>` +
-    (sub ? `<p class="s">${esc(sub)}</p>` : "") +
-    (create ? `<button class="pill create" type="button">Create task</button>` : "") + `</div>`;
+function tEmptyHtml(title) {
+  return `<div class="tempty"><div class="ic">${SVG_TINBOX}</div><p class="t">${esc(title)}</p></div>`;
 }
 
-function paintTasks() {
-  const p = $("#taskspanel"); if (!p) return;
-  if (!p.querySelector(".thead")) { p.innerHTML = tHead(); tWireHead(p); }
-  // the tasks rows own #tbody only while the Tasks tab is active: another view (Journal, Files) is
-  // painted by its own function, and this repaint must not stomp it
-  if (tView !== "tasks") return;
-  const newTask=p.querySelector("#task-new");if(newTask)newTask.hidden=!state.project;
-  if (tEditingNow()) return;
-
-  const prev = $("#taddin");
-  const keep = prev ? prev.value : "";
-  const hadFocus = prev && document.activeElement === prev;
-
-  const rows = tPersonalRows().filter(tMatch).sort((a,b) => Number(tSunk(a))-Number(tSunk(b)) || String(a.due || '9999').localeCompare(b.due || '9999') || a.title.localeCompare(b.title) || tKey(a).localeCompare(tKey(b)));
-  const open = rows.filter(t => !tSunk(t) && (tSnoozeFilter === 'all' || taskSnoozed(t) === (tSnoozeFilter === 'snoozed')));
-  let html = tPersonalError ? `<p class="personal-task-error" role="alert">${esc(tPersonalError)} <button class="ghost" id="tasks-retry">Retry</button></p>` : '';
-  if (!tPersonalLoaded && !tPersonalError) html += tEmptyHtml('Loading your tasks…');
-  else {
-    html += open.length ? `<div class="personal-task-list">${open.map(t => tRow(t)).join('')}</div>` : tEmptyHtml(tSearch ? 'No matching tasks.' : tSnoozeFilter === 'snoozed' ? 'No snoozed tasks.' : 'Nothing waiting on you.');
-    if (state.project && tAdding) html += tAddRow(tAdding);
-  }
-  const taskBody = $("#tbody"); if (!taskBody) return;
-  let body = taskBody;
-  if (state.scope === 'global') {
-    // Keep Global's editor mounted during project-task polling and state updates.
-    if (!taskBody.querySelector('[data-project-tasks]')) {
-      taskBody.innerHTML = '<div data-global-tasks></div><section class="project-task-section" aria-label="Project tasks"><h3 class="global-task-heading">Project</h3><div data-project-tasks></div></section>';
-      globalTasksMount(taskBody.querySelector('[data-global-tasks]'), {heading: 'Global', compact: true});
-    }
-    taskBody.querySelector('[data-global-tasks]').setTaskFilters(tSearch, tSnoozeFilter);
-    body = taskBody.querySelector('[data-project-tasks]');
-  }
-  // Chrome fires blur on the focused add input before detaching it (isConnected is still true then)
-  tPainting = true;
-  try { body.innerHTML = html; } finally { tPainting = false; }
-  tPaintSig = tVisSig();   // record what's now on screen so a later background refresh can skip a no-op rebuild
-
-  tWireRows(body);
-  body.querySelector("#tasks-retry")?.addEventListener("click", refreshTasks);
-  if (tPersonalError) body.querySelectorAll(".ball").forEach(b => b.disabled = true);
-  const add = $("#taddin");
-  if (add) {
-    if (keep && prev && prev.closest(".tadd") && prev.closest(".tadd").dataset.b === tAdding) add.value = keep;
-    if (hadFocus || tAdding) { add.focus(); add.setSelectionRange(add.value.length, add.value.length); }
-    tWireAdd(add);
-  }
-}
-
-// ---------------------------------------------------------------- view switch (tabs)
-// A tab click owns the whole panel repaint: it rebuilds .thead (tabs and search, the
-// tabs themselves) and then paints #tbody for the view landed on. Only a tab switch does this — the
-// intervals below only ever touch the view that's currently active.
-function tSetView(v) {
-  if (v === 'notes' && state.scope !== 'global' && state.project) v = 'tasks';
-  if (T_VIEWS.indexOf(v) < 0 || state.scope === "global" && !T_GLOBAL_VIEWS.includes(v) || state.scope !== "global" && ["globalNotes", "projectNotes"].includes(v) && !state.project) v = "tasks";
-  if (["notes", "globalNotes", "projectNotes"].includes(tView) && v !== tView && ntEditState) { ntFlush().then(saved=>{if(saved)tSetView(v);}); return; }
-  const from = tView;
-  const tabFocused = document.activeElement && document.activeElement.closest(".ttabs");
-  tView = v; ls("tview", v);
-  const p = $("#taskspanel"); if (!p) return;
-  p.innerHTML = tHead(); tWireHead(p, from);
-  if (from === "signoffs" && v !== "signoffs" && typeof tPaintSignoffs === "function") tPaintSignoffs();
-  if (v === "tasks") { tPaintSig = null; paintTasks(); }
-  else if (["notes", "globalNotes", "projectNotes"].includes(v)) { tPaintNotes(); }
-  else if (v === "signoffs") { tPaintSignoffs(); }
-  else if (v === "uploads") { tPaintUploads(); }
-  else if (v === "routines") { tPaintRoutines(); }
-  if (tabFocused) p.querySelector(`.ttab[data-v="${v}"]`).focus({ preventScroll: true });
-  if (typeof sgAttentionPaint === "function") sgAttentionPaint();
-}
-
-// ---------------------------------------------------------------- add
-function tOpenAdd() {
-  tAdding = "tasks";
-  paintTasks();
-  const el = $("#taddin"); if (el) { el.focus(); el.scrollIntoView({ block: "nearest" }); }
-}
-
-function tWireAdd(inp) {
-  let settled = false;
-  const key = tAdding;   // the row this input was opened in, whatever happens to the global later
-  const commit = async () => {
-    if (settled) return; settled = true;
-    const title = inp.value.trim();
-    if (tAdding === key) tAdding = null;
-    if (!title) return paintTasks();
-    inp.disabled = true;
-    await tadd({ title });
-    paintTasks();
-  };
-  inp.onkeydown = e => {
-    if (e.key === "Enter") { e.preventDefault(); commit(); }
-    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); settled = true; if (tAdding === key) tAdding = null; paintTasks(); }
-  };
-
-  inp.onblur = () => { if (!tPainting && inp.isConnected && !settled) commit(); };
-}
-
-// ---------------------------------------------------------------- row actions
-// The shared controller owns writes; this timer only keeps a completed row in place.
-function tSetStatus(t, next) {
-  if (!taskShowsState(t) || !next || next === t.status || tPersonalError) return;
-  const id = tKey(t);
-  clearTimeout(tDoneT.get(id)); tDoneT.delete(id); tCompleting.delete(id);
-  if (next === 'done') {
-    tCompleting.add(id);
-    tDoneT.set(id, setTimeout(() => {
-      tDoneT.delete(id); tCompleting.delete(id); paintTasks();
-    }, T_DONE_HOLD));
-  }
-  return taskStateSet(tSlug(t), t, next);
-}
-
+// ---------------------------------------------------------------- state controls
 // Bind state controls without replacing their DOM nodes or interrupting input drafts.
 function taskStateBind(button, scope, task, onChange) {
   if (!button) return;
@@ -531,24 +282,21 @@ function taskStatePaintControl(button, snapshot) {
   }
   button._taskStateChange?.(snapshot);
 }
-let tStatePaintPending = false;
+const tStateTold = new WeakSet();   // failures already said, so a later repaint does not repeat them
 taskStateSubscribe((scope, id, snapshot) => {
-  let regroup = false;
   for (const task of [...(state.myTasks || []), ...(state.tasks || [])]) {
-    if (task.id === id && (tSlug(task) || null) === scope) {
-      regroup ||= tClosed(task) || tClosed(snapshot.task) || !!snapshot.error;
-      Object.assign(task, snapshot.task);
-    }
+    if (task.id === id && (tSlug(task) || null) === scope) Object.assign(task, snapshot.task);
   }
   const key = JSON.stringify([scope, id]);
+  let at = null, shown = false;
   for (const button of document.querySelectorAll('[data-task-state-key]')) {
-    if (button.dataset.taskStateKey === key) taskStatePaintControl(button, snapshot);
+    if (button.dataset.taskStateKey !== key) continue;
+    taskStatePaintControl(button, snapshot);
+    at ||= button; shown ||= !!button._taskStateChange;
   }
-  if (snapshot.error) toast(uiFailure(snapshot.error));
-  if (regroup && !snapshot.pending && !tStatePaintPending) {
-    tStatePaintPending = true;
-    Promise.resolve().then(() => { tStatePaintPending = false; paintTasks(); });
-  }
+  // The Task page writes the reason under its title; for a row it is said once at the bottom of the pane.
+  if (snapshot.error && !shown && !tStateTold.has(snapshot.error)) say(uiFailure(snapshot.error), {at, error: snapshot.error.code !== 'signoff_required'});
+  if (snapshot.error) tStateTold.add(snapshot.error);
 });
 
 
@@ -558,10 +306,9 @@ async function tOpenTask(id) {
   let t = taskById(id, project);
   if (!t) {
     try { t = await tFetchTask(project, id); }
-    catch (error) { toast(error.httpStatus === 404 || error.message === 'Task is no longer available.' ? 'Task is no longer available.' : 'Could not load task.'); return; }
+    catch (error) { say(error.httpStatus === 404 || error.message === 'Task is no longer available.' ? 'Task is no longer available.' : 'Could not load task.', {error: true}); return; }
     if (state.project !== project) return;
   }
-  clearTimeout(tSearchT); tSearch = "";
   return tDetail(t);
 }
 
@@ -587,309 +334,292 @@ function taskRecordReference(task, scopeSlug = undefined) {
 }
 function taskOpenReference(task, scopeSlug = undefined) {
   const reference = taskRecordReference(task, scopeSlug);
-  if (!reference) { toast('This task’s project is unavailable.'); return Promise.resolve(false); }
+  if (!reference) { say('This task’s project is unavailable.', {error: true}); return Promise.resolve(false); }
   return agentOpenRecordReference(reference);
 }
 
-function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,navigate=null,relatedMount=null,onMount=null,onCanonical=null,drafts=null}={}) {
+// The Task page inside an open record (js/record-workspace.js). A choice saves at once; the title and the type fields have Save
+// and Discard. A save changes on the page only what it changed on the Task, so typed text, the caret and the scroll position stay.
+function tDetail(t, {host = null, navigate = null, relatedMount = null, onMount = null, onCanonical = null} = {}) {
   if (!host) return taskOpenReference(t, t.project || Object.hasOwn(t, 'project_id') ? undefined : state.project);
-  if (!host && typeof modal !== "function") return toast("details need core modal()");
   const project = tSlug(t);
+  // The revision of the last whole copy read. A list elsewhere can show a newer revision with only a few fields; writing against
+  // that one with older values here could undo someone else's change, so the Task is read whole again first.
+  let whole = Number(t.revision) || 0;
   Object.assign(t, taskStateObserve(project, t));
-  const fld = (k, v, mono, help) => `<div class="k"${help ? ` title="${esc(help)}"` : ""}>${esc(k)}</div><div class="v${mono ? " mono" : ""}">${v}${help ? `<small class="muted task-field-help">${esc(help)}</small>` : ""}</div>`;
   const none = s => `<span class="none">${esc(s)}</span>`;
-  const stamp = s => esc(String(s || "").slice(0, 16).replace("T", " "));
-  // Story, Customer and Email records open their Ordubashy conversation first, with an optional panel beside it.
-  // An embedded workspace dashboard owns the one private Chat tab instead.
-  const special = !embedded && TASK_SPECIAL_TYPES.includes(t.task_type) && typeof recordSurfaceMount === 'function';
-  const renderBody = () => {
-  // The fields an active record type draws in the type editor are left out; any other value, an inactive type's included,
-  // is listed here read-only by its field id.
-  const extra = taskFieldsLeftOver(t).map(([k, v]) => fld(k, esc(String(v)) + taskContextLink(v))).join("");
   const stateChip = task => !taskShowsState(task) ? taskTypeIcon(task.task_type) + customerStateChip(task) : `<span class="task-state-chip"><span class="sdot ${esc(task.status)}" aria-hidden="true"></span>${esc(T_LABEL[task.status] || task.status)}</span>`;
   const relatedTask = task => `<button type="button" class="chip task-link-chip" data-open-task="${esc(task.id)}" title="${esc(task.title)}">${stateChip(task)} ${esc(tChipLabel(task.title))}</button>`;
-  const children = (t.children || []).map(relatedTask).join(' ');
-  return `<div class="tdetail">
-    <div class="task-detail-heading">${taskShowsState(t) ? `<button class="ball task-status-control ${esc(t.status)}" id="td-status" type="button" aria-label="Status: ${esc(T_LABEL[t.status] || t.status)}"><span class="core"></span></button>` : tBall(t)}<div class="dtitle-wrap"><textarea class="dtitle editable-field ef-title" data-ef-single rows="1" maxlength="1000" aria-label="Task title">${esc(t.title)}</textarea>${efActionsHtml({save:'data-title-save',discard:'data-title-discard'})}</div><button class="task-snooze-control quiet" id="td-snooze" type="button" aria-label="Snooze task" title="${esc(taskSnoozeLabel(t) || 'Snooze task')}" aria-pressed="${taskSnoozed(t)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button></div>
-    ${special ? '<section class="record-thread-host" data-record-surface aria-label="Record conversation"><div id="td-progress"></div></section>' : ''}
-    <div class="task-type-detail">${taskTypeFields(t)}${efActionsHtml({save:'data-save-type',discard:'data-type-discard'})}${t.email_conversation_id ? ' <button type="button" class="btn" data-task-read-email>Historical email reference</button>' : ''}</div>
-    <div class="flds">
-      ${fld("Assignees", `<button class="selbtn" id="td-who" type="button"><span class="v">${esc(tAssignees(t).map(o=>tAssigneeLabel(o,project)).join(', ') || 'Unassigned')}</span></button>`)}
-      ${fld("Due", `<input id="td-due" class="ef-control" type="date" value="${esc(t.due || "")}">`)}
-      ${fld("Following", `<button type="button" class="quiet" data-task-follow aria-pressed="${t.following ? 'true' : 'false'}">${t.following ? 'Following' + (t.follow_reason ? ' · ' + esc(String(t.follow_reason).replace(/_/g, ' ')) : '') + ' — unfollow' : 'Not following — follow'}</button>`)}
-      ${fld("Snoozed", t.snoozed_until ? esc(taskSnoozeLabel(t) || 'Snooze elapsed ' + workDate(t.snoozed_until)) : none("not snoozed"))}
-      ${fld("Tags", `<div data-tag-picker></div><button type="button" class="btn" data-tags-save hidden>Save tags</button>`)}
-      ${fld("Parent", `${t.parent ? relatedTask(t.parent) + ' <button type="button" class="quiet" data-parent-clear>Remove parent</button>' : none('none')} <button type="button" class="quiet" data-parent-set>${t.parent ? 'Change parent' : 'Set parent'}</button>`)}
-      ${fld("Children", `${children || none('none')}${t.children_has_more ? ' <span class="muted">and more</span>' : ''}<div class="task-child-add"><input class="ef-control" aria-label="New child task title" placeholder="Add a child task" maxlength="1000"><button type="button" class="quiet" data-child-add>Add child</button></div>`)}
-      ${fld("Depends on", (t.blocked_by || []).length ? `<span class="task-dependency-chips" data-blocked-by>Loading…</span>` : none("nothing"), true, "Informational: a dependency never blocks or changes this task's state.")}
-      ${(t.blocks || []).length ? fld("Informs", esc(String((t.blocks || []).length) + ' task' + ((t.blocks || []).length === 1 ? '' : 's')), true) : ""}
-      ${fld("Created", stamp(t.created) + " · " + esc(tAssigneeLabel(t.by,project)), true)}
-      ${fld("Updated", stamp(t.updated), true)}
-      ${extra}
-    </div>
+  const small = (label, attrs) => `<button type="button" class="btn-line btn-sm" ${attrs}>${esc(label)}</button>`;
+  // Each field by name: its label, what it shows for the Task as last read (nothing hides the row), and a line of help.
+  // A field that holds something typed shows a constant frame and is brought up to date in `refresh`.
+  const fields = {
+    assignees: ['Assignees', () => '<button class="selbtn" id="td-who" type="button"><span class="v"></span></button>'],
+    due: ['Due', () => '<input id="td-due" class="ef-control" type="date">'],
+    following: ['Following', () => `<button type="button" class="btn-line btn-sm" data-task-follow role="switch" aria-label="Following" aria-checked="${!!t.following}"${t.following && t.follow_reason ? ` title="You follow this task as its ${esc(String(t.follow_reason).replace(/_/g, ' '))}"` : ''}>${t.following ? 'On' : 'Off'}</button>`],
+    snoozed: ['Snoozed', () => t.snoozed_until ? esc(taskSnoozeLabel(t) || 'Snooze ended ' + workDate(t.snoozed_until)) : none('not snoozed')],
+    tags: ['Tags', () => '<div data-tag-picker></div>'],
+    parent: ['Parent', () => t.parent ? `${relatedTask(t.parent)} ${small('Change', 'data-parent-set aria-label="Change parent"')} ${small('Remove', 'data-parent-clear aria-label="Remove parent"')}` : small('Set parent', 'data-parent-set')],
+    children: ['Children', () => (t.children || []).map(relatedTask).join(' ') + (t.children_has_more ? ' <span class="muted">and more</span>' : '')],
+    child: ['Add a child', () => `<div class="task-child-add"><input class="ef-control" aria-label="New child task title" placeholder="Title of the new task" maxlength="1000">${small('Add', 'data-child-add aria-label="Add child task"')}</div>`],
+    depends: ['Depends on', () => {
+      const blockers = t.blockers || (t.blocked_by || []).map(id => ({id, title: null}));
+      return blockers.length ? `<span class="task-dependency-chips">${blockers.map(task => task.title ? `<button type="button" class="chip" data-open-task="${esc(task.id)}" title="${esc(task.title)}">${esc(task.title)}</button>` : '<button type="button" class="chip" disabled>Unavailable task</button>').join(' ')}</span>` : '';
+    }, 'For information only: it never blocks this task or changes its state.'],
+    informs: ['Informs', () => (t.blocks || []).length ? esc(`${t.blocks.length} task${t.blocks.length === 1 ? '' : 's'}`) : ''],
+    created: ['Created', () => esc([workDate(t.created_at || t.created), t.created_by_name].filter(Boolean).join(' · '))],
+    updated: ['Updated', () => esc(workDate(t.updated_at || t.updated))],
+  };
+  const row = (name, label, help) => `<div class="fld" data-task-field="${name}"><div class="k">${esc(label)}</div><div class="v"><div class="fld-value"></div>${help ? `<small class="muted task-field-help">${esc(help)}</small>` : ''}</div></div>`;
+  host.innerHTML = `<div class="tdetail">
+    <div class="task-detail-heading">${taskShowsState(t) ? `<button class="ball task-status-control ${esc(t.status)}" id="td-status" type="button" aria-label="Status: ${esc(T_LABEL[t.status] || t.status)}"><span class="core"></span></button>` : tBall(t)}<div class="dtitle-wrap"><textarea class="dtitle editable-field ef-title" data-ef-single rows="1" maxlength="1000" aria-label="Task title">${esc(t.title)}</textarea>${efActionsHtml({save:'data-title-save',discard:'data-title-discard'})}</div><button class="task-snooze-control" id="td-snooze" type="button" aria-label="Later"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></button></div>
+    <div class="task-message" id="td-message" hidden><p role="status"></p><button type="button" class="btn-line btn-sm" id="td-reload" hidden>Load the latest</button></div>
+    <div class="task-type-detail"></div>
+    <div class="flds">${Object.entries(fields).map(([name, [label, , help]]) => row(name, label, help)).join('')}<div class="fld-more" data-task-extra></div></div>
     <section data-task-outcomes aria-label="Required outcomes" hidden></section>
     <h4>Linked tasks</h4><div class="task-cross-links"></div>
     <h4>Related context</h4><div id="td-work" class="small muted">Loading…</div>
-    ${special || embedded ? '' : `<h4>Chat</h4>
-    <section id="td-progress" aria-label="Task conversation and activity"></section>`}
-    <div id="td-error" class="ferr" role="alert" hidden></div><button id="td-reload" class="ghost" type="button" hidden>Reload task</button>
   </div>`;
+  const page = host.firstElementChild, find = selector => page.querySelector(selector);
+  const alive = () => page.isConnected;
+  const goTask = (id, label) => navigate({type: 'task', id, project_id: t.project_id ?? null, project_slug: project, label: label || id});
+
+  // ---- the message under the title: why something was not saved, or that it waits for approval
+  const messageBox = find('#td-message'), line = messageBox.querySelector('p'), reload = find('#td-reload');
+  const tell = (text, {error = false, latest = false} = {}) => {
+    if (!alive()) return;
+    line.setAttribute('role', error ? 'alert' : 'status'); line.textContent = text;
+    messageBox.dataset.kind = error ? 'error' : 'info'; messageBox.hidden = !text; reload.hidden = !latest;
   };
-  const body = renderBody();
-  // a write repaints the detail with the fresh task; not if the user closed it while the write was in flight
-  let m, surface = null, progress = null, typeEditor = null, tagPicker = null, related = null, outcomes = null;
-  const goTask = async (id, label) => {
-    if (embedded && typeof navigate === 'function') return navigate({type:'task', id, project_id:t.project_id ?? null, project_slug:project,
-      label:label || (t.children || []).find(child => child.id === id)?.title || t.parent?.title || id});
-    const other = await tFetchTask(project, id);
-    leave(); tDetail(other, host ? {host, onClose} : {});
+  const failed = error => tell(uiFailure(error), {error: error.code !== 'signoff_required', latest: error.code === 'revision_conflict'});
+
+  // ---- the title
+  const title = find('.dtitle');
+  const titleField = efField(title, {onChange: () => titleActions.sync()});
+  const titleTyped = () => title.value.trim() !== titleField.saved.trim();
+  const discardTitle = () => { titleField.reset(); titleActions.sync(); };
+  const saveTitle = () => {
+    const value = title.value.trim();
+    if (!value) { tell('A task needs a title.', {error: true}); return; }
+    if (titleTyped()) void save({title: value}, 'the new title'); else discardTitle();
   };
-  // One teardown per true close, record switch or conversion: every controller this detail mounted.
-  let moveDialog = null;
-  const teardown = () => {
-    // A dialog never outlives the editor that opened it; a late success still invalidates caches but opens nothing.
-    try { moveDialog?.close(); } catch (_) { /* already gone */ } moveDialog = null;
-    surface?.dispose(); surface = null; progress?.dispose?.(); progress = null;
-    related?.dispose?.(); related = null;
-    outcomes?.dispose(); outcomes = null;
-    typeEditor?.dispose(); typeEditor = null;
-  };
-  const leave = () => { teardown(); if (host) host.replaceChildren(); else m.close(); };
-  // Move to project: the record's own canonical scope, never the sidebar's. An embedded dashboard uses the workspace's control.
-  const startMove = () => {
-    const box = m.el.querySelector('#td-error');
-    if (m.dirty?.()) { box.textContent = 'Save or discard your edits before moving this task.'; box.hidden = false; return; }
-    const projectRow = tProject(t);
-    const sourceProjectId = Object.hasOwn(t, 'project_id') ? t.project_id : (projectRow.id ?? projectRow.project_id);
-    if (moveDialog) return;
-    const open = reference => { if (!m.el.isConnected) return; m.close(); void taskMoveOpenReference(reference); };
-    const handle = taskMoveOpen({task: t, sourceProjectId, sourceSlug: tSlug(t), sourceName: projectRow.name || '',
-      onClosed: () => { if (moveDialog === handle || !handle) moveDialog = null; },
-      onSourceLost: () => { if (m.el.isConnected) { m.close(); toast('Task is no longer available.'); } },
-      onSourceMoved: () => { if (m.el.isConnected) { box.textContent = 'This task has moved. Reopen it from its new project.'; box.hidden = false; } },
-      onMoved: open, onMovedElsewhere: open});
-    moveDialog = handle;
-  };
-  // A same-record update keeps the record surface and its conversation mounted: only the controls around it are replaced,
-  // and a type form with unsaved edits is kept as typed.
-  const patchDetail = fresh => {
-    for (const key of Object.keys(t)) if (!(key in fresh) && key !== 'project') delete t[key];
-    Object.assign(t, fresh);
-    const live = m.el.querySelector('.tdetail'), keep = live.querySelector('[data-record-surface]');
-    const keepType = typeEditor?.dirty() ? live.querySelector('.task-type-detail') : null;
-    const template = document.createElement('template'); template.innerHTML = renderBody();
-    const next = template.content.querySelector('.tdetail'), marker = next.querySelector('[data-record-surface]');
-    const before = [], after = []; let seen = false;
-    for (const node of [...next.childNodes]) { if (node === marker) seen = true; else (seen ? after : before).push(node); }
-    for (const node of [...live.childNodes]) if (node !== keep && node !== keepType) node.remove();
-    for (const node of before) keep.before(node);
-    let anchor = keep;
-    for (const node of after) {
-      if (keepType && node.classList?.contains('task-type-detail')) { anchor = keepType; continue; }
-      anchor.after(node); anchor = node;
-    }
-    wire(m.el);
-  };
-  const again = async (id, body) => {
-    if (!m.el.isConnected) return;
-    const r = await twrite(t, {...body,expected_revision:t.revision}, message=>{
-      if (!m.el.isConnected) return;
-      const error=m.el.querySelector('#td-error');error.textContent=message;error.hidden=false;
-      m.el.querySelector('#td-reload').hidden=false;
-    });
-    if (!m || !m.el || !m.el.isConnected) return;
-    if (!r) return;
-    const fresh = r.task ? {...r.task, project: tProject(t)} : await tFetchTask(project, id);
-    if (fresh) {
-      // The workspace owns subtype adoption. A handled result means it replaced (or deliberately
-      // kept) this dashboard; an unhandled result continues with the ordinary same-type repaint.
-      if (onCanonical && await onCanonical(fresh, {reload: false, body})) return;
-      await repaint(fresh, body.set);
-    }
-  };
-  // What is typed and not saved, other than what was just `sent`: a repaint for one field puts the others back.
-  const typeControls = el => [...el.querySelectorAll('.task-type-detail :is(input, select, textarea)')];
-  const unsaved = (sent = {}) => {
-    const title = m.el.querySelector('.dtitle'), tags = tagPicker.labels(), typed = typeEditor.dirty() ? taskTypeChanges(t, typeEditor.values()) : null;
-    return {
-      title: title._ef.dirty() && title.value.trim() !== sent.title ? title.value : null,
-      tags: !m.el.querySelector('[data-tags-save]').hidden && !taskSameValue(tags, sent.tags) ? tags : null,
-      type: typed && !taskSameValue(typed, sent) ? typeControls(m.el).map(input => input.type === 'checkbox' ? input.checked : input.value) : null,
-    };
-  };
-  const repaint = async (fresh, sent) => {
-    if (!m.el.isConnected) return;
-    drafts = unsaved(sent);
-    if (special && surface && String(fresh.id) === String(t.id) && fresh.task_type === t.task_type) { patchDetail(fresh); return; }
-    const panelOpen = !!surface?.isOpen();
-    leave();
-    tDetail(fresh, {...(host ? {host, onClose} : {}), recordPanelOpen: panelOpen,
-      ...(embedded ? {embedded: true, navigate, relatedMount} : {}), onMount, onCanonical, drafts});
-  };
-  const wire = el => {
-      typeEditor?.dispose();
-      typeEditor=taskTypeMount(el,project,t,{saved:true});
-      const typeBox=el.querySelector('.task-type-detail');
-      const typeActions=efActions(typeBox.querySelector('.ef-actions'),{isDirty:()=>!!typeEditor?.dirty()});
-      const typeDiscard=()=>{typeEditor.reset();typeActions.sync();};
-      typeActions.discard.onclick=typeDiscard;
-      efMount(typeBox,{onChange:()=>typeActions.sync(),onEscape:typeDiscard});
-      if(!typeBox._efSynced){typeBox._efSynced=true;typeBox.addEventListener('change',()=>typeActions.sync());}
-      typeActions.sync();
-      el.querySelector('[data-save-type]').onclick=async()=>{
-        try{
-          const changes=taskTypeChanges(t,typeEditor.values());
-          if(!Object.keys(changes).length){toast('There are no type changes to save.');return;}
-          // Leaving Customer clears its profile and state, so that is confirmed first and sent explicitly.
-          if(!await typeEditor.confirmConversion())return;
-          again(t.id,{set:changes});
-        }catch(error){toast(error.message);}
-      };
-      el.querySelector('[data-task-read-email]')?.addEventListener('click',()=>{
-        if (embedded && typeof navigate === 'function') return navigate({type:'email', id:t.email_conversation_id, project_id:t.project_id ?? null, project_slug:project, label:'Historical email reference'});
-        return taskEmailOpen(t,project);
-      });
-      if(host && !embedded){
-        const actions=document.createElement('div');actions.className='task-inline-actions';
-        actions.innerHTML='<button type="button" class="quiet" data-task-back>Back</button>'+'<button type="button" class="quiet" data-task-move>Move to project…</button>';
-        actions.querySelector('[data-task-back]').onclick=()=>m.close();
-        const moveButton=actions.querySelector('[data-task-move]');if(moveButton)moveButton.onclick=startMove;
-        el.querySelector('.tdetail').prepend(actions);
-      }
-      // The record surface keeps its own conversation across same-record updates; otherwise it is mounted once.
-      const section = el.querySelector('[data-record-surface]'), kept = !!section?._recordSurface;
-      if (!kept && !embedded) progress = taskProgressMount(el.querySelector('#td-progress'), t, project, () => m.close());
-      if (special) {
-        surface = recordSurfaceMount(section, {task: {id: t.id, task_type: t.task_type, project_id: t.project_id ?? null, email_conversation_id: t.email_conversation_id}, project,
-          beforeNavigate: () => { m.close(); },
-          // A panel save updates this detail in place: the revision stays current and the conversation is never remounted.
-          onTask: fresh => {
-            Object.assign(t, fresh);
-            const title = el.querySelector('.dtitle'); if (title && fresh.title) { const live = title._ef; if (live && !live.dirty()) live.set(fresh.title); else if (live) live.saved = fresh.title; else title.value = fresh.title; }
-            refreshTasks();
-          },
-          openTask: link => { m.close(); return taskLinkOpen(link); }});
-        surface?.sync(t);
-        if (recordPanelOpen && !kept) surface?.open();
-      }
-      outcomes?.dispose();
-      if (typeof taskOutcomesMount === 'function') outcomes = taskOutcomesMount(el.querySelector('[data-task-outcomes]'), project, t);
-      taskLinksMount(el.querySelector('.task-cross-links'), project, t, {open: async link=>{
-        if (embedded && typeof navigate === 'function') return navigate({type:'task', id:link.id || link.task_id, project_id:link.project_id ?? null,
-          project_slug:link.project_slug ?? null, label:link.label || link.title || link.id || link.task_id});
-        m.close();await taskLinkOpen(link);
-      }});
-      if (embedded && typeof relatedMount === 'function') {
-        const hostRelated = el.querySelector('#td-work');
-        related?.dispose?.();
-        related = relatedMount(hostRelated, t) || null;
-      } else workRelatedChips(el.querySelector('#td-work'), project, 'tasks', t.id, () => m.close());
-      const blocked=el.querySelector('[data-blocked-by]');
-      if(blocked)Promise.all((t.blocked_by || []).map(async id=>{try{return await tFetchTask(project,id);}catch{return null;}})).then(tasks=>{
-        if(!m.el.isConnected)return;
-        blocked.replaceChildren();
-        tasks.forEach((dep,index)=>{
-          const button=document.createElement('button');button.type='button';button.className='chip task-blocked-chip';
-          if(dep){button.textContent=dep.title;button.onclick=()=>{void goTask(dep.id, dep.title).catch(error=>toast(uiFailure(error)));};}
-          else{button.textContent='Unavailable task';button.disabled=true;}
-          blocked.appendChild(button);if(index<tasks.length-1)blocked.append(' ');
-        });
-      });
-      el.querySelector('#td-snooze').onclick=()=>{
-        const popup=tControlPopover(el.querySelector('#td-snooze'),`${taskSnoozePicker(t)}<div class="task-popover-actions"><button type="button" class="btn" data-snooze-save>Apply</button></div>`,'Snooze task');
-        if(!popup)return;
-        const {el:pop,close}=popup;taskSnoozeWire(pop);
-        pop.querySelector('[data-snooze-save]').onclick=()=>{try{const snooze=taskSnoozeChange(pop,t);if(snooze!==undefined)again(t.id,{set:{snoozed_until:snooze}});close();}catch(error){const box=el.querySelector('#td-error');box.textContent=error.message;box.hidden=false;}};
-      };
-      el.querySelector('#td-reload').onclick = async()=>{try {const fresh=await tFetchTask(project,t.id);if(!m.el.isConnected)return;
-        if (onCanonical && await onCanonical(fresh, {reload: true})) return;
-        leave();tDetail(fresh,{...(host ? {host,onClose} : {}), ...(embedded ? {embedded:true,navigate,relatedMount} : {}), onMount, onCanonical});}catch(error){toast(uiFailure(error,{load:true}));}};
-      // The title is a field like the overview; Save writes it, Discard and Esc restore the Task's title.
-      const title = el.querySelector(".dtitle"), titleBox = title.closest('.dtitle-wrap');
-      const titleField = efField(title, {onChange: () => titleActions.sync()});
-      const saveTitle = () => {
-        const value = title.value.trim();
-        if (!value) { toast('A task needs a title.'); return; }
-        if (value !== t.title) again(t.id, { set: { title: value } }); else discardTitle();
-      };
-      const discardTitle = () => { titleField.reset(); titleActions.sync(); };
-      const titleActions = efActions(titleBox.querySelector('.ef-actions'), {isDirty: () => title.value.trim() !== t.title, onSave: saveTitle, onDiscard: discardTitle});
-      Object.assign(titleField.opts, {onEscape: discardTitle, onEnter: () => { if (!titleActions.el.hidden) saveTitle(); }});
-      titleField.saved = t.title;
-      const sb = el.querySelector("#td-status");
-      taskStateBind(sb, project, t);
-      if (sb) sb.onclick = () => dropdown(sb, T_STATES.filter(s => s !== 'needs_input').map(s => ({ value: s, label: T_LABEL[s], html: `<span class="towner">${tDotHtml(s)}<span class="tn">${T_LABEL[s]}</span></span>` })),
-        v => { if (v !== (t.work_status ?? t.status)) taskStateSet(project, t, v); }, t.work_status ?? t.status);
-      const wb = el.querySelector("#td-who");
-      wb.onclick = () => tChooseAssignees(t,owners=>again(t.id,{set:{owners}}),wb);
-      el.querySelector("#td-due").onchange = e => again(t.id, { set: { due: e.target.value || "" } });
-      const saveTags = el.querySelector('[data-tags-save]');
-      const picker = tagPickerMount(el.querySelector('[data-tag-picker]'), {project, labels: t.tags || [], label: 'Tags', onChange: labels => { saveTags.hidden = JSON.stringify(labels) === JSON.stringify(tagNormalize(t.tags || [])); }});
-      saveTags.onclick = () => again(t.id, { set: { tags: picker.labels() } });
-      tagPicker = picker;
-      el.querySelectorAll('[data-open-task]').forEach(button => button.onclick = async () => {
-        try { await goTask(button.dataset.openTask, button.title); }
-        catch (error) { toast(uiFailure(error)); }
-      });
-      el.querySelector('[data-task-follow]').onclick = async () => {
-        try { await workCall(project, 'tasks_follow', { task_id: t.id, following: !t.following }); await repaint(await tFetchTask(project, t.id)); }
-        catch (error) { const box = el.querySelector('#td-error'); box.textContent = uiFailure(error); box.hidden = false; }
-      };
-      el.querySelector('[data-parent-set]').onclick = () => workChooseTasks(project, [], chosen => {
-        const parent = chosen.find(task => task.id !== t.id);
-        if (parent) again(t.id, { set: { parent_id: parent.id } });
-      });
-      el.querySelector('[data-parent-clear]')?.addEventListener('click', () => again(t.id, { set: { parent_id: null } }));
-      const childAdd = el.querySelector('[data-child-add]');
-      childAdd.onclick = async () => {
-        const input = el.querySelector('.task-child-add input'), title = input.value.trim(); if (!title) return;
-        childAdd.disabled = true;
-        try { await workCall(project, 'tasks_create', { title, parent_id: t.id }); input.value = ''; await repaint(await tFetchTask(project, t.id)); }
-        catch (error) { const box = el.querySelector('#td-error'); box.textContent = uiFailure(error); box.hidden = false; }
-        finally { childAdd.disabled = false; }
-      };
-      if (drafts) {
-        const typed = drafts; drafts = null;
-        if (typed.title != null) { title.value = typed.title; titleField.edit(); title.dispatchEvent(new Event('input')); }
-        if (typed.tags) { picker.set(typed.tags); saveTags.hidden = taskSameValue(picker.labels(), tagNormalize(t.tags || [])); }
-        const controls = typeControls(el);
-        if (typed.type?.length === controls.length) controls.forEach((input, index) => {
-          const key = input.type === 'checkbox' ? 'checked' : 'value';
-          if (input[key] === typed.type[index]) return;
-          input[key] = typed.type[index]; input._ef?.edit();
-          for (const name of ['input', 'change']) input.dispatchEvent(new Event(name, {bubbles: true}));
-        });
-      }
-  };
-  if(host){
-    m={el:host,close:()=>{teardown();if(host.isConnected){host.replaceChildren();onClose?.();}}};
-    host.innerHTML=body;wire(host);
-    m.dirty=()=> {
-      if(typeEditor?.dirty?.()) return true;
-      const tags=host.querySelector('[data-tags-save]');
-      return !!tags && !tags.hidden || !!host.querySelector('.dtitle')?._ef?.dirty();
-    };
-  }else{
-    m=modal({
-      title: `Task · ${tProject(t).name || project}`, width: special ? 980 : 620, body,
-      actions: [
-        ...(embedded ? [] : [{ label: "Move to project…", onClick: startMove }]),
-        { label: "Close", onClick: close => close() },
-      ],
-      onOpen:wire, onClose:teardown,
-    });
+  const titleActions = efActions(find('.dtitle-wrap .ef-actions'), {isDirty: titleTyped, onSave: saveTitle, onDiscard: discardTitle});
+  Object.assign(titleField.opts, {onEscape: discardTitle, onEnter: () => { if (!titleActions.el.hidden) saveTitle(); }});
+
+  // ---- the type, overview and record fields. The editor compares with its own copy of the Task, brought up to date in `refresh`.
+  const TYPE_KEYS = ['id', 'task_type', 'record_type', 'overview', 'fields', 'customer_kind', 'customer_state', 'customer_profile', 'email_conversation_id'];
+  const typeValues = () => Object.fromEntries(TYPE_KEYS.map(key => [key, t[key]]));
+  const typeChanges = () => { try { return taskTypeChanges(typeTask, typeEditor.values()); } catch (_) { return null; } };
+  const typeBox = find('.task-type-detail');
+  let typeTask = typeValues(), typeEditor = null, typeActions = null;
+  function mountType() {
+    typeEditor?.dispose();
+    typeBox.innerHTML = `${taskTypeFields(typeTask)}${efActionsHtml({save:'data-save-type',discard:'data-type-discard'})}${t.email_conversation_id ? ` ${small('Historical email reference', 'data-task-read-email')}` : ''}`;
+    typeEditor = taskTypeMount(typeBox, project, typeTask, {saved: true});
+    const discard = () => { typeEditor.reset(); typeActions.sync(); };
+    typeActions = efActions(typeBox.querySelector('.ef-actions'), {isDirty: () => typeEditor.dirty(), onDiscard: discard, onSave: async () => {
+      try {
+        const changes = taskTypeChanges(typeTask, typeEditor.values());
+        // Leaving Customer clears its profile and state, so that is confirmed first and sent explicitly.
+        if (!Object.keys(changes).length || !await typeEditor.confirmConversion()) return;
+        void save(changes, 'the new details');
+      } catch (error) { tell(error.message, {error: true}); }
+    }});
+    efMount(typeBox, {onChange: () => typeActions.sync(), onEscape: discard});
   }
-  if(m && !m.dirty) m.dirty=()=> !!(typeEditor?.dirty?.() || (m.el?.querySelector('[data-tags-save]:not([hidden])')) || m.el?.querySelector('.dtitle')?._ef?.dirty());
-  if(m) m.changed = message => {
-    const box=m.el?.querySelector('#td-error');
-    if(box){box.textContent=message;box.hidden=false;}
-    // Make the existing explicit discard/reload action reachable from the changed-type
-    // notice; a user must not have to attempt a doomed Save just to reveal it.
-    const reload=m.el?.querySelector('#td-reload');
-    if(reload) reload.hidden=false;
+  typeBox.addEventListener('change', () => typeActions?.sync());
+  mountType();
+
+  // ---- saving: one write at a time, each against the revision the one before it returned. `set` may be a function of the Task as it
+  // is when its turn comes, so a list is changed and never replaced by an older one.
+  let queue = Promise.resolve(), writing = false;
+  const waiting = {};   // how many writes of a field are on their way
+  function save(set, what, field = '') {
+    waiting[field] = (waiting[field] || 0) + 1;
+    const run = queue.then(async () => {
+      try { return alive() && await write(set, what); }
+      catch (error) { failed(error); return false; }
+      finally { writing = false; waiting[field]--; if (alive()) showChoices(); }
+    });
+    queue = run;
+    return run;
+  }
+  async function write(change, what) {
+    if (Number(t.revision) !== whole) await readTask();
+    if (!alive()) return false;
+    const set = typeof change === 'function' ? change() : change;
+    writing = true;
+    const reply = await twrite(t, {set, expected_revision: whole},
+      (text, error) => tell(text, {error: true, latest: error.code === 'revision_conflict'}),
+      () => {
+        // What was sent is with the owner now; the page goes back to what the Task says until it is approved.
+        if ('title' in set && title.value.trim() === set.title) discardTitle();
+        if (taskSameValue(typeChanges(), set)) { typeEditor.reset(); typeActions.sync(); }
+        tell(`Waiting for approval: ${what}. This page changes once it is approved.`);
+      });
+    if (!alive() || !reply) return false;
+    settled();
+    const fresh = reply.task || await tFetchTask(project, t.id);
+    // The workspace owns a change of type: a handled result has replaced this page, or kept it on purpose.
+    if (onCanonical && await onCanonical(fresh, {reload: false, body: {set}})) return true;
+    refresh(fresh, set);
+    return true;
+  }
+
+  // ---- showing the Task as last read
+  const drawn = {};
+  function drawField(name) {
+    const cell = find(`[data-task-field="${name}"]`), html = fields[name][1]();
+    if (drawn[name] === html) return;
+    const box = cell.querySelector('.fld-value'), focused = box.contains(document.activeElement);
+    drawn[name] = html; box.innerHTML = html; cell.hidden = !html;
+    if (focused) box.querySelector('button, input')?.focus({preventScroll: true});
+  }
+  let tagPicker = null, tagsShown = [];
+  // The due date and the tags show the Task again, also after a choice was refused.
+  function showChoices() {
+    const due = find('#td-due');
+    if (!waiting.due && due.value !== (t.due || '')) due.value = t.due || '';
+    if (waiting.tags) return;
+    tagsShown = tagNormalize(t.tags || []);
+    if (!taskSameValue(tagPicker.labels(), tagsShown)) tagPicker.set(tagsShown);
+  }
+  function saveTags(labels) {
+    const added = labels.filter(label => !tagsShown.includes(label)), removed = tagsShown.filter(label => !labels.includes(label));
+    tagsShown = labels;
+    void save(() => ({tags: tagNormalize([...(t.tags || []).filter(label => !removed.includes(label)), ...added])}), 'the new tags', 'tags');
+  }
+  function draw() {
+    for (const name of Object.keys(fields)) drawField(name);
+    find('#td-who .v').textContent = tAssigneeNames(t);
+    // The values the type editor does not draw, an inactive record type's included, are listed read-only by their field id.
+    const extra = taskFieldsLeftOver(t).map(([key, value]) => `<div class="k">${esc(key)}</div><div class="v">${esc(String(value))}${taskContextLink(value)}</div>`).join('');
+    if (drawn.extra !== extra) find('[data-task-extra]').innerHTML = drawn.extra = extra;
+    const snooze = find('#td-snooze');
+    snooze.title = taskSnoozeLabel(t) || 'Later'; snooze.setAttribute('aria-pressed', String(taskSnoozed(t)));
+    tagPicker ||= tagPickerMount(find('[data-tag-picker]'), {project, labels: t.tags || [], label: 'Tags', onChange: saveTags});
+    showChoices();
+  }
+  // Take a newer copy of this Task; `sent` is what this page just saved. What is typed and not saved stays, for the new revision,
+  // and the page says so when someone else changed the same text meanwhile.
+  const settled = () => tell(overtaken && (titleTyped() || typeEditor.dirty()) ? 'This task was changed elsewhere while you were typing. Save keeps your version; Discard shows the new one.' : '');
+  function refresh(fresh, sent = null) {
+    if (!alive() || Number(fresh.revision) < whole) return;
+    const typedTitle = titleTyped() && title.value.trim() !== sent?.title, typedType = typeEditor.dirty() && !taskSameValue(typeChanges(), sent);
+    const before = overtaken;
+    whole = Number(fresh.revision) || 0;
+    for (const key of Object.keys(t)) if (!(key in fresh) && key !== 'project') delete t[key];
+    Object.assign(t, fresh, {project: t.project || fresh.project});
+    Object.assign(t, taskStateObserve(project, t));
+    const values = typeValues(), changed = !taskSameValue(values, typeTask);
+    if (!sent && (typedTitle && t.title !== titleField.saved || typedType && changed)) overtaken = true;
+    titleField.set(t.title, {keepTyped: typedTitle && title.value.trim() !== t.title}); titleActions.sync();
+    Object.assign(typeTask, values);
+    const keepType = typedType && typeEditor.dirty();
+    if (!keepType && (changed || typeEditor.dirty())) mountType(); else typeActions.sync();
+    draw();
+    outcomes?.sync({...t}, {adopted: true});
+    if (!titleTyped() && !typeEditor.dirty()) overtaken = false;
+    if (overtaken !== before) settled();
+  }
+  async function readTask() { refresh(await tFetchTask(project, t.id)); return t; }
+  let outcomes = null, popup = null, overtaken = false;
+  draw();
+
+  // ---- status
+  const statusButton = find('#td-status');
+  let ready = false, statusFailed = false;
+  if (statusButton) {
+    taskStateBind(statusButton, project, t, snapshot => {
+      if (!ready || !alive()) return;
+      if (snapshot.error) { statusFailed = true; failed(snapshot.error); }
+      else if (statusFailed) { statusFailed = false; settled(); }
+      if (!snapshot.pending && !writing && Number(t.revision) !== whole) void readTask().catch(() => {});   // the next write reads again
+    });
+    statusButton.onclick = () => dropdown(statusButton, T_STATES.filter(s => s !== 'needs_input').map(s => ({ value: s, label: T_LABEL[s], html: `<span class="towner">${tDotHtml(s)}<span class="tn">${T_LABEL[s]}</span></span>` })),
+      v => { if (v !== (t.work_status ?? t.status)) taskStateSet(project, t, v); }, t.work_status ?? t.status);
+  }
+  ready = true;
+
+  // ---- choices
+  async function follow(button) {
+    button.disabled = true;
+    try { await workCall(project, 'tasks_follow', {task_id: t.id, following: !t.following}); await readTask(); settled(); }
+    catch (error) { failed(error); }
+    finally { button.disabled = false; }
+  }
+  // The same title keeps its request key, so a retry after a lost reply does not make a second child.
+  let childRequest = null;
+  async function addChild(button) {
+    const input = find('.task-child-add input'), text = input.value.trim(); if (!text || button.disabled) return;
+    if (childRequest?.title !== text) childRequest = {title: text, key: newRequestId()};
+    button.disabled = true;
+    try {
+      await workCall(project, 'tasks_create', {title: text, parent_id: t.id}, {idempotency_key: childRequest.key});
+      childRequest = null; if (input.value.trim() === text) input.value = '';
+      await readTask(); settled();
+    } catch (error) { failed(error); }
+    finally { button.disabled = false; }
+  }
+  function openSnooze(anchor) {
+    const later = until => { void save({snoozed_until: until}, 'the new time'); };
+    laterMenu(anchor, date => later(date.toISOString()), {clear: taskSnoozed(t) ? () => later(null) : null});
+  }
+  page.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || button.disabled) return;
+    if (button.matches('[data-open-task]')) void Promise.resolve(goTask(button.dataset.openTask, button.title)).catch(failed);
+    else if (button.matches('#td-who')) void tChooseAssignees(button, {project, read: readTask, why: () => line.textContent, save: (id, on) => save(() => {
+      const others = tAssigneeIds(t).filter(other => other !== id);
+      return {assignee_ids: on ? [...others, id] : others};
+    }, 'the new assignees')}).catch(failed);
+    else if (button.matches('#td-snooze')) openSnooze(button);
+    else if (button.matches('[data-task-follow]')) void follow(button);
+    else if (button.matches('[data-child-add]')) void addChild(button);
+    else if (button.matches('[data-parent-clear]')) void save({parent_id: null}, 'the removed parent');
+    else if (button.matches('[data-parent-set]')) workChooseTasks(project, [], chosen => {
+      const parent = chosen.find(task => task.id !== t.id);
+      if (parent) void save({parent_id: parent.id}, 'the new parent');
+    });
+    else if (button.matches('[data-task-read-email]')) navigate({type: 'email', id: t.email_conversation_id, project_id: t.project_id ?? null, project_slug: project, label: 'Historical email reference'});
+    else if (button === reload) void (async () => {
+      reload.disabled = true;
+      try {
+        const fresh = await tFetchTask(project, t.id);
+        if (!alive() || onCanonical && await onCanonical(fresh, {reload: true})) return;
+        refresh(fresh); settled();
+      } catch (error) { tell(uiFailure(error, {load: true}), {error: true, latest: true}); }
+      finally { reload.disabled = false; }
+    })();
+  });
+  page.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target.matches('.task-child-add input')) { event.preventDefault(); void addChild(find('[data-child-add]')); }
+  });
+  page.addEventListener('change', event => {
+    if (!event.target.matches('#td-due')) return;
+    // A year typed digit by digit passes through 0002 and 0202 before it is the one meant.
+    const due = event.target.value;
+    if (due !== (t.due || '') && (!due || due >= '1000')) void save({due}, 'the new due date', 'due');
+  });
+
+  // ---- the parts with their own reads
+  if (typeof taskOutcomesMount === 'function') outcomes = taskOutcomesMount(find('[data-task-outcomes]'), project, {...t}, {onTask: fresh => refresh(fresh)});
+  taskLinksMount(find('.task-cross-links'), project, t, {onTask: fresh => refresh(fresh), open: link => navigate({type: 'task', id: link.id || link.task_id, project_id: link.project_id ?? null,
+    project_slug: link.project_slug ?? null, label: link.label || link.title || link.id || link.task_id})});
+  const related = relatedMount?.(find('#td-work'), t) || null;
+
+  const controller = {
+    el: host, refresh,
+    dirty: () => titleTyped() || typeEditor.dirty() || !!find('.task-child-add input')?.value.trim(),
+    // The workspace found a newer version it did not open here, such as another type.
+    changed: message => tell(message, {error: true, latest: true}),
+    close() {
+      popup?.close(); related?.dispose?.(); outcomes?.dispose(); typeEditor.dispose();
+      if (host.contains(page)) host.replaceChildren();
+    },
   };
-  onMount?.(m);
-  return m;
+  onMount?.(controller);
+  return controller;
 }
 
 function tControlPopover(anchor,html,label) {
@@ -908,38 +638,38 @@ function tControlPopover(anchor,html,label) {
   return {el,close};
 }
 
-async function tChooseAssignees(task,onSave,anchorEl=null) {
-  if(!anchorEl)return;
-  let choices;
-  try { choices=await tWhoItems(tSlug(task)); } catch(error){ toast(uiFailure(error,{load:true})); return; }
-  if(!anchorEl.isConnected)return;
-  const current=tAssignees(task),selected=new Set();
-  for(const owner of current){
-    const choice=choices.find(item=>item.value && (item.value===owner || item.owner===owner));
-    if(choice)selected.add(choice.value);
-    else{selected.add(owner);choices.push({value:owner,label:'Unavailable assignee',html:`<span class="towner"><span class="tn">Unavailable assignee</span></span>`});}
-  }
-  const popup=tControlPopover(anchorEl,`<fieldset class="task-assignee-choices"><legend>Assignees</legend>${choices.map(choice=>`<label><input type="checkbox" value="${esc(choice.value)}" ${selected.has(choice.value)?'checked':''}><span>${choice.html || esc(choice.label)}</span></label>`).join('')}</fieldset><div class="task-popover-actions"><button type="button" class="quiet" data-assignee-cancel>Cancel</button><button type="button" class="btn" data-assignee-save>Apply</button></div>`,'Assignees');
-  if(!popup)return;
-  const {el:menu,close}=popup;
-  menu.querySelectorAll('input').forEach(input=>input.onchange=()=>{
-    if(!input.value && input.checked){selected.clear();menu.querySelectorAll('input').forEach(other=>{other.checked=other===input;});}
-    else {input.checked?selected.add(input.value):selected.delete(input.value);const none=menu.querySelector('input[value=""]');if(none)none.checked=!selected.size;}
-  });
-  menu.querySelector('[data-assignee-cancel]').onclick=close;
-  menu.querySelector('[data-assignee-save]').onclick=()=>{const values=[...selected].filter(Boolean);close();onSave(values);};
+// Pick who a Task is assigned to; each tick saves one change, `save(id, on)`. The Task is read again when the picker opens, and
+// someone the project no longer offers stays in the list, named and ticked, until the owner takes them off.
+async function tChooseAssignees(anchor, {project, read, save, why}) {
+  if (anchor._taskPopover?.isConnected) { anchor._taskPopover.hidePopover(); return; }
+  anchor.setAttribute('aria-busy', 'true');
+  let offered, task;
+  try { [{assignees: offered}, task] = await Promise.all([workCall(project, 'assignees_list'), read()]); }
+  finally { anchor.removeAttribute('aria-busy'); }
+  if (!anchor.isConnected) return;
+  const now = tPeople(task);
+  if (!now) throw new Error('Could not read who this task is assigned to, so it cannot be changed here.');
+  const people = (offered || []).map(person => ({...person, name: person.display_name || person.name}));
+  for (const person of now) if (!people.some(other => other.id === person.id)) people.push({...person, gone: true});
+  const note = person => person.gone ? 'no longer available' : person.is_owner ? 'owner' : '';
+  const popup = tControlPopover(anchor, `<fieldset class="task-assignee-choices"><legend>Assignees</legend>${people.map(person => `<label><input type="checkbox" value="${esc(person.id)}" ${tAssigneeIds(task).includes(person.id) ? 'checked' : ''}><span class="towner">${tPersonAvatar(person)}<span class="tn">${esc(tPersonName(person))}</span>${note(person) ? `<small class="muted">${note(person)}</small>` : ''}</span></label>`).join('')}</fieldset><p class="ferr" role="alert" hidden></p><div class="task-popover-actions"><button type="button" class="btn-line btn-sm" data-assignee-done>Done</button></div>`, 'Assignees');
+  if (!popup) return;
+  const boxes = [...popup.el.querySelectorAll('input')], problem = popup.el.querySelector('.ferr');
+  let waiting = 0;
+  for (const box of boxes) box.onchange = async () => {
+    problem.hidden = true; waiting++;
+    const saved = await save(box.value, box.checked);
+    waiting--;
+    if (!popup.el.isConnected) return;
+    if (!saved) { problem.textContent = why() || 'This was not saved.'; problem.hidden = false; }
+    // Once nothing is on its way, the boxes show who is assigned now.
+    if (!waiting) for (const other of boxes) other.checked = tAssigneeIds(task).includes(other.value);
+  };
+  popup.el.querySelector('[data-assignee-done]').onclick = popup.close;
 }
 
 // ---------------------------------------------------------------- wiring
-function tWireHead(p, from, onTab = tSetView) {
-  const add=p.querySelector("#task-new");if(add)add.onclick=()=>tOpenAdd();
-  const s = p.querySelector("#tsearch");
-  const snoozeFilter = p.querySelector('#task-snooze-filter');
-  if (snoozeFilter) snoozeFilter.onchange = () => { tSnoozeFilter = snoozeFilter.value; paintTasks(); };
-  if (s) {
-    s.oninput = () => { clearTimeout(tSearchT); tSearchT = setTimeout(() => { tSearch = s.value; paintTasks(); }, 80); };
-    s.onkeydown = e => { if (e.key === "Escape") { e.stopPropagation(); s.value = ""; tSearch = ""; paintTasks(); s.blur(); } };
-  }
+function tWireHead(p, from, onTab) {
   const tabs = [...p.querySelectorAll(".ttab")];
   const select = v => {
     onTab(v);
@@ -978,7 +708,6 @@ function moveTInd(p, from) {
   ind.style.width = `${on.offsetWidth}px`;
   ind.style.transform = `translateX(${on.offsetLeft - ind.offsetLeft}px)`;
 }
-window.addEventListener("resize", () => { const p = $("#taskspanel"); if (p && p.querySelector(".ttabs")) moveTInd(p, tView); });
 
 // Presentation subtypes share Task identity, permissions, state and discussion.
 const TASK_TYPE_LABELS = {task: 'Task', story: 'Story', customer: 'Customer', email: 'Email'};
@@ -1081,7 +810,7 @@ function customerStatesMount(root, project) {
     } catch (error) {
       if (own !== generation || !root.isConnected) return;
       status.textContent = 'State suggestions unavailable. ';
-      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'quiet'; retry.textContent = 'Retry'; retry.onclick = load;
+      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn-line btn-sm'; retry.textContent = 'Try again'; retry.onclick = load;
       status.append(retry);
     }
   }
@@ -1207,7 +936,7 @@ function taskTypeMount(host, project, task = {}, {saved = false, sameBase = fals
       const panel=document.createElement('section');panel.className='task-type-confirm';panel.setAttribute('aria-label','Remove customer details?');
       const heading=document.createElement('h3');heading.textContent='Remove customer details?';
       const text=document.createElement('p');text.textContent=message;
-      const cancel=document.createElement('button');cancel.type='button';cancel.className='quiet';cancel.textContent='Cancel';
+      const cancel=document.createElement('button');cancel.type='button';cancel.textContent='Cancel';
       const accept=document.createElement('button');accept.type='button';accept.className='btn';accept.textContent='Change type';
       panel.append(heading,text,cancel,accept);children.forEach(({node})=>{node.hidden=true;node.inert=true;});host.append(panel);
       return new Promise(resolve=>{
@@ -1260,7 +989,7 @@ function taskEmailOpen(task) {
 // The Project creation controller owns only its Focus content. No callback or
 // DOM node crosses from an embedded document into the parent.
 function taskProjectCreateMount(host, session, project, initial, onCreated) {
-  host.innerHTML = `<section class="task-create-project"><form data-project-create><label>Title<input class="inp" name="title" required maxlength="1000" value="${esc(initial.title || '')}" autocomplete="off"></label>${taskTypeFields(initial)}<p class="ferr" role="alert" data-project-error hidden></p><div class="task-inline-actions"><button type="button" class="quiet" data-project-cancel>Cancel</button><button type="submit" class="btn" data-project-submit>Create</button></div></form><section data-project-discard hidden aria-label="Discard task draft"><p data-project-discard-message></p><button type="button" class="quiet" data-project-keep>Keep editing</button><button type="button" class="btn" data-project-discard-confirm>Discard</button></section></section>`;
+  host.innerHTML = `<section class="task-create-project"><form data-project-create><label>Title<input class="inp" name="title" required maxlength="1000" value="${esc(initial.title || '')}" autocomplete="off"></label>${taskTypeFields(initial)}<p class="ferr" role="alert" data-project-error hidden></p><div class="task-inline-actions"><button type="button" data-project-cancel>Cancel</button><button type="submit" class="btn-main" data-project-submit>Create</button></div></form><section data-project-discard hidden aria-label="Discard task draft"><p data-project-discard-message></p><button type="button" class="btn-main" data-project-keep>Keep editing</button><button type="button" class="btn-line" data-project-discard-confirm>Discard</button></section></section>`;
   const form = host.querySelector('[data-project-create]'), error = host.querySelector('[data-project-error]');
   const panel = host.querySelector('[data-project-discard]'), submit = host.querySelector('[data-project-submit]');
   const editor = taskTypeMount(form, project, initial);
@@ -1316,6 +1045,12 @@ function taskProjectCreateMount(host, session, project, initial, onCreated) {
       onCreated?.(task);
     } catch (failure) {
       if (!alive) return;
+      if (failure.code === 'signoff_required') {
+        // The request is stored and waits for a decision; sending it again would ask twice.
+        submission = null; session.setBeforeLeave(null); await session.close();
+        say('Waiting for approval. The task is created once it is approved.');
+        return;
+      }
       const uncertain = [408,429].includes(failure.httpStatus) || failure.httpStatus >= 500 || ['request_timeout','invalid_response'].includes(failure.code);
       const decided = !uncertain && ['validation_error','forbidden','not_found','revision_conflict'].includes(failure.code);
       if (decided) submission = null;
@@ -1333,12 +1068,12 @@ async function taskCreateProjectOpen(request, onCreated = null) {
   const slug = request?.project_slug, id = request?.project_id;
   let initial;
   try { initial = JSON.parse(JSON.stringify(request?.initial || {})); }
-  catch (_) { toast('This task draft is unavailable.'); return null; }
+  catch (_) { say('This task draft is unavailable.', {error: true}); return null; }
   if (typeof embeddedAgentPane !== 'undefined' && embeddedAgentPane) {
     return parent.taskCreateProjectOpen({project_slug:slug,project_id:id,initial});
   }
   const project = (state.projects || []).find(b => b.slug === slug && (b.id ?? b.project_id) === id);
-  if (!project || !slug || id == null) { toast('This task’s project is unavailable.'); return null; }
+  if (!project || !slug || id == null) { say('This task’s project is unavailable.', {error: true}); return null; }
   const origin = document.activeElement;
   return window.focusExpansion.open({title:'New task', mount(host, session) {
     return taskProjectCreateMount(host, session, slug, initial, task => {
@@ -1348,32 +1083,7 @@ async function taskCreateProjectOpen(request, onCreated = null) {
 }
 window.taskCreateProjectOpen = taskCreateProjectOpen;
 
-function taskCreateDialog(slug, {parentId=null, onCreated=null, initial={}} = {}) {
-  if (slug && !parentId) {
-    const project = (state.projects || []).find(b => b.slug === slug);
-    if (!project || (project.id ?? project.project_id) == null) { toast('This task’s project is unavailable.'); return null; }
-    return taskCreateProjectOpen({project_slug:slug,project_id:project.id ?? project.project_id,initial}, onCreated);
-  }
-  let editor, submission=null, busy=false;
-  modal({title:'New task',width:620,stack:true,body:`<form data-task-create><label>Title<input class="inp" name="title" required maxlength="1000" value="${esc(initial.title || '')}" autocomplete="off"></label>${taskTypeFields(initial)}<button type="submit" hidden>Create</button><p class="ferr" role="alert" hidden></p></form>`,
-    actions:[{label:'Cancel',onClick:close=>close()},{label:'Create',primary:true,onClick:async(close,el)=>{
-      if(busy)return;
-      const form=el.querySelector('form'),error=form.querySelector('[role="alert"]');
-      try{
-        if(!submission){
-          if(!form.reportValidity())return;
-          const fields=editor.values(),title=form.elements.title.value.trim();
-          busy=true;
-          const {assignees}=await workCall(slug,'assignees_list');
-          const owner=assignees.find(person=>person.is_owner);
-          submission={title,...fields,assignee_ids:owner?[owner.id]:[],...(parentId?{parent_id:parentId}:{}),idempotency_key:newRequestId()};
-        }
-        busy=true;error.hidden=true;form.querySelectorAll('input,select,textarea,button').forEach(e=>e.disabled=true);
-        const {task}=await workCall(slug,'tasks_create',submission);
-        close();refreshTasks();onCreated?.(task);
-      }catch(err){error.textContent=submission?uiFailure(err):err.message;error.hidden=false;if(['validation_error','forbidden','not_found','revision_conflict'].includes(err.code))submission=null;}
-      finally{busy=false;if(!submission)form.querySelectorAll('input,select,textarea,button').forEach(e=>e.disabled=false);}
-    }}],onOpen:el=>{editor=taskTypeMount(el,slug,initial);el.querySelector('input').focus();el.querySelector('form').onsubmit=e=>{e.preventDefault();el.querySelector('.mfoot button:last-child')?.click();};}});
+function taskCreateDialog(slug, {onCreated = null, initial = {}} = {}) {
+  const project = (state.projects || []).find(b => b.slug === slug);
+  return taskCreateProjectOpen({project_slug: slug, project_id: project?.id ?? project?.project_id, initial}, onCreated);
 }
-
-// The owner drawer and its background polling have been retired.

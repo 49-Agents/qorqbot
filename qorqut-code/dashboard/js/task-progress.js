@@ -58,7 +58,7 @@ function taskActivityMount(host, task, project, adapter = {}) {
         list.append(node('h5', 'task-activity-date', day ? sjDayLabel(day, {year: 'numeric'}) : 'Undated'));
         previousDay = day;
       }
-      const row = node('details', 'task-activity-entry'); row.dataset.noteId = note.id; row.open = opened.has(note.id);
+      const row = node('details', 'task-activity-entry'); row.open = opened.has(note.id);
       const summary = node('summary');
       const label = node('span', 'task-activity-preview', messagePreview(note.body, note.summary) || 'Progress note');
       const actor = node('span', 'task-activity-actor', conversationPersonName(note));
@@ -133,25 +133,7 @@ function taskActivityMount(host, task, project, adapter = {}) {
   return {refresh: () => load(), dispose() { alive = false; generation++; referenceGeneration++; reader.dispose(); host.replaceChildren(); }};
 }
 
-// Legacy task details keep progress in a disclosure, separate from the private conversation.
-function taskProgressMount(host, task, project, beforeOpen) {
-  if (!host) return null;
-  host.replaceChildren();
-  const notes = conversationEl('details', 'task-progress-activity');
-  notes.append(conversationEl('summary', '', 'Activity'));
-  const activityHost = conversationEl('div'); notes.append(activityHost);
-  const chatHost = conversationEl('div'); host.append(notes, chatHost);
-  let activity = null;
-  notes.ontoggle = () => {
-    if (notes.open && !activity) activity = taskActivityMount(activityHost, task, project, {
-      openReference: ref => taskProgressOpenReference(project, ref, beforeOpen),
-    });
-  };
-  const conversation = conversationMount(chatHost, {type: 'task', id: task.id, project, revision: task.revision}, {related: true});
-  conversation.expand();
-  return {...conversation, dispose() { activity?.dispose(); conversation.dispose(); host.replaceChildren(); }};
-}
-
+// `beforeOpen`, when given, is asked first; false leaves the reference closed (the chat it came from is gone).
 async function taskProgressOpenReference(project, ref, beforeOpen) {
   if (ref.unavailable) return;
   if (ref.type === 'task') {

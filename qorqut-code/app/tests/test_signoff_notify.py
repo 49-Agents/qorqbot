@@ -3,7 +3,7 @@ import json
 import unittest
 
 import no_real_clients  # noqa: F401 - before every product import
-from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.contracts import DomainError, new_id, plain
 
 import test_signoff_acknowledge as fixture
 
@@ -96,6 +96,20 @@ class NotifyTests(unittest.TestCase):
         self.tick(HOUR_LATER)
         self.tick(HOUR_LATER)
         self.assertEqual(self.sent(), [('individual', [card])] * 2)
+
+    def test_a_card_without_a_notification_can_wait_and_only_its_owner_puts_it_off(self):
+        self.signoffs.clock = lambda: MORNING
+        ctx = self.coordinator()
+        card, _ = self.ask(ctx)
+        with self.assertRaises(DomainError) as refused:
+            self.signoffs.notifications.snooze(ctx, card, HOUR_LATER)
+        self.assertEqual(refused.exception.code, 'forbidden')
+        self.signoffs.notifications.snooze(self.ctx, card, HOUR_LATER)
+        with self.db.read() as uow:
+            row = uow.connection.execute('SELECT notify,snoozed_until FROM signoff_attention WHERE signoff_id=?', (card,)).fetchone()
+        self.assertEqual(tuple(row), (0, HOUR_LATER))
+        self.tick(HOUR_LATER)
+        self.assertEqual(self.sent(), [])
 
     def test_a_card_that_waits_long_is_in_the_summary_though_nobody_switched_it_on(self):
         self.signoffs.clock = lambda: BEFORE

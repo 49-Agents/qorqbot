@@ -156,7 +156,8 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
   background tabs.
 * The list shows every tab of the Shared browser, under every agent's Browser tab. The view does not know which tab
   belongs to which agent.
-* A stream ends when its tab closes or the connection drops; the dashboard does not reconnect by itself.
+* A stream ends when its tab closes or the connection drops. After a drop the dashboard closes the old view and opens one new
+  one by itself, and again when the owner returns to the tab or the network returns; otherwise the owner presses Reconnect.
 * The port is handed out only while the browser's supervisor reports `ready` (the exact supervised Chrome owns it); otherwise the
   route answers `browser_not_ready`. All four routes refuse a request that is not from this dashboard (`Sec-Fetch-Site` other
   than `same-origin`), as the change feed does.

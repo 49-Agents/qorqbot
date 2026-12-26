@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 global.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 global.safeLinkUrl = value => /^https?:\/\//.test(value) ? value : null;
+global.ageText = require('../js/relative-time.js').ageText;
 const update = require('../js/app-update.js');
 
 const available = {version: '1.8.0', notes_url: 'https://example.test/notes', url: 'https://example.test/download'};
@@ -68,7 +69,10 @@ test('a failed update closes the card and shows the result', async () => wholeRu
 
 test('every About row state has the specified text and action', () => {
   const cases = [
-    [view('idle', {available: null}), 'Qorqbot is up to date.', null, ''],
+    [view('idle', {available: null}), 'Not checked for updates yet.', 'check', 'Check now'],
+    [view('idle', {available: null, checked: {at: Date.now() / 1000 - 2 * 3600 - 60, failed: false}}), 'Up to date, checked 2 hours ago.', 'check', 'Check now'],
+    [view('idle', {available: null, checked: {at: null, failed: true}}), 'Couldn’t check for updates.', 'check', 'Check now'],
+    [view('idle', {available: null, checked: {at: Date.now() / 1000 - 3 * 86400 - 60, failed: true}}), 'Couldn’t check for updates. The last check was 3 days ago.', 'check', 'Check now'],
     [view(), 'Qorqbot 1.8.0 is available.', 'download', 'Download update'],
     [view('downloading', {progress: 42}), 'Downloading Qorqbot 1.8.0…', 'cancel', 'Cancel'],
     [view('verifying'), 'Checking the download…', null, ''],

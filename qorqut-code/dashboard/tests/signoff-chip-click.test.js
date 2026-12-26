@@ -45,7 +45,7 @@ async function paneWithLateTab(page) {
     document.querySelector('.agpad').outerHTML = '<div class="agsplit"><aside id="agpad" class="agpad" style="height:600px"></aside></div>';
     Object.assign(window, {matchMedia: () => ({matches: true}), testingModeEnabled: () => false, recordWorkspaceMount: () => ({isOpen: () => false, alive: () => true, dispose() {}}),
       T_VIEW_LABEL: {focus: 'Focus', work: 'Work'}, moveTInd() {}, tEmptyHtml: () => '', refreshTasks: async () => {}, agbrowserSurfaces: async p => ({agentId: p.agentId, browsers: [], desktop: null}),
-      tHead: ({view, views, bodyId}) => `<div class="thead">${views.map(v => `<button type="button" class="ttab${v === view ? ' on' : ''}" data-v="${v}">${v}</button>`).join('')}</div><div class="tbody" id="${bodyId}"></div>`,
+      tHead: ({view, views, bodyId}) => `<div class="thead"><div class="ttabs">${views.map(v => `<button type="button" class="ttab${v === view ? ' on' : ''}" data-v="${v}">${v}</button>`).join('')}</div></div><div class="tbody" id="${bodyId}"></div>`,
       tWireHead: (p, from, onTab) => p.querySelectorAll('.ttab').forEach(tab => { tab.onclick = () => onTab(tab.dataset.v); })});
     state.scope = 'global'; state.globalTab = 'agents';
     const send = window.fetch;

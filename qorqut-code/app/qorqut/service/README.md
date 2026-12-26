@@ -187,7 +187,7 @@ and graph-edit port set, and one `Context`/`Pipeline` over `InstancePaths.contex
 Composition is inert; `runtime.context_services` (`start()`, bounded `stop(timeout=…)`, `wake()`, `diagnostics()`) is started and
 stopped only by the owner of the instance lifetime, registers the dedicated driver `system` principal, and never initializes a
 missing Context. `--context-config` names an explicit JSON file of the library's `RunnerConfig` fields, which then decides alone;
-without it, filing follows the owner's Context filing row in Settings > Model/Provider (`shared_context/filing_client.py`,
+without it, filing follows the owner's Context filing row in Settings > Agents (`shared_context/filing_client.py`,
 `<runtime>/context-filing.json`): Automatic by default, which files with the client Ordubashy uses (else whichever of Claude Code
 and Codex is ready), on `claude-sonnet-5-5` or `gpt-6.1-terra` unless the owner names a model, chosen again at every attempt
 and started with the owner's own sign-in, as an agent session is. The library's effort and limits apply either way. The old `qorqut-contextbase` package, `ContextBaseService` and `CONTEXT_FILER_MODE` are retired.

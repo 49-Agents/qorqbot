@@ -289,7 +289,7 @@ agent sessions start it.
 
 The library's default model is `gpt-6-astra`, effort `max`, standard service tier, with
 existing Codex authentication. (The Qorqbot host files with the client and model the
-owner chooses in Settings > Model/Provider, Automatic by default; see the host's
+owner chooses in Settings > Agents, Automatic by default; see the host's
 `shared_context/filing_client.py`.) Submit/retry accepts explicit `--model`,
 `--effort`, `--service-tier` (`default`, `priority`, or `ultrafast`), and `--codex`;
 there is no automatic provider/model fallback. Host installations can select the same

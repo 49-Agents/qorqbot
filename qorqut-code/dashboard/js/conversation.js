@@ -1,24 +1,24 @@
-// One owner–Ordubashy private conversation per source. Local drafts only, and no viewing telemetry
+// One owner–Ordubashy private conversation per source. Drafts stay in this browser, and no viewing telemetry
 // beyond the explicit private read acknowledgment. Record threads have exactly one channel: the owner's
 // default Ordubashy conversation. No request names an agent, peer or team channel; the host rejects any
 // other selector separately.
 const conversationStates = new Map();
 let conversationMountId = 0;
-// Inline Focus conversations dismiss on outside clicks, while their contents stay interactive.
-document.addEventListener('click',event=>{
-  // composedPath() is frozen at dispatch time: a reactive re-render can leave
-  // event.target detached, which would make a plain .contains(event.target)
-  // check wrongly read as "outside" and collapse the panel the click opened.
-  const path=event.composedPath();
-  for(const host of document.querySelectorAll('[data-inline-conversation]')) {
-    if(host._conversation?.dismissOnOutside===false)continue;
-    if(!path.includes(host.closest('.agfocus-card') || host) && host._conversation?.isExpanded())host._conversation.collapse();
-  }
-});
 function conversationKey(source) { return `${source.type}:${source.project || 'global'}:${source.id}`; }
+const conversationDrafts=typeof draftStore==='function'?draftStore('qorqut.draft.thread.'):null;
+// Keeps the unsent text for a reload, and a comment that may have arrived together with its request key, so that sending it again is
+// still the same request.
+function conversationKeep(s) {
+  const request=s.submission;
+  conversationDrafts?.save(s.source,s.text);
+  conversationDrafts?.save(`${s.source}:sending`,request?.body==null?'':JSON.stringify({text:request.text,body:request.body,idempotency_key:request.idempotency_key}));
+}
 // Shared state is keyed by source only: one draft, cursor and retry per record thread.
 function conversationNewState(source) {
-  return {source:conversationKey(source),text:'',files:[],notes:[],participants:[],loaded:false,before:null,mounts:new Set(),conversation:null,readState:null};
+  const key=conversationKey(source);
+  let submission=null;
+  try {const kept=conversationDrafts?.read(`${key}:sending`);if(kept)submission={...JSON.parse(kept),files:[]};} catch(_) {}
+  return {source:key,text:submission?submission.text:conversationDrafts?.read(key) || '',submission,files:[],notes:[],participants:[],loaded:false,before:null,mounts:new Set(),conversation:null,readState:null};
 }
 function conversationState(source) {
   const key=conversationKey(source);
@@ -60,7 +60,7 @@ async function conversationPrivateCall(source,adapter,operation,args,options={})
     {scope:global?'global':'project',source:conversationPrivateSource(source,adapter),...args,...options})));
 }
 // Fixed, user-facing text for thread failures. Transport errors never reach the UI.
-const CONVERSATION_TEXT = {load:"Couldn't load. Try again",unconfirmed:"Couldn't confirm delivery. Retry Send",changed:'Conversation changed. Review it before sending again',blocked:"Can't send here"};
+const CONVERSATION_TEXT = {load:"Couldn't load this conversation.",unconfirmed:"Couldn't confirm that your comment arrived.",changed:'This conversation changed. Review it before you send again.'};
 // Send refusals that mean the source changed under the draft: the retry is dropped and the owner must review.
 // Errors meaning the source itself is gone or no longer readable by this owner.
 const CONVERSATION_GONE = ['forbidden','not_found','policy_denied','invalid_principal'];
@@ -99,8 +99,7 @@ function conversationEntries(notes,adapter,linked=new Set()) {
     const system=note.entry_kind==='system',owner=!system && (note.is_owner ?? (note.author_kind==='human'));
     const entry={key:note.id,speaker:system?'notice':owner?'user':'agent',text:note.body || '',timestamp:note.created_at,
       recorder:note.recorder_kind==='agent'?'agent':undefined,
-      ...conversationNoteRefs(note,linked),
-      actions:note.parent_event_id && adapter.openParent?[{key:'parent',label:'About an earlier entry'}]:[]};
+      ...conversationNoteRefs(note,linked),actions:[]};
     if(note.title && note.title!=='Message')entry.title=note.title;
     // Consecutive messages from the same sender share one header.
     const sender=system?null:`${note.author_id || note.created_by || ''}:${note.recorder_id || ''}`;
@@ -200,12 +199,9 @@ function conversationInputMount(host,options={}) {
 }
 // ---- Task context and optional reference readers. Presentation only: both are read-only views over canonical
 // reads, built from text nodes or the shared safe renderer, and neither enters the private message store.
-function conversationEl(tag,cls,text) {
-  const node=document.createElement(tag);
-  if(cls)node.className=cls;
-  if(text!=null)node.textContent=text;
-  return node;
-}
+// The name connectors use for `elt`.
+function conversationEl(tag,cls,text) {return elt(tag,cls,text);}
+// The date in the Fastmail extension's email reader.
 function conversationWhen(value) {
   const date=value?new Date(value):null;
   return date && !Number.isNaN(date.getTime())?date.toLocaleString([],{dateStyle:'medium',timeStyle:'short'}):'';
@@ -282,8 +278,8 @@ function conversationMount(host,source,adapter={}) {
     composerHost=document.createElement('div');composerHost.className='conversation-inline-compose';
     host.append(composerHost);
   }
-  const composerLabel=adapter.inlineComposer?(adapter.ariaLabel ?? 'Leave a comment'):'Message';
-  const defaultPlaceholder=()=>adapter.inlineComposer?(adapter.placeholder ?? 'Message Ordubashy…'):'Message…';
+  const composerLabel=adapter.inlineComposer?'Leave a comment':'Message';
+  const defaultPlaceholder=()=>adapter.inlineComposer?'Message Ordubashy…':'Message…';
   s.mounts.add(host);
   const sameState=mount=>mount.isConnected && mount.dataset.conversation===key;
   // Silent for every mounted view of this exact state; a view whose text already matches keeps its caret.
@@ -295,11 +291,19 @@ function conversationMount(host,source,adapter={}) {
       filesDisabled:!!s.sending || !!s.submission,attachments:s.files.map(item=>({key:item.key,name:item.file.name})),
       sendLabel:s.submission?'Retry Send':'Send',placeholder:defaultPlaceholder(),ariaLabel:composerLabel,maxLength:20000};
   }
-  function renderComposer() {if(!disposed)chat.render({composer:composerState()},{scroll:'preserve'});}
+  function renderComposer() {
+    if(disposed)return;
+    chat.render({composer:composerState()},{scroll:'preserve'});
+    // Every view of this thread says while a comment's outcome is unknown, also after a reload.
+    const unknown=!!s.submission && !s.sending;
+    if(unknown===(errorText===CONVERSATION_TEXT.unconfirmed))return;
+    if(unknown)setError(CONVERSATION_TEXT.unconfirmed,()=>submit());else clearError();
+  }
   function syncSending() {
     for(const mount of s.mounts)if(sameState(mount))mount._conversation?._renderComposer();
   }
-  function setError(text) {errorText=text;if(!disposed)chat.render({banner:{text,role:'alert'}},{scroll:'preserve'});}
+  // `again` puts a "Try again" button beside the words.
+  function setError(text,again) {errorText=text;if(!disposed)chat.render({banner:{text,role:'alert',actions:again?[{label:'Try again',run:again}]:[]}},{scroll:'preserve'});}
   const clearError=()=>{if(errorText)setError('');};
   let painted='';
   function paint(mode='auto') {
@@ -360,7 +364,7 @@ function conversationMount(host,source,adapter={}) {
       if(!parsed){setError('This email reference is unavailable.');return;}
       try {if(typeof extensionsLoad==='function')await extensionsLoad();}
       catch(_) {
-        if(current() && generation===referenceGeneration)setError('This email reader is unavailable. Try again.');
+        if(current() && generation===referenceGeneration)setError('This email reader is unavailable.',()=>openRef(ref));
         return;
       }
       if(!current() || generation!==referenceGeneration)return;
@@ -371,7 +375,7 @@ function conversationMount(host,source,adapter={}) {
       viewEl.hidden=true;referenceReader.open(parsed);paintContext();
       return;
     }
-    return Promise.resolve(adapter.openReference?adapter.openReference(ref):taskProgressOpenReference(ref.project_slug ?? source.project,ref)).catch(()=>setError(CONVERSATION_TEXT.load));
+    return adapter.openReference?adapter.openReference(ref):taskProgressOpenReference(ref.project_slug ?? source.project,ref);
   }
   let relatedPending=false,relatedGeneration=0;
   // Later related pages follow the existing feed viewport: reaching the end again after leaving it loads exactly
@@ -425,14 +429,14 @@ function conversationMount(host,source,adapter={}) {
         ctx=context;ctxPages=contextPages;ctxError=false;
         paintContext();
       }
-      paint();adapter.onRelated?.(s.related);
+      paint();
     } catch(e) {
       if(!current() || generation!==relatedGeneration)return;
       s.related=[];relatedReady=false;s.relatedOffset=null;s.relatedPages=0;
       if(CONVERSATION_GONE.includes(e.code))dropContext();
       else if(more)relatedBlocked=true;
       else if(source.type==='task'){ctxError=true;paintContext();}
-      paint();adapter.onRelated?.([]);
+      paint();
     } finally {relatedPending=false;}
   }
   // Acknowledge only what the server has already returned to this owner, and only
@@ -466,11 +470,12 @@ function conversationMount(host,source,adapter={}) {
   }
   async function load(more=false,options={}) {
     if(!current() || s.loading)return;
-    s.loading=true;s.loadOwner=view;clearError();
+    s.loading=true;s.loadOwner=view;
     s.refreshAfterSend=false;
     try {
       const result=await conversationPrivateCall(source,adapter,'owner_conversation_get',{limit:20,...(more && s.before?{before:s.before}:{})});
       if(!current())return;
+      if(errorText===CONVERSATION_TEXT.load)clearError();
       s.conversation=result.conversation || null;s.readState=result.read_state || null;
       const data={notes:result.messages || [],next_before:result.next_before,participants:result.participants};
       s.participants=data.participants || s.participants;
@@ -487,11 +492,11 @@ function conversationMount(host,source,adapter={}) {
       if(!current())return;
       if(e.code==='record_moved')adapter.onMoved?.(e);
       if(CONVERSATION_GONE.includes(e.code)){
-        s.notes=[];s.related=[];relatedReady=false;dropContext();s.participants=[];s.loaded=false;s.before=null;adapter.onRelated?.([]);
+        s.notes=[];s.related=[];relatedReady=false;dropContext();s.participants=[];s.loaded=false;s.before=null;
         paint();
         adapter.onUnavailable?.(e);
       }
-      setError(CONVERSATION_TEXT.load);
+      setError(CONVERSATION_TEXT.load,()=>load(more,options));
     } finally{
       if(s.loadOwner===view){s.loading=false;s.loadOwner=null;}
       // A send may finish while an earlier read is still in flight. Fetch again
@@ -500,40 +505,49 @@ function conversationMount(host,source,adapter={}) {
     }
   }
   async function submit() {
-    if(!current() || s.sending || (!s.text.trim() && !s.files.length))return;
+    if(!current() || s.sending || (!s.submission && !s.text.trim() && !s.files.length))return;
     s.sending=true;syncSending();clearError();
     let saved_=false;
     try {
       if(!s.submission)s.submission={text:s.text,files:[...s.files],idempotency_key:newRequestId()};
       const request=s.submission;
-      const references=[];
-      for(const item of request.files) {
-        if(!item.saved) {
-          try { item.saved=coreData(await conversationRequest(api('/root/thread-attachments',{method:'POST',
-            headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(item.file.name),'Idempotency-Key':item.key},body:item.file}))); }
-          catch(error){error.attachment=true;throw error;}
+      if(request.body==null) {
+        const references=[];
+        for(const item of request.files) {
+          if(!item.saved) {
+            try { item.saved=coreData(await conversationRequest(api('/root/thread-attachments',{method:'POST',
+              headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(item.file.name),'Idempotency-Key':item.key},body:item.file}))); }
+            catch(error){error.fileName=item.file.name;throw error;}
+          }
+          references.push(item.saved.reference);
         }
-        references.push(item.saved.reference);
+        const text=references.length?[request.text,references.join('\n')].filter(part=>part.trim()).join('\n\n'):request.text;
+        if(text.length>20000)throw Object.assign(new Error('Message too long'),{code:'message_too_long'});
+        // From here the comment may arrive whatever the answer is, so these exact words and their key are kept until it is known.
+        request.body=text;conversationKeep(s);
       }
-      const text=references.length?[request.text,references.join('\n')].filter(part=>part.trim()).join('\n\n'):request.text;
-      if(text.length>20000)throw Object.assign(new Error('Message too long'),{code:'message_too_long',attachment:true});
-      await conversationPrivateCall(source,adapter,'owner_conversation_send',{text},{idempotency_key:request.idempotency_key});
+      await conversationPrivateCall(source,adapter,'owner_conversation_send',{text:request.body},{idempotency_key:request.idempotency_key});
       const sent=new Set(request.files.map(item=>item.key));s.files=s.files.filter(item=>!sent.has(item.key));
-      s.text='';s.submission=null;saved_=true;syncDraft();
+      s.text='';s.submission=null;conversationKeep(s);saved_=true;syncDraft();
     } catch(e){
-      if(e.attachment){if(e.code==='message_too_long')s.submission=null;if(current())setError(e.code==='message_too_long'?'Shorten your message and try again.':"Couldn't attach the file. Retry Send");}
-      else if(current()){
-        if(CONVERSATION_REVIEW.includes(e.code)){s.submission=null;setError(CONVERSATION_TEXT.changed);}
-        else setError(s.submission?CONVERSATION_TEXT.unconfirmed:CONVERSATION_TEXT.blocked);
+      if(s.submission?.body==null) {
+        // Nothing was sent, so the text and the files can be changed again. A file that was uploaded is not uploaded twice.
+        s.submission=null;
+        if(current()) {
+          if(e.fileName)setError(`Couldn't attach ${e.fileName}.${e.code?` ${e.message}`:''}`,()=>submit());
+          else setError('Shorten your message and send it again.');
+        }
+      } else if(CONVERSATION_REVIEW.includes(e.code)) {
+        s.submission=null;conversationKeep(s);
+        if(current())setError(CONVERSATION_TEXT.changed);
       }
-    } finally{s.sending=false;syncSending();adapter.onInput?.();}
+    } finally{s.sending=false;syncSending();}
     // A confirmed write is complete. Refresh history without holding the
     // composer disabled, and preserve the same submission key on uncertain writes.
     if(saved_){s.refreshAfterSend=true;void load(false);adapter.onSent?.();}
   }
   function setUnread(value) {
     unreadDot.hidden=!value;
-    host.dataset.conversationUnread=value?'true':'false';
     // A button's aria-label replaces its subtree, so the state belongs in the name.
     toggle.setAttribute('aria-label',value?'Comment, unread private reply':'Comment');
   }
@@ -566,16 +580,16 @@ function conversationMount(host,source,adapter={}) {
     sourceKey:key,
     // A collapsed inline composer keeps the same shared banner beside its form so a failed send stays visible.
     ...(composerHost?{composerHost,bannerHost:composerHost}:{}),
-    onDraft:text=>{if(!current())return;s.text=text;syncDraft();adapter.onInput?.();},
+    onDraft:text=>{if(!current())return;s.text=text;conversationKeep(s);syncDraft();},
     onSubmit:()=>{void submit();},
     // Task threads (adapter.attachments) take files; they upload first and are sent as references.
     ...((adapter.attachments ?? source.type==='task')?{
       onFiles:files=>{
         if(!current() || s.sending || s.submission || !files.length)return;
         if(s.files.length+files.length>10 || files.some(file=>file.size>25*1024*1024)){setError('Choose up to 10 files, each 25 MB or smaller.');return;}
-        s.files.push(...files.map(file=>({key:newRequestId(),file})));clearError();syncSending();adapter.onInput?.();
+        s.files.push(...files.map(file=>({key:newRequestId(),file})));clearError();syncSending();
       },
-      onAttachmentRemove:key=>{if(s.sending || s.submission)return;s.files=s.files.filter(item=>item.key!==key);syncSending();adapter.onInput?.();},
+      onAttachmentRemove:key=>{if(s.sending || s.submission)return;s.files=s.files.filter(item=>item.key!==key);clearError();syncSending();},
     }:{}),
     onOlder:()=>{void load(true);},
     onViewportChange:()=>{captureScroll();maybeLoadRelatedPage();},
@@ -588,27 +602,24 @@ function conversationMount(host,source,adapter={}) {
     },
     // Only a record-pane host can supply Task navigation; other references keep their existing handler.
     onTask:adapter.openReference ? ref=>adapter.openReference(ref) : null,
-    onReference:ref=>{if(ref)void openRef(ref);},
-    onEntryAction:(actionKey,entryKey)=>{
+    onReference:ref=>ref?openRef(ref):undefined,
+    onEntryAction:actionKey=>{
       if(actionKey==='progress-more'){void loadEarlier();return;}
       // Switching between the owner's part and everything rereads the Task's notes from the start.
       if(actionKey==='working-notes'){s.allNotes=!s.allNotes;ctxPages=0;void loadRelated();return;}
-      if(actionKey==='context-retry'){void loadRelated();return;}
-      const note=actionKey==='parent'?s.notes.find(n=>n.id===entryKey):null;
-      if(note && adapter.openParent)Promise.resolve().then(()=>adapter.openParent(note)).catch(()=>setError(CONVERSATION_TEXT.load));
+      if(actionKey==='context-retry')void loadRelated();
     }});
   chat.setDraft(s.text);
   view=host._conversation={
-    dismissOnOutside:adapter.dismissOnOutside!==false,
     // Refresh must also revalidate a retained but hidden Chat: a source denial there has to
     // reach the host even though the pane is collapsed. A caller may explicitly request
     // acknowledgment, but load() never acknowledges a hidden conversation.
     refresh:(options={})=>{if(expanded){for(const view of signoffViews)void view.refresh();}return load(false,options);},
     isExpanded:()=>expanded,expand:()=>expand(true),collapse:()=>expand(false),
-    setUnread,
     // Message drafts are retained by source; embedded question edits belong to their mounted reader.
     canLeave:()=>!s.sending && ![...signoffViews].some(card=>card.hasUnsaved() || card.hasPendingWrite()),
-    hasDraft:()=>!!(s.text || s.files.length) || [...signoffViews].some(card=>card.hasUnsaved() || card.hasPendingWrite()),
+    // Words of the page around it, in this thread's own message line.
+    say:(text,options)=>chat.say(text,options),
     dispose:()=>{
       if(disposed)return;
       disposed=true;expanded=false;

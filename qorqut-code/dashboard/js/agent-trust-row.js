@@ -27,10 +27,10 @@ const agentTrustRow = (() => {
 
   const rowHtml = row => `<div class="st-row" data-atr-row="${esc(row.id)}" data-search="${esc((row.label + ' ' + row.help + ' ' + row.keywords).toLowerCase())}">
     <div class="st-row-text"><div class="st-label">${esc(row.label)}</div><div class="st-help">${esc(row.help)}</div></div>
-    <div class="st-control">${row.action ? `<button type="button" class="quiet" data-atr-action="${esc(row.action.id)}">${esc(row.action.label)}</button>` : ''}</div></div>`;
+    <div class="st-control">${row.action ? `<button type="button" class="btn-line btn-sm" data-atr-action="${esc(row.action.id)}">${esc(row.action.label)}</button>` : ''}</div></div>`;
 
   // Draws the rows into `container` while agents run in terminals, and again when the mode changes under it.
-  // Options (all optional): read, revoke, consent, isActive, onChange, toast.
+  // Options (all optional): read, revoke, consent, isActive, onChange.
   function mount(container, options = {}) {
     const read = options.read || defaultRead, revoke = options.revoke || defaultRevoke, consent = options.consent || defaultConsent;
     const isActive = options.isActive || active;
@@ -59,7 +59,7 @@ const agentTrustRow = (() => {
       if (id === 'retry') { failed = false; trust = null; paint(); void refresh(); return; }
       busy = true; button.disabled = true;
       try { if (id === 'revoke') await revoke(); else await consent(); }
-      catch (error) { options.toast?.(error.message); }
+      catch (error) { say(error.message, {at: container, error: true}); }
       busy = false;
       void refresh();
     });

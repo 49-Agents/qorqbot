@@ -192,7 +192,7 @@ function agbrowserTakeTab(p) {
 }
 // Switches the open agent pane to its Browser view, on this tab, whoever owns the tab (the owner's id is only checked for shape). With no
 // agent pane open, goes to the agents page without changing the saved selection and uses the pane that opens there. Never rejects: a
-// request that cannot be served says so in a toast and returns false. A pane that has not offered the Browser view yet is told it has one.
+// request that cannot be served says so and returns false. A pane that has not offered the Browser view yet is told it has one.
 async function agentBrowserOpenTab(agentId, tabId) {
   if (typeof embeddedAgentPane !== 'undefined' && embeddedAgentPane) return (await window.parent.agentBrowserOpenTab?.(agentId, tabId)) === true;
   if (typeof agentId !== 'string' || !agentId || typeof tabId !== 'string' || !AGBROWSER_TAB_ID.test(tabId)) return false;
@@ -212,7 +212,7 @@ async function agentBrowserOpenTab(agentId, tabId) {
     return false;
   } catch (_) {
     if (agbrowserTabWanted === wanted) agbrowserTabWanted = null;
-    toast(AGBROWSER_TAB_UNAVAILABLE);
+    say(AGBROWSER_TAB_UNAVAILABLE, {error: true});
     return false;
   }
 }

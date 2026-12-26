@@ -81,14 +81,16 @@ function globalAgentNavAvatar(agent) {
 }
 // Native popovers sit above the workspace without taking a layout column.
 // Hover spans the trigger and menu; native button activation also supports keyboard and touch.
+// The menu opens only when the pointer stays on the trigger this long, so passing over the corner does nothing.
+const AGENT_NAV_HOVER_MS = 150;
 function wireGlobalAgentNavOverlay(root) {
   const trigger=root.querySelector('[data-agent-nav-trigger]'), nav=root.querySelector('.agent-nav-overlay');
   const timeline=agentNavTimelineMount(nav);
-  let closeTimer;
+  let closeTimer, openTimer;
   const inside=target=>target instanceof Node && (trigger.contains(target) || nav.contains(target));
-  const open=()=>{clearTimeout(closeTimer);if(!nav.matches(':popover-open'))nav.showPopover();trigger.setAttribute('aria-expanded','true');};
+  const open=()=>{clearTimeout(closeTimer);clearTimeout(openTimer);if(!nav.matches(':popover-open'))nav.showPopover();trigger.setAttribute('aria-expanded','true');};
   // While the walkthrough points at something in the menu (globalAgentNavHold), leaving it does not close it.
-  const close=()=>{clearTimeout(closeTimer);if(nav.dataset.held!==undefined)return;if(nav.matches(':popover-open'))nav.hidePopover();trigger.setAttribute('aria-expanded','false');};
+  const close=()=>{clearTimeout(closeTimer);clearTimeout(openTimer);if(nav.dataset.held!==undefined)return;if(nav.matches(':popover-open'))nav.hidePopover();trigger.setAttribute('aria-expanded','false');};
   let keyboard=false;
   // When Escape closes the menu over a resting pointer, the browser reports that pointer as entering the trigger below.
   // Only a pointer that moved opens the menu.
@@ -99,9 +101,10 @@ function wireGlobalAgentNavOverlay(root) {
     host.onpointerenter=event=>{
       if(event.pointerType==='touch')return;
       const moved=place(event)!==resting;resting=place(event);
-      if(moved || nav.matches(':popover-open')){keyboard=false;open();}
+      if(nav.matches(':popover-open')){keyboard=false;open();}
+      else if(moved){keyboard=false;clearTimeout(openTimer);openTimer=setTimeout(open,AGENT_NAV_HOVER_MS);}
     };
-    host.onpointerleave=event=>{if(event.pointerType!=='touch' && !inside(event.relatedTarget)){resting='';clearTimeout(closeTimer);closeTimer=setTimeout(close,400);}};
+    host.onpointerleave=event=>{if(event.pointerType!=='touch' && !inside(event.relatedTarget)){resting='';clearTimeout(openTimer);clearTimeout(closeTimer);closeTimer=setTimeout(close,400);}};
     host.addEventListener('focusout',event=>{if(keyboard && !inside(event.relatedTarget))close();});
     host.onkeydown=event=>{
       keyboard=true;
@@ -115,7 +118,7 @@ function wireGlobalAgentNavOverlay(root) {
     const opened=nav.matches(':popover-open');trigger.setAttribute('aria-expanded',String(opened));
     if(opened){timeline.open();}else {clearTimeout(closeTimer);timeline.close();}
   });
-  return timeline;
+  return {setAgent:timeline.setAgent,close};
 }
 // The walkthrough holds the agent menu open while a step points at a button inside it. A held menu is a manual popover, so a
 // click elsewhere (the walkthrough's own buttons) does not dismiss it; releasing restores the usual hover menu.
@@ -152,7 +155,7 @@ const GLOBAL_MENU_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentCo
 async function agentProfileOpen(agentId) {
   if (embeddedAgentPane) return window.parent.agentWorkspaceEscape?.({agent: agentId});
   const agents = await loadGlobalAgentProfiles().catch(() => []);
-  if (!agents.some(agent => agent.agent_id === agentId && globalRosterAgent(agent))) { toast(GLOBAL_AGENT_UNAVAILABLE); return; }
+  if (!agents.some(agent => agent.agent_id === agentId && globalRosterAgent(agent))) { say(GLOBAL_AGENT_UNAVAILABLE); return; }
   ls('ag:scope:global', agentId);
   if (!await globalAgentsNavigate(agentId).catch(() => false)) await selectGlobal('agents');
 }
@@ -179,7 +182,7 @@ async function renderGlobalAgents(c) {
     agents = profiles.filter(globalRosterAgent).sort((a, b) => globalAgentNavRank(a) - globalAgentNavRank(b));
   } catch (error) {
     if (!current()) return;
-    c.innerHTML = `<section class="pane global-content"><div class="global-eyebrow">Global</div><h1>Agents</h1><p role="alert">${esc(uiFailure(error, {load: true}))}</p><button id="global-agents-retry">Retry</button></section>`;
+    c.innerHTML = `<section class="pane global-content"><div class="global-eyebrow">Global</div><h1>Agents</h1><p role="alert">${esc(uiFailure(error, {load: true}))}</p><button type="button" class="btn-line btn-sm" id="global-agents-retry">Try again</button></section>`;
     $('#global-agents-retry', c).onclick = () => renderGlobalAgents(c);
     return;
   }
@@ -189,7 +192,7 @@ async function renderGlobalAgents(c) {
   const shellMode = () => typeof agentMode !== 'undefined' && agentMode.terminals();
   const shellButton = () => `<button class="item agent global-workspace-terminal" type="button" data-global-agent="${GLOBAL_WORKSPACE_TERMINAL}" aria-pressed="false" data-tip="Terminal" aria-label="Terminal"><span class="nm">${GLOBAL_TERMINAL_ICON}<span class="agent-nav-label">Terminal</span></span></button>`;
   c.innerHTML = `<div class="split global-agents agsplit agent-nav-overlay-mode">
-    <button type="button" class="quiet agent-nav-trigger" data-agent-nav-trigger popovertarget="global-agent-navigation" aria-controls="global-agent-navigation" aria-expanded="false" aria-label="Agent navigation">${GLOBAL_MENU_ICON}</button>
+    <button type="button" class="quiet agent-nav-trigger" data-agent-nav-trigger aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown" popovertarget="global-agent-navigation" aria-controls="global-agent-navigation" aria-expanded="false" aria-label="Agent navigation">${GLOBAL_MENU_ICON}</button>
     <div class="listcol agent-nav-overlay" id="global-agent-navigation" popover="auto" role="navigation" aria-label="Agent navigation">
       <div class="global-nav-body">
         <div class="crows global-primary" id="global-primary-roster">
@@ -198,6 +201,7 @@ async function renderGlobalAgents(c) {
         <div class="crows global-workspace-links">
           <button class="item agent global-workspace-guide" type="button" data-global-guide data-tip="Walkthrough" aria-label="Walkthrough"><span class="nm">${GLOBAL_GUIDE_ICON}<span class="agent-nav-label">Walkthrough</span></span></button>${shellMode() ? shellButton() : ''}
           <button class="item agent global-workspace-settings" type="button" data-global-settings data-tip="Settings" aria-label="Settings"><span class="nm">${GLOBAL_ICONS.settings}<span class="agent-nav-label">Settings</span></span></button>
+          <p class="agent-nav-hint">${/Mac|iPhone|iPad/.test(navigator.platform || '') ? 'Option' : 'Alt'} + ↑ or ↓ switches agents</p>
         </div>
       </div></div>
     <section class="overseer-coming-soon" id="overseer-coming-soon" aria-label="Overseer" aria-live="polite" hidden>
@@ -206,14 +210,14 @@ async function renderGlobalAgents(c) {
         <p class="overseer-coming-soon-description">Overseer will be managing the agentic layer, tailoring Qorqbot for you on the lowest level.</p>
         <p class="overseer-coming-soon-hint">Available in testing mode only</p>
         <p class="overseer-coming-soon-error" role="alert" hidden></p>
-        <button class="quiet overseer-coming-soon-retry" type="button" hidden>Retry</button>
+        <button class="btn-line btn-sm overseer-coming-soon-retry" type="button" hidden>Try again</button>
       </div>
     </section>
     <section class="global-agent-session" aria-label="Agent session"><div class="chat agentchat" id="global-agent-chat"></div></section>
     <div class="agent-pane-divider" data-agent-pane-divider role="separator" aria-label="Chat and agent pane divider" aria-orientation="vertical" tabindex="0"></div>
     <aside class="tasks agpad" id="agpad" aria-label="Agent pane"></aside>
   </div>`;
-  const navTimeline=wireGlobalAgentNavOverlay($('.global-agents', c));
+  const navMenu=wireGlobalAgentNavOverlay($('.global-agents', c));
   const list = $('#global-agent-list', c), pane = $('#global-agent-chat', c), nav = $('.listcol', c);
   // The owner's workspace shell is an entry of this menu while agents run in terminals. A saved selection or a link that names it
   // while the menu has no such entry (or any other id that no longer exists) is not an error: it falls back to Ordubashy without a message.
@@ -252,8 +256,9 @@ async function renderGlobalAgents(c) {
     const name=agent ? agent.display_name || agent.name : shell ? 'Terminal' : 'Agents';
     trigger.innerHTML=agent ? globalAgentNavAvatar(agent) : shell ? GLOBAL_TERMINAL_ICON : GLOBAL_MENU_ICON;
     trigger.dataset.selectedAgent=selected;
-    navTimeline.setAgent(agent);
+    navMenu.setAgent(agent);
     trigger.setAttribute('aria-label',`Agent navigation, ${name} selected`);
+    if (typeof replyNotifications !== 'undefined') replyNotifications.paint();
     globalAgentGazeRefresh?.();
   };
 
@@ -392,12 +397,22 @@ async function renderGlobalAgents(c) {
   });
   nav.querySelector('[data-global-settings]').onclick = () => goGlobalTab('settings');
   nav.querySelector('[data-global-guide]').onclick = () => onboarding.open();
+  const pick = id => select(workspaceShell(id) ? GLOBAL_WORKSPACE_TERMINAL : agents.find(a => a.agent_id === id));
   nav.querySelector('.global-nav-body').onclick = event => {
     const button = event.target.closest('[data-global-agent]');
     if (!button) return;
     const id = button.dataset.globalAgent;
     if (event.ctrlKey || event.metaKey) { event.preventDefault(); agentOpenTab(id); return; }
-    select(workspaceShell(id) ? GLOBAL_WORKSPACE_TERMINAL : agents.find(a => a.agent_id === id));
+    // The menu closes once the agent is shown. A refused switch (unsaved work) leaves it open.
+    Promise.resolve(pick(id)).then(result => { if (result !== false && current() && selected === id) navMenu.close(); });
+  };
+  // Alt+Up and Alt+Down (js/agent-shortcuts.js) walk the menu's entries in their order, with the menu open or closed.
+  root.stepAgent = step => {
+    const rows = [...nav.querySelectorAll('[data-global-agent]')], at = rows.findIndex(row => row.dataset.globalAgent === selected);
+    if (rows.length < 2) return;
+    const next = rows[(Math.max(0, at) + step + rows.length) % rows.length], inMenu = nav.contains(document.activeElement);
+    void pick(next.dataset.globalAgent);
+    if (inMenu) next.focus({preventScroll: true});
   };
   $('.global-agents', c).openAgent = async (id, {chat = false, view = null} = {}) => {
     ++selectionVersion;
@@ -437,11 +452,8 @@ async function renderGlobalAgents(c) {
   // Journal is a Testing mode view: a legacy link or stored descriptor for it opens the agent's default view while Testing mode is off.
   if (request?.view === 'journal' && !testingModeEnabled()) { request = null; agentWorkspaceStore(null); }
   const target = savedShell ? (staleShell ? undefined : GLOBAL_WORKSPACE_TERMINAL) : agents.find(a => a.agent_id === remembered);
-  // A stored Project descriptor for an agent whose pane no longer offers it opens the shared Tables for a table selection,
-  // and is otherwise dropped, leaving the agent on its own default view.
+  // A stored Project descriptor for an agent whose pane no longer offers it is dropped, leaving the agent on its own default view.
   if (request?.view === 'project' && target && !agentWorkspaceDescriptorRole('project', target.role?.id)) {
-    if (request.section === 'tables' || request.table) globalThis.ovOpen?.('tables', ['scope', 'table', 'mode'].some(key => request[key])
-      ? {scope: request.scope, id: request.table, mode: request.mode} : null);
     agentWorkspaceStore(null);
     request = null;
   }
@@ -451,11 +463,9 @@ async function renderGlobalAgents(c) {
     return;
   }
   // A saved or linked agent that is no longer an active global opens nothing of its own.
-  if (remembered && !target && !staleShell) toast(GLOBAL_AGENT_UNAVAILABLE);
-  // ?workspace= links translate at this boundary: Tables is a drawer tab (it opens Global's list); Calendar became a request above.
-  let linkedView = linkedWorkspace;
-  if (linkedView === 'calendar') linkedView = null;
-  else if (linkedView === 'tables') { linkedView = null; globalThis.ovOpen?.('tables', {scope: 'global'}); }
+  if (remembered && !target && !staleShell) say(GLOBAL_AGENT_UNAVAILABLE);
+  // ?workspace= links translate at this boundary: Tables has no view of its own; Calendar became a request above.
+  const linkedView = ['calendar', 'tables'].includes(linkedWorkspace) ? null : linkedWorkspace;
   agentWorkspaceRequest = request;
   agentWorkspaceApplied = JSON.stringify(request || null);
   const first = target || agents.find(a => a.role?.id === 'ordubashy') || agents[0] || (workspaceShell(GLOBAL_WORKSPACE_TERMINAL) ? GLOBAL_WORKSPACE_TERMINAL : null);

@@ -57,7 +57,7 @@ function strip(options = {}) {
   const context = {Date:FakeDate, Promise, Map, Set, URLSearchParams, AbortController, JSON, esc:value => String(value ?? '').replace(/"/g,'&quot;'), coreData:x => x,
     accessLost:() => false, document:{addEventListener(){}, hidden:false}, window:{addEventListener(){}}, T_VIEW_ICON:{calendar:'<svg></svg>'},
     api:async () => ({items:[]}), calendarChanges, remindersOwnerDue:async () => options.reminders || [], remVerifiedOwner:async () => 'owner', remAttempts:new Map(),
-    setTimeout:fn => { timerFns.push(fn); return timerFns.length; }, clearTimeout(){}, toast:text => toasts.push(text), calendarQueueLoad:async () => ({items:rows,calendars:[{id:'cal'}],errors:options.errors || []}),
+    setTimeout:fn => { timerFns.push(fn); return timerFns.length; }, clearTimeout(){}, say:text => toasts.push(text), calendarQueueLoad:async () => ({items:rows,calendars:[{id:'cal'}],errors:options.errors || []}),
     calendarOpen:(item, calendars, refresh, clicked, origin, opts) => { opened.push({item, calendars, origin, opts}); },
     notify:note => notes.push(note), calendarToastLine:event => `Starts soon · ${event.id}`, calendarTime:date => 'T' + date.toISOString().slice(11,16),
     calendarEventSpan:event => ({start:Date.parse(event.start), end:Date.parse(event.start) + (event.id === 'past' ? -20 : 30) * 60000}),
@@ -161,7 +161,7 @@ test('the strip pops each event up once and "Got it" and the card discard it; a 
   assert.ok(again instanceof Promise || again === undefined);
   const failing = s.context.queue.discardCalendar(s.rows[0].key); await tick();
   s.writes.at(-1).reject(new Error('offline')); await failing; await tick();
-  assert.deepEqual(s.toasts, ['Could not discard calendar event: offline']);
+  assert.deepEqual(s.toasts, ['The event was not taken off the list. offline']);
 });
 
 test('a due reminder is the only chip at the start of the row; calendar events add none', async () => {

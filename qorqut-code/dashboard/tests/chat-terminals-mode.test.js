@@ -160,8 +160,8 @@ test('refusal codes map to plain sentences for a terminal agent, and a managed p
   assert.equal(text(managed(), 'terminal_changed'), runtime.refusalText('terminal_changed'), 'a managed payload keeps the managed sentence');
   assert.equal(text(terminal(), 'binding_not_ready'), runtime.refusalText('binding_not_ready'));
   assert.equal(text(terminal(), 'capture_disabled'), 'Chat unavailable.');
-  assert.equal(text(terminal(), 'something_new'), "Couldn't send. Try again");
-  assert.equal(text(managed(), 'terminal_offline', false), "Couldn't send. Try again");
+  assert.equal(text(terminal(), 'something_new'), 'That did not go through.');
+  assert.equal(text(managed(), 'terminal_offline', false), 'That did not go through.');
   // each one is a refusal (it stores nothing)
   const refusals = between('const GLOBAL_CHAT_REFUSALS = new Set', 'const GLOBAL_CHAT_REFUSAL_TEXT');
   const known = new Function(`${refusals}; return GLOBAL_CHAT_REFUSALS;`)();
@@ -183,7 +183,7 @@ test('menu commands are offered as finish-in-the-Terminal entries, and the Termi
   const offered = terminalView.catalog(list);
   assert.deepEqual(offered.map(item => item.where), ['chat', 'terminal', 'terminal']);
   assert.deepEqual(list.map(item => item.where), ['chat', 'unavailable', 'unavailable'], 'the catalog itself is not changed');
-  assert.equal(slashCommands.refusal(terminal(), offered[1], 'Ada'), null);
+  assert.equal(slashCommands.unavailableRefusal(offered[1], 'Ada'), null);
   const open = (text, session = terminal()) => {
     const calls = {opened: 0, told: []};
     const done = terminalView.finishInTerminal(slashCommands.command(offered, text), text, session, 'Ada', () => { calls.opened++; }, note => calls.told.push(note));

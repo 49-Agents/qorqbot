@@ -88,10 +88,10 @@ test('the pure menu state covers opening, close, keyboard movement and clear con
 
 test('availability disables during compaction or an owned request, and hides terminal sessions', () => {
   assert.deepEqual(conversationMenu.availability({compaction: {id: 'c'}}, false, false), {
-    hidden: false, disabled: true, title: 'A compaction is under way',
+    hidden: false, disabled: true, title: 'This conversation is being shortened',
   });
   assert.equal(conversationMenu.availability({}, true, false).disabled, true);
-  assert.deepEqual(conversationMenu.availability({}, false, true), {hidden: true, disabled: false, title: 'Conversation'});
+  assert.deepEqual(conversationMenu.availability({}, false, true), {hidden: true, disabled: false, title: 'Conversation options'});
 });
 
 test('the mounted menu opens on the first item, moves by arrow keys, and opens the clear confirm', () => {
@@ -107,7 +107,7 @@ test('the mounted menu opens on the first item, moves by arrow keys, and opens t
   key(doc.activeElement, 'ArrowDown');
   assert.equal(doc.activeElement.getAttribute('data-convo-index'), '1');
   key(doc.activeElement, 'Enter');
-  assert.equal(menu.innerHTML.includes('Clear Ada’s conversation? Nothing from it is carried over.'), true);
+  assert.equal(menu.innerHTML.includes('Start over? Ada forgets this chat.'), true);
   assert.equal(doc.activeElement.getAttribute('data-convo-action'), 'cancel');
   key(doc.activeElement, 'Escape');
   assert.equal(menu.hidden, true);
@@ -128,7 +128,7 @@ test('Enter activates the menu item that has focus', () => {
   const clearItem = ui.el.querySelectorAll('[data-convo-index]')[1];
   clearItem.focus();
   key(clearItem, 'Enter');
-  assert.match(ui.el.querySelector('.gchat-convo-menu').innerHTML, /Clear Ada’s conversation\?/);
+  assert.match(ui.el.querySelector('.gchat-convo-menu').innerHTML, /Start over\? Ada forgets this chat\./);
   assert.equal(compacted, 0);
   ui.dispose();
 });
@@ -164,7 +164,7 @@ test('update disables during a staged compaction and hides terminal sessions', (
     const button = ui.el.querySelector('.gchat-convo');
     ui.update({compaction: {id: 'c'}});
     assert.equal(button.disabled, true);
-    assert.equal(button.title, 'A compaction is under way');
+    assert.equal(button.title, 'This conversation is being shortened');
     ui.update({execution: 'terminal'});
     assert.equal(ui.el.hidden, true);
     ui.dispose();

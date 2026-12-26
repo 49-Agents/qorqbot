@@ -18,7 +18,7 @@ function harness({active=true}={}) {
   const context={window:{},document:{activeElement:opener,createElement:node}, _agpad:active?p:null,state:{scope:active?'global':'project',globalTab:'agents'},
     AGPAD_FOCUS_SURFACES:new Set(['browser','desktop','calendar']),agentPaneViewAllowed:()=>true,agpadFocusSurfaces:q=>q.views.includes('focus'),
     agpadActive:q=>context._agpad===q, $:(selector,root)=>root?.querySelector?.(selector) || null, agpadRememberView(){},agpadAnimateContent(){},agfocusPaint(){},
-    agfocusDesktopMount(){desktop++;},agbrowserMount(){browser++;},agpadModeKey:()=>null,toast(){},
+    agfocusDesktopMount(){desktop++;},agbrowserMount(){browser++;},agpadModeKey:()=>null,toast(){},say(){},
     loadGlobalAgentProfiles:async()=>[{agent_id:'a',role:{id:'ordubashy'}}],globalRosterAgent:()=>true,
     selectGlobal:async()=>{context.state.scope='global';},globalAgentsNavigate:async()=>{context._agpad=p;},
     agpadSetView:async(q,view)=>{q.view=view;},ls(){}};

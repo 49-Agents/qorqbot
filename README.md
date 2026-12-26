@@ -55,12 +55,12 @@ Needs an Apple silicon Mac (M1 or newer) on macOS 14 or newer.
    and [Codex](https://github.com/openai/codex) itself. Choose the one you use
    (you can use both) and sign in to your account on the page that opens in your
    browser. You can do this later in **Settings**. Nothing is typed in Terminal.
-5. The walkthrough starts by itself. It tours the workspace chapter by chapter
-   and ends in Chat, where you say hello. That starts Ordubashy, your lead
+5. The walkthrough starts by itself: three short cards that end in Chat,
+   where you say hello. That starts Ordubashy, your lead
    agent, and he sets you up: a few questions about you, then the tools you
    want him to use. Agents start when you message them or when there is work
    for them. Skipped or finished, take it again from
-   **Settings > Walkthrough** or **Help > Show Walkthrough**.
+   **Settings > About & privacy** or **Help > Show Walkthrough**.
 
 Details: [Mac guide](qorqut-code/docs/distribution/MACOS.md).
 

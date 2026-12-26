@@ -26,13 +26,13 @@
   // Project operations route by slug. A link with the id alone uses the root route, which finds the table's project from its id
   // (Global included). Never /project/null.
   const scope = async () => {
-    if (projectId === null) return { path: '/root/operations/', extra: {} };
+    if (projectId === null) return '/root/operations/';
     let response;
     try { response = await fetch('/api/project'); } catch (_) { throw new Error('The table could not be reached.'); }
     const list = response.ok ? await response.json() : null;
     const project = Array.isArray(list) ? list.find(entry => entry && entry.id === projectId) : null;
     if (!project || typeof project.slug !== 'string' || !project.slug) throw new Error('This table was not found.');
-    return { path: `/project/${encodeURIComponent(project.slug)}/operations/`, extra: {} };
+    return `/project/${encodeURIComponent(project.slug)}/operations/`;
   };
   // A CRM row: the canonical record link needs an explicit valid scope (Global or a Project UUID) and is built only by
   // openTaskHref/safeLinkUrl; an unavailable entry is plain text with no link and no values.
@@ -60,12 +60,15 @@
 
   (async () => {
     try {
-      const { path, extra } = await scope();
-      const table = (await call(path + 'tables_get', { ...extra, table_id: tableId })).table;
+      const path = await scope();
+      const table = (await call(path + 'tables_get', { table_id: tableId })).table;
       if (!table || !Array.isArray(table.columns)) throw new Error('The table could not be loaded.');
       document.title = table.title;
       $('tv-title').textContent = table.title;
-      $('tv-note').textContent = table.archived ? 'Archived · read only' : 'Read only';
+      $('tv-note').textContent = table.archived ? 'Archived, read only' : 'Read only';
+      // The same table in Focus (js/agent-focus.js agfocusOpenLinkedItem); without a project it is Global's.
+      $('tv-open').href = `/?table_id=${tableId}${table.project_id ? `&project_id=${encodeURIComponent(table.project_id)}` : ''}#/global/agents`;
+      $('tv-open').hidden = false;
       wrap.querySelector('thead').innerHTML = '';
       const head = document.createElement('tr');
       const crm = table.table_kind === 'crm';
@@ -80,7 +83,7 @@
         if (loading) return;
         loading = true; more.disabled = true;
         try {
-          const page = await call(path + (crm ? 'crm_entries_list' : 'tables_rows_list'), { ...extra, table_id: tableId, limit: PAGE, ...(cursor ? { cursor } : {}) });
+          const page = await call(path + (crm ? 'crm_entries_list' : 'tables_rows_list'), { table_id: tableId, limit: PAGE, ...(cursor ? { cursor } : {}) });
           for (const row of page.items) {
             const tr = document.createElement('tr');
             if (crm) { crmRow(tr, row); body.appendChild(tr); continue; }
@@ -92,7 +95,8 @@
           status.hidden = total > 0;
           status.textContent = total > 0 ? '' : 'This table has no rows.';
           wrap.hidden = total === 0; foot.hidden = total === 0;
-          count.textContent = total === 1 ? '1 row' : `${total} rows`;
+          const shown = total === 1 ? '1 row' : `${total} rows`;
+          count.textContent = cursor ? `${shown} shown, more available` : shown;
           more.hidden = !cursor;
         } catch (error) {
           if (total === 0) fail(error.message); else { count.textContent = error.message; }

@@ -1,21 +1,21 @@
 /* Focus rows (compact, like the Tasks table) and in-pane source navigation. */
-.agpad .agfocus h2{font-size:12px;margin:8px 0;font-weight:500}
+.agpad .agfocus h2{font-size:var(--text-xs);margin:8px 0;font-weight:500}
 .agfocus-conversation{cursor:default}
 .agfocus-reference-frame{display:block;width:100%;height:calc(100vh - 210px);min-height:350px;box-sizing:border-box;border:1px solid var(--line-2);border-radius:var(--r-sm);background:var(--surface)}
 .agfocus-desktop-frame{width:100%;height:auto;min-height:0;max-width:100%;margin-inline:auto}
-.agfocus-reference-help{font-size:11px}.agfocus-reference-help a{text-decoration:underline}
+.agfocus-reference-help{font-size:var(--text-xs)}.agfocus-reference-help a{text-decoration:underline}
 .agpad .ttab[data-attention="true"]::after{content:"";position:absolute;top:6px;right:6px;width:6px;height:6px;border-radius:50%;background:#fff;pointer-events:none}
 .agfocus-desktop-view{display:flex;flex-direction:column;gap:8px;min-height:100%;padding:0 10px 10px;box-sizing:border-box}
 .agfocus-desktop-view .agfocus-desktop-help{flex:none;margin:0}
 .agfocus-desktop-view .agfocus-desktop-frame{flex:none}
 .agfocus-desktop-view .agfocus-desktop-completion{flex:none}
 
-.agfocus-desktop-help{margin-bottom:10px;font-size:12px;line-height:1.5}
-.agfocus-desktop-help p{margin:4px 0;color:var(--fg-2);font-size:11px}
+.agfocus-desktop-help{margin-bottom:10px;font-size:var(--text-xs);line-height:1.5}
+.agfocus-desktop-help p{margin:4px 0;color:var(--fg-2);font-size:var(--text-xs)}
 .agfocus-desktop-completion{display:grid;gap:8px;margin-top:10px}
-.agfocus-desktop-completion label{display:grid;gap:4px;font-size:11px}
+.agfocus-desktop-completion label{display:grid;gap:4px;font-size:var(--text-xs)}
 .agfocus-desktop-completion .agfocus-done{justify-self:start}
-.agfocus-desktop-success{margin:8px 0;font-size:12px}
+.agfocus-desktop-success{margin:8px 0;font-size:var(--text-xs)}
 .agbrowser-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
 .agbrowser-switch{display:inline-flex;align-items:stretch;border:1px solid var(--line-2);border-radius:8px;overflow:hidden;background:transparent}
 .agbrowser .agbrowser-switch .agbrowser-seg,.agfocus-desktop-view .agbrowser-switch .agbrowser-seg{display:inline-flex;align-items:center;justify-content:center;width:34px;height:30px;min-height:30px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:var(--fg-2);cursor:pointer}
@@ -33,20 +33,20 @@
 /* Live view of an agent's built-in browser (js/agent-browser-live.js): the picture keeps the page's own shape, so a
    pointer position maps straight back to the page. It has no border or padding for the same reason: its box is the page. */
 .aglive-screen{display:block;max-width:100%;height:auto;align-self:flex-start;box-shadow:0 0 0 1px var(--line-2);border-radius:8px;background:#fff;cursor:default;user-select:none;-webkit-user-drag:none;touch-action:none}
-.aglive-screen:not([src]){min-width:240px;min-height:150px;background:var(--wash)}
+.aglive-screen:not([src]){width:100%;max-width:640px;min-width:240px;min-height:150px;aspect-ratio:16/10;background:var(--wash)}
+.aglive-first{position:absolute;inset:0;display:grid;place-items:center;margin:0;color:var(--fg-2);font:400 var(--text-s)/1.45 var(--sans);pointer-events:none}
+.aglive-status{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+/* The way out for the keyboard, shown in the bar while the picture takes every key. */
+.aglive-leave{display:none;margin-right:6px;color:var(--fg-2);font:400 var(--text-xs)/1.4 var(--sans)}
+@media (any-pointer:fine){.aglive:has(.aglive-screen:focus) .aglive-leave{display:inline}}
 .aglive-screen:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 /* The phone's keyboard: its button, on touch screens only, and the unseen field it types into (16px, or an iPhone zooms in on it). */
 @media not (any-pointer:coarse){.agfocus-desktop-view .agbrowser-keyboard{display:none}}
 .aglive-stage{position:relative}
 .aglive-stage textarea.aglive-typer{position:absolute;left:0;top:0;width:1px;height:1px;min-width:0;min-height:0;margin:0;padding:0;border:0;outline:0;resize:none;overflow:hidden;opacity:0;font-size:16px;white-space:pre;pointer-events:none}
 .aglive-screen:has(+ .aglive-typer:focus){outline:2px solid var(--accent);outline-offset:2px}
-.aglive-tabs{height:30px;max-width:260px;padding:0 8px;font-size:12px;border:1px solid var(--line-2);background:var(--elevated);color:var(--fg);text-overflow:ellipsis}
+.aglive-tabs{height:30px;max-width:260px;padding:0 8px;font-size:var(--text-xs);border:1px solid var(--line-2);background:var(--elevated);color:var(--fg);text-overflow:ellipsis}
 .aglive-tabs[hidden]{display:none}
-
-/* Row: status, scope, title, drag/details/snooze controls. Tasks rhythm comes from .trow
-   (css/tasks.css) and the shared column classes; only Focus-specific sizing is here. */
-.agfocus-card{margin:0;padding:0;border:0;border-radius:14px;background:none;min-width:0}
-.agfocus-card:focus-visible{outline:0}
 
 /* One selected record fills the board below the persistent control row; the items list stays mounted behind it. */
 .agfocus-layout{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;min-width:0;gap:8px}
@@ -60,9 +60,9 @@
 .agfocus-dock{position:sticky;top:0;display:flex;flex-direction:column;min-width:0;min-height:180px;box-sizing:border-box;border:1px solid var(--line-2);border-radius:10px;background:var(--bg);overflow:hidden;container:agfocus-thread/inline-size}
 /* Focus's expanded record fills that area itself, so its dock is not the Attention board's
    sticky right column: the record header joins the board's row and its content gets the panel. */
-.agfocus:not([data-attention-board]) .agfocus-dock{position:relative;min-height:0;border:0;background:transparent}
-.agfocus:not([data-attention-board]) .agfocus-dock .rw-head{border-bottom:0;background:transparent}
-.agfocus:not([data-attention-board]) .agfocus-dock .rw-body{border:1px solid var(--line-2);border-radius:10px;background:var(--surface);overflow:hidden}
+.agfocus .agfocus-dock{position:relative;min-height:0;border:0;background:transparent}
+.agfocus .agfocus-dock .rw-head{border-bottom:0;background:transparent}
+.agfocus .agfocus-dock .rw-body{border:1px solid var(--line-2);border-radius:10px;background:var(--surface);overflow:hidden}
 .agfocus-dock[hidden]{display:none}
 /* The shared record workspace fills this dock; its own header and one pane carry the content. */
 .agfocus-dock .agfocus-dock-content{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
@@ -74,21 +74,20 @@
 .agfocus .agfocus-task-state:focus-visible .core{transform:scale(1)}
 @media (prefers-reduced-motion:reduce){.ball.agfocus-task-state .core{transition:none}}
 
-.agfocus [data-focus-snooze] svg { width:18px; height:18px; }
-
 /* Compact new-attention strip, separate from the persistent board. */
 .attention-queue{height:64px;min-height:64px;display:flex;align-items:center;gap:4px;margin-bottom:4px;min-width:0}
 .attention-stack{display:flex;align-items:center;gap:6px;min-width:0;flex:1;padding:3px 1px}
-.attention-chip{display:flex;align-items:center;gap:5px;min-width:0;height:34px;flex:1;padding:5px 10px;border:1px solid var(--line-2);border-radius:9px;background:var(--elevated);color:var(--fg);box-shadow:0 1px 4px #0002;font-size:11px;text-align:left;position:relative}
+.attention-chip{display:flex;align-items:center;gap:5px;min-width:0;height:34px;flex:1;padding:5px 10px;border:1px solid var(--line-2);border-radius:9px;background:var(--elevated);color:var(--fg);box-shadow:0 1px 4px #0002;font-size:var(--text-xs);text-align:left;position:relative}
 .attention-chip+.attention-chip{margin-left:-8px}
-.attention-chip:hover,.attention-chip:focus-visible{z-index:2;transform:translateY(-2px)}
+.attention-chip:focus-visible{z-index:2;transform:translateY(-2px)}
+@media (hover:hover){.attention-chip:hover{z-index:2;transform:translateY(-2px)}}
 .attention-chip>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .attention-chip .identity-avatar{flex:none;width:21px;height:21px}
 .attention-signoff{flex:none;display:grid;place-items:center;width:21px;height:21px;border:1px solid var(--fg-3);border-radius:50%;color:var(--fg-2)}
-.attention-more{flex:none;margin-left:3px;padding:4px 6px;font-size:11px;background:transparent;color:var(--fg-2)}
-.attention-empty{font-size:11px;color:var(--fg-3);padding-left:3px}
+.attention-more{flex:none;margin-left:3px;padding:4px 6px;color:var(--fg-2)}
+.attention-empty{font-size:var(--text-xs);color:var(--fg-3);padding-left:3px}
 .attention-all{display:grid;gap:7px}.attention-all .attention-chip{margin:0;width:100%;min-height:38px}
-.attention-message{white-space:pre-wrap;overflow-wrap:anywhere}.attention-retry{font-size:10px}
+.attention-message{white-space:pre-wrap;overflow-wrap:anywhere}
 
 /* Keep header and new attention in place while the work list scrolls. */
 .agpad .tbody:has(> .agfocus:not([hidden])) { overflow:hidden; padding-bottom:0; }
@@ -108,7 +107,10 @@
 /* Notes, Browser and Desktop launchers match the attention queue's Signoff chips: 40px box at .9, 18px icon. */
 .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip{flex:none;width:40px;height:40px;min-height:40px;padding:8px;border-radius:5px;zoom:.9}
 .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip svg{width:18px;height:18px}
-.agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
+.agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"]{opacity:.45}
+/* Why a grey launcher does nothing, under the row once it is pressed. */
+.agfocus-why{flex:0 0 100%;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:4px 2px 2px;color:var(--fg-2);font:400 var(--text-s)/1.45 var(--sans)}
+.agfocus-why[hidden]{display:none}
 .agfocus-surface-board{display:flex;align-items:center;gap:6px;flex:1;min-width:0;padding:3px 1px;overflow-x:auto;scrollbar-width:thin}
 /* A 3px scroll bar whose room is always kept (bottom padding gives it up), so the row does not jump when chips overflow.
    The app-wide scrollbar-width and scrollbar-color are reset here, since Chrome ignores ::-webkit-scrollbar while either is set.
@@ -131,7 +133,7 @@
 
 .focus-signoff-queue{display:flex;flex-wrap:wrap;gap:5px;margin:0 0 14px;min-width:0}
 .focus-signoff-queue[hidden]{display:none}
-.agfocus .focus-signoff-queue .focus-signoff-chip{display:flex;align-items:center;justify-content:center;flex:none;width:40px;max-width:100%;min-height:40px;margin:0;padding:8px;border:0;border-radius:5px;background:var(--hover);color:var(--fg);font-size:11px;text-align:left}
+.agfocus .focus-signoff-queue .focus-signoff-chip{display:flex;align-items:center;justify-content:center;flex:none;width:40px;max-width:100%;min-height:40px;margin:0;padding:8px;border:0;border-radius:5px;background:var(--hover);color:var(--fg);text-align:left}
 .agfocus .focus-signoff-queue .focus-signoff-chip{zoom:.9}
 /* Retry and recovery buttons keep one line at their own width; squeezed by a long row they wrapped letter by letter and stretched it. */
 .agfocus .focus-signoff-queue > button:not(.focus-signoff-chip){flex:none;align-self:center;white-space:nowrap}
@@ -139,9 +141,15 @@
 .focus-signoff-chip svg{width:18px;height:18px}
 .focus-signoff-chip{position:relative}
 .focus-signoff-chip[data-unconfirmed="true"]{opacity:.45;pointer-events:none}
-.focus-signoff-notsaved{position:absolute;left:50%;bottom:2px;transform:translateX(-50%);font-size:9px;line-height:1;white-space:nowrap;color:var(--danger);pointer-events:none}
-.focus-queue-notsaved{flex:none;font-size:11px;color:var(--danger);white-space:nowrap}
-.focus-group-count,.focus-filings-count{position:absolute;top:2px;right:2px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:7px;font:600 9.5px/14px Inter,system-ui,sans-serif;text-align:center;font-variant-numeric:tabular-nums;color:var(--fg-2);background:rgba(255,255,255,.08);pointer-events:none}
+/* While the strip has room each chip says its name (js/attention-queue.js fitChips); in a full row the icon stands alone. */
+.focus-chip-word{white-space:nowrap;font:500 var(--text-m)/1 var(--sans)}
+.agent-workspace-app .agfocus .focus-signoff-queue:not([data-tight]) .focus-signoff-chip{flex:0 0 auto;width:auto;padding:0 12px;gap:8px}
+.focus-signoff-queue[data-tight] .focus-chip-word{display:none}
+.focus-signoff-chip[data-not-saved="true"] .focus-chip-word{color:var(--danger)}
+.agfocus .focus-signoff-queue[data-tight] .focus-signoff-chip[data-not-saved="true"]{box-shadow:inset 0 0 0 1.5px var(--danger)}
+.focus-queue-notsaved{flex:none;font-size:var(--text-xs);color:var(--danger);white-space:nowrap}
+.focus-group-count,.focus-filings-count{min-width:18px;height:18px;padding:0 4px;box-sizing:border-box;border-radius:9px;font:600 var(--text-xs)/18px var(--sans);text-align:center;font-variant-numeric:tabular-nums;color:var(--fg-2);background:rgba(255,255,255,.08);pointer-events:none}
+.focus-signoff-queue[data-tight] :is(.focus-group-count,.focus-filings-count){position:absolute;top:2px;right:2px}
 .focus-group-chip[data-unread="true"] .focus-group-count,.focus-filings-chip[data-unread="true"] .focus-filings-count{background:#fff;color:#111;box-shadow:0 0 0 1px #777}
 .focus-signoff-chip.focus-group-chip[data-unread="true"]::after,.focus-signoff-chip.focus-filings-chip[data-unread="true"]::after{display:none}
 .focus-signoff-chip[data-unread="true"]::after{content:"";position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777;pointer-events:none}
@@ -151,7 +159,7 @@
 .agfocus-surfaces:has(> .focus-signoff-queue[hidden]) .agfocus-divider{display:none}
 .agfocus-fixed{display:flex;align-items:center;gap:6px;flex:none}
 .agfocus-divider{flex:none;align-self:center;width:1px;height:30px;margin:0 2px;background:var(--line-2);pointer-events:none}
-.attention-queue.agfocus-queues{height:auto;min-height:0}
+.attention-queue.agfocus-queues{flex-wrap:wrap;height:auto;min-height:0}
 .agfocus-queues .agfocus-surfaces{flex:none;width:100%;box-sizing:border-box}
 
 /* Browser, Desktop or Calendar replaces the board below the launcher row and fills its height. */
@@ -159,12 +167,11 @@
 .agpad .tbody > .agfocus > .agfocus-surface{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
 .agfocus-surface-bar{flex:none;display:flex;align-items:center;gap:12px;min-height:36px;padding:2px 0 8px}
 .agfocus-surface-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:var(--fg-2)}
-/* One pill Close leads every expanded item, in the same place and shape as the record header's. */
-.agfocus-close,.rw-head.rw-close-first .rw-close{display:inline-flex;align-items:center;gap:7px;flex:none;width:auto;height:32px;min-height:32px;margin:0;padding:0 14px;border:0;border-radius:9999px;background:#202020;color:#e8e8e8;font-weight:600;font-size:12.5px}
-.agfocus-close:hover,.rw-head.rw-close-first .rw-close:hover{background:#262626;color:#fff}
-.agfocus-close:focus-visible,.rw-head.rw-close-first .rw-close:focus-visible{outline:2px solid var(--fg-2);outline-offset:2px}
-.agfocus-close svg,.rw-head.rw-close-first .rw-close svg{width:13px;height:13px}
-.rw-head.rw-close-first .rw-close{margin-right:6px}
+/* One Close for everything opened here: quiet, at the right end of its row, like the record header's (css/record-workspace.css). */
+.agfocus-surface-bar .agfocus-close{order:3;display:inline-flex;align-items:center;gap:6px;flex:none;height:32px;margin:0 0 0 auto;padding:0 8px;color:var(--fg-2);font-size:var(--text-s);font-weight:400}
+@media (hover:hover){.agfocus-surface-bar .agfocus-close:hover{background:var(--hover);color:var(--fg)}}
+.agfocus-surface-bar .agfocus-close:focus-visible{outline:2px solid var(--focus-line);outline-offset:-2px}
+.agfocus-close svg{width:13px;height:13px}
 .agfocus-surface-body{flex:1;min-height:0;min-width:0;max-width:100%;overflow:auto;display:flex;flex-direction:column;box-sizing:border-box;border:1px solid var(--line-2);border-radius:10px;background:var(--surface)}
 .agfocus-expansion-content{flex:1;min-height:0;min-width:0;display:flex;flex-direction:column}
 .task-create-project{padding:16px;overflow:auto}
@@ -180,25 +187,15 @@
 
 /* Notes: the Journal's lines editor (css/notes.css) fills the board below the launcher and attention rows.
    Only while nothing is open: an opened item (signoff, browser, desktop) owns the board instead. */
-.agfocus:not([data-attention-board]):not(.agfocus-surface-open) > .agfocus-layout{display:flex;flex-direction:column;align-items:stretch;overflow:hidden}
+.agfocus:not(.agfocus-surface-open) > .agfocus-layout{display:flex;flex-direction:column;align-items:stretch;overflow:hidden}
 .agfocus-notes{position:relative;display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
-/* The floating microphone (js/focus-text.js) in the bottom left corner, over the notes; the reminder cards take the right. */
 /* The notes microphone floats in the bottom right corner, 48px, its waveform to its left (voice-input.js puts it first); the notes keep a strip clear
    below their last line so the button never covers text. */
 .agfocus .agfocus-notes-voice{position:absolute;right:12px;bottom:12px;z-index:3}
 .agfocus .agfocus-notes-voice .gchat-mic{width:48px;height:48px;min-height:48px;padding:12px}
 .agfocus .agfocus-notes-voice .gchat-mic svg{width:22px;height:22px}
 .agfocus .agfocus-notes-voice .gchat-wave{height:48px;border-radius:24px}
-.agfocus .agfocus-notes .agfocus-notes-input{display:block;flex:1;width:100%;min-height:120px;box-sizing:border-box;margin:0;padding:10px 12px 72px;border-radius:8px;overflow:auto;cursor:text}
-.agfocus .agfocus-notes .agfocus-notes-input:focus-within{background:rgba(255,255,255,.03)}
-.agfocus .agfocus-notes .agfocus-notes-input.loading{opacity:.6;cursor:default}
 .agfocus .agfocus-notes .ntdoc{min-height:0}
-/* Focus styles every button as a bordered box (app.css); the status ball stays the Journal's bare ball. */
-.agfocus .agfocus-notes .ntball,.agfocus .agfocus-notes .ntball:hover,.agfocus .agfocus-notes .ntball:active{width:100%;height:100%;min-height:0;padding:0;border:0;border-radius:0;background:none;color:inherit;font:inherit;transform:none}
-.agfocus-text-status{display:flex;flex:none;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 0;padding:0 12px;font-size:11px;color:var(--fg-2)}
-.agfocus-text-status[hidden]{display:none}
-.agfocus-text-status[data-state=failed],.agfocus-text-status[data-state=conflict],.agfocus-text-status[data-state=load]{color:var(--warn)}
-.agfocus .agfocus-text-status button{min-height:22px;padding:2px 6px;font-size:10px}
 
 /* A conversation mounted directly in the Focus dock (record threads and shared fixtures)
    fills that dock; the workspace wraps the same component with the same rules. */
@@ -215,27 +212,23 @@
 .agfocus-detail{padding:14px;min-width:0}
 @media(max-width:600px){.agfocus-detail{padding:10px}}
 
-/* The pill Close is new chrome; it follows the same reduced-motion preference as the rest of Focus. */
-@media (prefers-reduced-motion:reduce){.agfocus-close,.rw-head.rw-close-first .rw-close{transition:none}}
-/* Narrow panes keep the same expanded area; the pill shrinks instead of scrolling the row. */
 @media(max-width:600px){
-  .agfocus-close,.rw-head.rw-close-first .rw-close{height:30px;min-height:30px;padding:0 12px;font-size:12px}
   .agfocus-surface-bar{gap:8px}
 }
 
 /* Compact reading pane: one host title and Close, a single padded sheet, forms sized to their content. */
 .agfocus-surface-bar{gap:10px;padding:2px 0 10px}
-.agfocus-surface-title{font-size:13px;color:var(--fg-2)}
+.agfocus-surface-title{flex:1 1 auto;font-size:13px;color:var(--fg-2)}
 .agfocus-surface-body{border-color:var(--line-2);border-radius:10px}
 .agfocus-expansion-content{padding:20px 24px;box-sizing:border-box}
-.agfocus-surface-body:has(.rem-detail,.rem-form,.task-create-project,.task-type-confirm){flex:0 1 auto;max-height:100%}
+.agfocus-surface-body:has(.rem-detail,.task-create-project,.task-type-confirm){flex:0 1 auto;max-height:100%}
 .agfocus-expansion-content>.rem-detail,.agfocus-expansion-content>.task-create-project,.agfocus-expansion-content>.task-type-confirm{padding:0}
 .task-create-project{max-width:680px}
 .task-create-project form{gap:16px}
 .agfocus-expansion-content:has(> .agent-file-preview){padding:0;overflow:hidden}
 .agent-file-preview{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
-.agfocus-surface-action{flex:none;margin-left:auto;white-space:nowrap;font-size:11px;color:var(--fg-2)}
-.agfocus-surface-action:hover{color:var(--fg);text-decoration:underline}
+.agfocus-surface-action{order:2;flex:none;white-space:nowrap;font-size:var(--text-xs);color:var(--fg-2)}
+@media (hover:hover){.agfocus-surface-action:hover{color:var(--fg);text-decoration:underline}}
 .agent-file-preview-content{display:flex;flex:1;min-width:0;min-height:0;overflow:auto;background:var(--bg)}
 .agent-file-preview-content>iframe{display:block;flex:1;width:100%;height:100%;min-width:0;min-height:0;border:0}
 .agent-file-preview-content>img{display:block;width:100%;height:100%;min-width:0;min-height:0;object-fit:contain}
@@ -243,29 +236,25 @@
 .task-create-project .task-type-editor>label[data-task-overview-field]{order:1}
 .task-create-project .task-type-editor>label:not([data-task-overview-field]):first-child{order:2}
 .task-create-project .task-type-editor>:not(label:first-child):not([data-task-overview-field]){order:3}
-.task-create-project label{color:var(--fg-2);font-size:12px}
+.task-create-project label{color:var(--fg-2);font-size:var(--text-xs)}
 .agfocus-expansion-content .sg-detail{padding-top:0}
 @media(max-width:600px){.agfocus-expansion-content{padding:16px 12px}}
 
 /* Browser sessions read by name rather than by glyph alone. */
-.agbrowser .agbrowser-switch .agbrowser-seg.agbrowser-named{width:auto;gap:6px;padding:0 10px;font-size:12px}
+.agbrowser .agbrowser-switch .agbrowser-seg.agbrowser-named{width:auto;gap:6px;padding:0 10px;font-size:var(--text-xs)}
 .agbrowser-seg .agbrowser-seg-name{white-space:nowrap}
 
 /* The signoff reader shares the Focus board rather than adding another card. */
 .agfocus-signoff-open .agfocus-surface-body{border:0;border-radius:0;background:transparent}
 .agfocus-signoff-open .agfocus-expansion-content{padding:0}
 .agfocus-signoff-open .agfocus-surface-title{display:none}
-.agfocus.agfocus-surface-open .agfocus-signoff-open .agfocus-close{padding:0 4px;border:0;background:transparent;color:var(--fg-2)}
-.agfocus.agfocus-surface-open .agfocus-signoff-open .agfocus-close:hover{background:transparent;color:var(--fg)}
 .agfocus-signoff-open:has(.sg-single) .agfocus-surface-body{overflow:hidden}
 
 .agfocus:not([data-attention-board]) .agfocus-dock:has(.rw-signoff-panel) .rw-body{border:0;border-radius:0;background:transparent}
-.agfocus .agfocus-dock:has(.rw-signoff-panel) .rw-head.rw-close-first .rw-close{padding:0 4px;background:transparent;color:var(--fg-2)}
-.agfocus .agfocus-dock:has(.rw-signoff-panel) .rw-head.rw-close-first .rw-close:hover{background:transparent;color:var(--fg)}
 
 /* Threads read exactly like the main Chat: no box around the conversation, and the same size as the
    Chat beside the pane, which the pane's own .9 scale (css/agent-workspace.css) would otherwise shrink. */
-.agfocus:not([data-attention-board]) .agfocus-dock .rw-record[data-tab="chat"] .rw-body,
+.agfocus .agfocus-dock .rw-record[data-tab="chat"] .rw-body,
 .agfocus-surface-body:has(> .agfocus-expansion-content > .conversation-panel),
 .agfocus-surface-body:has(> .agfocus-expansion-content .conversation-view .chat-view){border:0;border-radius:0;background:transparent}
 .agent-workspace-app .agsplit > .agpad .rw-chat,
@@ -285,11 +274,11 @@
 .agfocus-expansion-content:has(> .focus-queue-list){padding:0}
 
 /* The list behind a queue chip: one row per pending Signoff of the kind, oldest first. Rules sit under `.agfocus .focus-queue-list`
-   to outrank app.css's bordered-pill look for every Focus button (`.agfocus button:not(.btn)`). */
+   to outrank the plain button's own height and hover (app.css). */
 /* Rows look like Task rows (css/tasks.css .trow): no box, a light title, a faint wash on hover. */
 .focus-queue-list{display:flex;flex-direction:column;gap:1px}
 .agfocus .focus-queue-list .focus-queue-row{position:relative;display:flex;align-items:center;gap:12px;width:100%;height:auto;min-height:48px;min-width:0;box-sizing:border-box;padding:2px 12px;margin:0;background:transparent;border:0;border-radius:14px;color:var(--fg);font:300 13px/1.4 var(--sans);letter-spacing:-.025em;text-align:left;cursor:pointer;transform:none;transition:background .15s ease}
-.agfocus .focus-queue-list .focus-queue-row:hover{background:rgba(255,255,255,.03);color:var(--fg);transform:none}
+@media (hover:hover){.agfocus .focus-queue-list .focus-queue-row:hover{background:rgba(255,255,255,.03)}}
 .agfocus .focus-queue-list .focus-queue-row:active{transform:none}
 .agfocus .focus-queue-list .focus-queue-row:focus-visible{outline:2px solid var(--fg-2);outline-offset:2px}
 /* A blocking Signoff keeps the plain row and carries a thin red bar at its left edge. */
@@ -297,18 +286,29 @@
 .focus-queue-row .attention-signoff{flex:none;display:grid;place-items:center;width:18px;height:18px;border:0;border-radius:0;color:var(--fg-2)}
 .focus-queue-row .attention-signoff svg{width:15px;height:15px}
 .focus-queue-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:12px;letter-spacing:0}
+.focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:var(--text-xs);letter-spacing:0}
 /* A message, email, session start or session schedule row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
 .focus-queue-meta,.focus-queue-dot{transition:opacity .18s ease}
 .focus-queue-item{position:relative;min-width:0}
-.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:absolute;top:50%;right:8px;transform:translateY(-50%);height:28px;padding:0 14px;margin:0;border:1px solid var(--line-2);border-radius:var(--r);background:var(--fg);color:var(--bg);font:500 12px/1 var(--sans);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .18s ease}
+.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:absolute;top:50%;right:8px;transform:translateY(-50%);height:28px;background:var(--accent);color:var(--accent-fg);opacity:0;pointer-events:none;transition:opacity .18s ease}
 .focus-queue-item:hover .focus-queue-meta,.focus-queue-item:focus-within .focus-queue-meta,.focus-queue-item:hover .focus-queue-dot,.focus-queue-item:focus-within .focus-queue-dot{opacity:0}
 .agfocus .focus-queue-list .focus-queue-item:hover .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item:focus-within .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item[data-busy="true"] .focus-queue-approve{opacity:1;pointer-events:auto}
 .agfocus .focus-queue-list .focus-queue-item .focus-queue-approve:disabled{opacity:.6;cursor:default}
+.focus-queue-error{margin:0 12px 6px 42px;color:#e9a09c;font-size:var(--text-xs);line-height:1.45;overflow-wrap:anywhere}
 /* A question row's button carries the first choice's name: at most the width the name and age had, cut with an ellipsis. */
 .agfocus .focus-queue-list .focus-queue-item .focus-queue-answer{max-width:45%}
 .focus-queue-answer-name{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (hover:none){.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{opacity:1;pointer-events:auto}.focus-queue-item[data-approvable] .focus-queue-meta,.focus-queue-item[data-approvable] .focus-queue-dot{opacity:0}}
+/* A touch screen: the title takes two lines with who and when below it, and the button stands beside the row. One tap decides only
+   Approve, Acknowledge and Done; a question with real choices opens its card, where they can all be read. */
+@media (hover:none){
+  .agfocus .focus-queue-list .focus-queue-item{display:flex;align-items:center;gap:6px}
+  .agfocus .focus-queue-list .focus-queue-row{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:3px 12px;padding:9px 12px}
+  .focus-queue-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
+  .focus-queue-meta{grid-column:2;grid-row:2;max-width:none}
+  .agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:static;flex:none;height:36px;transform:none;opacity:1;pointer-events:auto}
+  .agfocus .focus-queue-list .focus-queue-item .focus-queue-answer{display:none}
+  .focus-queue-item .focus-queue-meta,.focus-queue-item .focus-queue-dot{opacity:1!important}
+}
 @media (prefers-reduced-motion:reduce){.focus-queue-meta,.focus-queue-dot,.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{transition:none}}
 .focus-queue-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777}
 /* The notes area holds the Journal's pages (js/focus-journal.js), laid out like the Journal in the agent pane. */

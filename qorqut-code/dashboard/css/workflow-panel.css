@@ -21,7 +21,7 @@
 .wfpanel-focus-icon .identity-avatar svg { width:20px; height:20px; }
 .wfpanel-context-row > .gchat-working-tag { flex:none; height:24px; margin:calc((21px - 24px) / 2) 0 0; }
 .wfpanel button.wfpanel-head { display:flex; align-items:center; justify-content:center; flex:none; width:24px; height:24px; min-height:24px; margin:calc((21px - 24px) / 2) 0 0; padding:3px; border:0; border-radius:4px; box-shadow:none; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }
-.wfpanel button.wfpanel-head:hover { background:transparent; transform:none; }
+.wfpanel button.wfpanel-head:hover { background:transparent; }
 .wfpanel-chevron { flex:none; display:inline-flex; color:var(--fg-2); transition:transform .15s ease; }
 .wfpanel-collapsed .wfpanel-chevron { transform:rotate(-90deg); }
 .wfpanel-head:focus-visible { outline:2px solid currentColor; outline-offset:-2px; border-radius:4px; }
@@ -33,22 +33,20 @@
 .wfpanel-context-row:has(~ .wfpanel-expanded:not([hidden]) > :not([hidden])), .wfpanel-context-row:has(+ .mchat-activity:not([hidden])) { padding-bottom:2px; }
 /* The chat's activity line (what the agent is doing, Stop) takes the intent's place: its dots sit under the avatar, its text under the focus text. */
 .wfpanel > .mchat-activity { flex:none; gap:8px; padding:0 16px 8px; cursor:default; }
-.wfpanel-usage { flex:none; white-space:nowrap; font-size:12px; font-variant-numeric:tabular-nums; line-height:21px; color:var(--fg-2); }
+.wfpanel-usage { flex:none; white-space:nowrap; font-size:var(--text-xs); font-variant-numeric:tabular-nums; line-height:21px; color:var(--fg-2); }
 .wfpanel > .mchat-activity .mchat-dots { flex:none; width:20px; justify-content:center; }
 .wfpanel > .mchat-activity .mchat-stop { height:20px; min-height:0; padding:0 9px; font-weight:400; }
 .wfpanel-agents { padding:0 0 6px; }
-.wfpanel-agent { display:flex; align-items:baseline; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:12px; line-height:1.5; }
+.wfpanel-agent { display:flex; align-items:baseline; gap:0; min-width:0; min-height:24px; padding:3px 0; font-size:var(--text-xs); line-height:1.5; }
 .wfpanel-agent-mark { display:flex; align-items:center; justify-content:center; flex:none; width:16px; height:18px; margin-right:7px; }
 .wfpanel-agent-mark .identity-avatar { width:16px; height:16px; border:0; background:none; }
 .wfpanel-agent-mark .identity-avatar svg { width:16px; height:16px; }
 .wfpanel button.wfpanel-session-title { display:inline-block; flex:0 1 auto; height:auto; min-width:0; min-height:0; padding:0; border:0; border-radius:2px; background:none; box-shadow:none; color:var(--fg); font:inherit; text-align:left; overflow-wrap:anywhere; }
-.wfpanel button.wfpanel-session-title:hover, :root[data-theme="light"] .wfpanel button.wfpanel-session-title:hover { background:none; text-decoration:underline; transform:none; }
+@media (hover:hover) { .wfpanel button.wfpanel-session-title:hover { background:none; text-decoration:underline; } }
 .wfpanel button.wfpanel-session-title:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
 .wfpanel-session-sep, .wfpanel-session-time { flex:none; color:var(--fg-2); white-space:pre; }
 .wfpanel-session-state { flex:none; color:var(--fg); }
 .wfpanel-session-state:has(.mchat-dots) { display:inline-flex; align-items:center; height:1lh; }
-.wfpanel-session-state.muted { color:var(--fg-2); }
-.wfpanel-session-state.danger { color:var(--danger); }
 .wfpanel-session-duration { flex:none; margin-left:auto; padding-left:12px; color:var(--fg-2); font-variant-numeric:tabular-nums; white-space:nowrap; }
 
 @supports (text-box: trim-both cap alphabetic) {

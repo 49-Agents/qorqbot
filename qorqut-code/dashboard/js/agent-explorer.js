@@ -293,7 +293,7 @@ function agentExplorerMount(p) {
     return workspace;
   }
   async function openRecord(record) {
-    if (!record || record.scopeMissing) { toast('This record is unavailable.'); return false; }
+    if (!record || record.scopeMissing) { say('This record is unavailable.', {at: shell, error: true}); return false; }
     showRecord(true);
     const opened = await reader().open(record, {root: true});
     if (!live()) return false;

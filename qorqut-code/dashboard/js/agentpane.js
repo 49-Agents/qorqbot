@@ -1,5 +1,3 @@
-// Agent tasks use the drawer's shared task UI.
-// Task clicks open the existing drawer detail; project writes stay in tasks.js.
 const AGPAD_POLL_MS = 12000; // Shared poll cadence.
 const AGENT_PANE_RATIO_KEY = "agent-pane-ratio";
 const AGENT_PANE_DEFAULT_RATIO = 1 / 2.15;
@@ -9,7 +7,6 @@ let _agpad = null;
 // ------------------------------------------------------------ workspace registry
 // The pane's views are declared by core's workspace_types read; the built-in
 // declaration keeps Focus available when that read is unavailable.
-const WORKSPACE_BASE_VIEWS = new Set(["tasks", "globalTasks"]);
 const WORKSPACE_SEED = [
   { key: "focus", display_name: "Focus", supported_roles: ["ordubashy"], renderer: "focus_board",
     presentation_actions: [] },
@@ -121,7 +118,6 @@ function workspaceRenderer(type) { return type && WORKSPACE_RENDERERS.get(type.r
 function workspaceViewsFor(roleId) { return roleId ? workspaceTypes().filter(type => type.supported_roles.includes(roleId)) : []; }
 // Anything the pane's base views do not own is a workspace view, mountable only
 // through the registry (or shown as an honest unsupported placeholder).
-function agpadWorkspaceView(view) { return !WORKSPACE_BASE_VIEWS.has(view); }
 
 // The old Project entry, extension-declared campaign_review type and the removed
 // Activity/Inbox overview never add a right-pane tab or restore a stale pane selection; Project keeps its
@@ -265,12 +261,12 @@ function workspaceUnsupportedMount(p, type) {
     <h2>Unsupported workspace</h2><p>${esc(reason)}</p><p class="muted">Nothing is shown for “${esc(key)}” instead of an empty pane.</p>
     <button type="button" class="quiet" data-workspace-back>Back to ${esc(workspaceBaseLabel(p))}</button></section>`;
   const back = $("[data-workspace-back]", body);
-  const first = p.views.find(view => WORKSPACE_BASE_VIEWS.has(view)) || p.views[0];
+  const first = p.views[0];
   if (back) back.onclick = () => agpadSetView(p, first);
 }
 
 function workspaceBaseLabel(p) {
-  return T_VIEW_LABEL[p.views.find(view => WORKSPACE_BASE_VIEWS.has(view)) || p.views[0]] || "the pane";
+  return T_VIEW_LABEL[p.views[0]] || "the pane";
 }
 
 // ?workspace=<key> opens that view once, the way ?focus_item opens a card today.
@@ -431,28 +427,14 @@ function agentPaneDividerMount(root) {
 const agpadPairedView = p => p?.view === 'focus' || p?.view === 'explorer' || p?.view === 'work';
 function agpadDispose() {
   if (_agpad) agpadSurfaceDispose(_agpad);
-  _agpad?.focusDetail?.dispose?.();
   if (_agpad?.workspaceFrame && typeof agentWorkspacePairedDetach === 'function') agentWorkspacePairedDetach(_agpad.workspaceFrame.contentWindow);
   else if (agpadPairedView(_agpad) && typeof agentWorkspacePairedRecord === 'function') agentWorkspacePairedRecord(window, null, null);
   _agpad?.workspaceDispose?.();
+  agpadKeepLeft(_agpad);
   for (const renderer of WORKSPACE_RENDERERS.values()) if (_agpad && renderer.dispose) renderer.dispose(_agpad);
   _agpad?.dividerDispose?.();
+  _agpad?.tabsResize?.disconnect();
   _agpad = null;
-}
-
-function agpadGroups(tasks, name) {
-  const actor = `agent:${name}`;
-  const created = t => t.created_by ? t.created_by_kind === 'agent' && String(t.created_by_name || '').toLowerCase() === name.toLowerCase() : t.notes?.[0]?.by === actor;
-  const unfinished = tasks.filter(t => !tClosed(t));
-  const open = unfinished.filter(t => !taskSnoozed(t));
-  const owned = open.filter(t => tAssignees(t).includes(actor));
-  return {
-    open: owned,
-    // Lists carry creator attribution without downloading the entire note history.
-    // Retain the first-note proxy only for older payloads without a creator ID.
-    waiting: open.filter(t => !tAssignees(t).includes(actor) && created(t)),
-    snoozed: unfinished.filter(t => taskSnoozed(t) && (tAssignees(t).includes(actor) || created(t))),
-  };
 }
 
 // Completed reads may retain data while hidden; starting a poll still requires
@@ -463,26 +445,40 @@ function agpadActive(p, allowHidden = false) {
     p.el.isConnected && $("#agpad") === p.el;
 }
 
+// What each agent's views keep between visits while this page is open: open folders, search text, how far down the owner was.
+// A view writes its state when it is disposed, so this runs right after that.
+const agpadLeft = new Map();
+function agpadKeepLeft(p) {
+  if (p?.agentId) agpadLeft.set(p.agentId, {workState: p.workState, explorerState: p.explorerState, filesState: p.filesState});
+}
+// Puts a list back to where it was left. Lists fill in steps, so the returned function runs after each paint, until the place is
+// reached or the owner moves the list.
+function agpadScrollBack(el, top) {
+  let left = top > 0 ? top : null;
+  for (const type of ['wheel', 'pointerdown', 'keydown']) el.addEventListener(type, () => { left = null; }, {once: true, passive: true});
+  return () => { if (left === null) return; el.scrollTop = left; if (Math.abs(el.scrollTop - left) < 2) left = null; };
+}
+
 function agpadMount(name, el, options = {}) {
   if (_agpad) agpadSurfaceDispose(_agpad);
-  _agpad?.focusDetail?.dispose?.();
   if (_agpad?.workspaceFrame && typeof agentWorkspacePairedDetach === 'function') agentWorkspacePairedDetach(_agpad.workspaceFrame.contentWindow);
   else if (agpadPairedView(_agpad) && typeof agentWorkspacePairedRecord === 'function') agentWorkspacePairedRecord(window, null, null);
   _agpad?.workspaceDispose?.();
+  agpadKeepLeft(_agpad);
   _agpad?.dividerDispose?.();
-  if (_agpad) _agpad.focusDetail = null;
+  _agpad?.tabsResize?.disconnect();
   const workspaceScope = options.workspaceScope || (state.scope === "global" ? "global" : "project");
   const workspaceBase = options.views || [];
   const p = _agpad = {
     project: state.project, agent: name, el, open: !!name && ls(`agpad:${state.project}`) !== "off",
     view: "",
-    tasks: null, source: state.tasks, tasksStarted: false, taskError: false, bodyHtml: null,
     views: [], ...options,
     workspaceScope, workspaceBase, workspaceRole: options.workspaceRole || null,
+    ...agpadLeft.get(options.agentId),
   };
   p.open = !!name; // The pane stays available without a hide/show control.
   // Links to the retired Marketing "desktop" tab land in the agent's Browser view.
-  let initialView = options.initialView || (typeof agentWorkspaceDefault === 'function' && agentWorkspaceDefault(p)) || agpadRememberedView(p);
+  let initialView = options.initialView || agpadRememberedView(p) || (typeof agentWorkspaceDefault === 'function' && agentWorkspaceDefault(p));
   if (initialView === "desktop" && p.workspaceRole !== "ordubashy" && workspaceScope === "global") initialView = "browser";
   if (initialView === "browser") p.browserRequested = true;
   p.views = agentPaneViews(workspaceScope, p.workspaceRole, workspaceBase, agpadBrowserTab(p), p.agentId);
@@ -502,16 +498,18 @@ function agpadMount(name, el, options = {}) {
   if (!initialView || !agpadRequestView(p, initialView)) agpadSetView(p, p.views[0]);
 }
 
-// Browser/Desktop is remembered per registered agent, never shared between agents.
-const AGPAD_REMEMBERED_VIEWS = new Set(["browser", "desktop"]);
+// Each registered agent's last tab, for as long as this browser tab lives: coming back to an agent, or reloading, opens what was
+// left. A new visit opens the agent's first view, and so does a tab the agent no longer has (a Testing-mode one, for example).
 function agpadViewKey(p) { return p.agentId ? `agpad:view:${p.agentId}` : null; }
 function agpadRememberedView(p) {
-  const key = agpadViewKey(p), view = key && ls(key);
-  return AGPAD_REMEMBERED_VIEWS.has(view) ? view : null;
+  const key = agpadViewKey(p);
+  let view = null;
+  try { view = key && sessionStorage.getItem(key); } catch (_) { /* The first view opens. */ }
+  return view && agentPaneViewAllowed(p.workspaceRole, view) ? view : null;
 }
 function agpadRememberView(p, view) {
   const key = agpadViewKey(p);
-  if (key) ls(key, AGPAD_REMEMBERED_VIEWS.has(view) ? view : "");
+  try { if (key) sessionStorage.setItem(key, view); } catch (_) { /* The first view opens next time. */ }
 }
 
 // One transition for tab content and the nested Focus surfaces; never delay interaction.
@@ -529,6 +527,14 @@ function agpadHeadWire(p, from) {
     const view = agpadTabView(p, next);
     if (view !== p.view || (view === "focus" && p.surface)) agpadSetView(p, view);
   });
+  if (typeof tip === 'function') for (const tab of p.el.querySelectorAll(':scope > .thead .ttab')) tip(tab, () => tab.classList.contains('on') ? '' : esc(tab.getAttribute('aria-label') || ''));
+  // The selected tab carries its name and gives way when the pane is narrow, so its marker follows both widths.
+  p.tabsResize?.disconnect();
+  if (typeof ResizeObserver === 'function' && typeof moveTInd === 'function' && $('.ttab.on', p.el)) {
+    p.tabsResize = new ResizeObserver(() => moveTInd(p.el));
+    p.tabsResize.observe($('.ttabs', p.el)); p.tabsResize.observe($('.ttab.on', p.el));
+  }
+  if (typeof waitingMark !== 'undefined') waitingMark.paint();
   // The selected Focus entry still closes a nested surface and returns to the Focus items.
   const focusTab = agpadFocusSurfaces(p) ? $('.ttab[data-v="focus"]', p.el) : null;
   if (focusTab) focusTab.onclick = () => { if (p.view !== "focus" || p.surface) agpadSetView(p, "focus"); };
@@ -560,10 +566,7 @@ function agpadSetView(p, view, leaveChecked = false) {
   }
   if (p.workspaceFrame && typeof agentWorkspacePairedDetach === 'function') agentWorkspacePairedDetach(p.workspaceFrame.contentWindow);
   else if (agpadPairedView(p) && typeof agentWorkspacePairedRecord === 'function') agentWorkspacePairedRecord(window, null, null);
-  if (p.view === 'focus' && view !== p.view) p.focusScroll = $('.agfocus-layout', p.el)?.scrollTop || 0;
   agpadSurfaceDispose(p);
-  p.focusDetail?.dispose?.();
-  p.focusDetail = null;
   p.workspaceDispose?.();
   p.workspaceDispose = null;
   const from = p.view;
@@ -578,14 +581,11 @@ function agpadSetView(p, view, leaveChecked = false) {
     if (modeKey) ls(modeKey, view);
   }
   agpadRememberView(p, view);
-  p.bodyHtml = null;
   p.el.innerHTML = agpadHeadHtml(p);
   agpadHeadWire(p, from);
   // Workspace views (Focus, any discovered type) are mounted by
   // their own renderer; an undeclared view gets the honest placeholder.
-  if (agpadWorkspaceView(view)) agpadWorkspaceMount(p, view);
-  if (view === 'globalTasks') globalTasksMount($('#agpad-body', p.el), {agentId: p.agentId, compact: true});
-  agpadPaint(p);
+  agpadWorkspaceMount(p, view);
   if (view !== from) agpadAnimateContent($('#agpad-body', p.el));
   agpadTick();
 }
@@ -604,7 +604,7 @@ function agpadSurfaceRequest(p, kind, leaveChecked) {
   open();
 }
 
-// The expanded item's title beside its pill Close. Each mode is opened and closed from the persistent launcher row.
+// The expanded item's title beside its Close. Each mode is opened and closed from the persistent launcher row.
 const AGPAD_SURFACE_TITLE = {browser: "Browser", desktop: "Desktop", calendar: "Calendar"};
 async function agpadSurfaceOpen(p, kind) {
   return agpadSurfaceTransition(p, () => agpadSurfaceOpenNow(p, kind));
@@ -615,7 +615,6 @@ async function agpadSurfaceOpenNow(p, kind) {
   if (!host || (kind === "desktop" && p.workspaceRole !== "ordubashy")) return;
   const transition = p.surfaceTransition = (p.surfaceTransition || 0) + 1;
   if (!await agpadFocusCanLeave(p) || p.surfaceTransition !== transition || _agpad !== p || p.focusMount !== board || p.view !== 'focus') return;
-  p.focusDetail?.back?.();
   const layout = board.querySelector(".agfocus-layout"), switching = !!p.surface;
   if (!switching) p.surfaceScroll = layout?.scrollTop || 0;
   agpadSurfaceDispose(p);
@@ -645,7 +644,7 @@ async function agpadSurfaceOpenNow(p, kind) {
     page.className = "agent-calendar-host";
     body.classList.add("agfocus-calendar-body");
     body.replaceChildren(page);
-    surface.cleanups.push(calendarMount(page, {embedded: true, isCurrent: surface.ctx.current}));
+    surface.cleanups.push(calendarMount(page, {isCurrent: surface.ctx.current}));
   }
   agpadSurfacePaint(p);
   agpadAnimateContent(body);
@@ -743,7 +742,7 @@ window.focusExpansion = {
       if (!live() || _agpad !== oldPane || oldPane?.view !== oldView || oldPane?.surface !== oldSurface || state.scope !== oldScope || state.globalTab !== oldTab) return null;
       const agent = profiles.find(a => globalRosterAgent(a) && (spec.agentId != null
         ? String(a.agent_id) === String(spec.agentId) : (a.role?.id || a.role_id) === 'ordubashy'));
-      if (!agent) { toast('The requested Focus pane is unavailable.'); return null; }
+      if (!agent) { say('This cannot be opened: its agent is not available.', {error: true}); return null; }
       if (state.scope !== 'global' || state.globalTab !== 'agents') await selectGlobal('agents');
       if (!live() || state.scope !== 'global' || state.globalTab !== 'agents') return null;
       await globalAgentsNavigate(agent.agent_id, {view: 'focus'});
@@ -791,7 +790,7 @@ window.focusExpansion = {
       if (typeof dispose === 'function') result.session.onDispose(dispose);
       return result.current() ? result.session : null;
     } catch (_) {
-      if (result.current()) { result.surface.beforeLeave = null; await agpadSurfaceClose(pane); toast('Could not open this content.'); }
+      if (result.current()) { result.surface.beforeLeave = null; await agpadSurfaceClose(pane); say('Could not open this.', {at: pane.el, error: true}); }
       return null;
     }
   },
@@ -805,26 +804,6 @@ function agpadVisibility(p) {
   if (p.open) moveTInd(p.el, p.view);
 }
 
-function agpadPaint(p) {
-  if (agpadWorkspaceView(p.view)) return;
-  if (p.view === 'globalTasks') return;
-  let html;
-  if (!p.tasks) {
-    html = tEmptyHtml(p.taskError ? "Tasks unavailable. Waiting for the next refresh…" : "Loading tasks…");
-  } else {
-    const groups = agpadGroups(p.tasks, p.agent);
-    html = tSection("open", groups.open, { label: "Open tasks", canAdd: false, detailsOnly: true }) +
-      tSection("waiting", groups.waiting, { label: "Waiting on", canAdd: false, detailsOnly: true }) +
-      (groups.snoozed.length ? tSection("snoozed", groups.snoozed, { label: "Snoozed", canAdd: false, detailsOnly: true }) : '');
-  }
-  if (p.bodyHtml === html) return;
-  p.bodyHtml = html;
-  const body = $("#agpad-body", p.el), scroll = body.scrollTop;
-  body.innerHTML = html;
-  body.scrollTop = scroll;
-  if (p.view === "tasks") tWireRows(body, true);
-}
-
 function agpadTick() {
   const p = _agpad;
   if (!agpadActive(p)) return;
@@ -832,25 +811,7 @@ function agpadTick() {
   if (p.view === "expert_agents") expertAgentsTick(p);
   if (p.view === "scheduled") scheduledTick(p);
   agpadWorkspaceTick(p);
-  if (agpadWorkspaceView(p.view)) return;
-  if (p.view === 'globalTasks') return;
-  // A newly mounted pane must not read the previous project's task array.
-  // Ask the existing shared refresh once, then follow its cache (including
-  // optimistic task edits). All subsequent task requests belong to tasks.js.
-  if (!p.tasksStarted) {
-    p.tasksStarted = true;
-    refreshTasks().then(() => {
-      if (!agpadActive(p)) return;
-      p.taskError = state.tasks === p.source && p.tasks === null;
-      agpadTick();
-    }).catch(() => {
-      if (agpadActive(p)) { p.taskError = true; agpadPaint(p); }
-    });
-  }
-  if (state.tasks !== p.source) { p.source = p.tasks = state.tasks; p.taskError = false; }
-  agpadPaint(p);
 }
 
-// A cheap local reconciliation keeps edits in the shared task cache visible.
 // Refresh only the visible agent pane.
 setInterval(agpadTick, 1000);

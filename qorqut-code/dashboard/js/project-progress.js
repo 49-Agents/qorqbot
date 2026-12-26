@@ -9,7 +9,7 @@ async function renderProjectProgress(container, days=30) {
   const project = state.project, token = {};
   container._projectPage = token;
   const active = () => container.isConnected && container._projectPage === token && state.project === project && state.tab === 'progress' && state.scope !== 'global';
-  container.innerHTML = `<section class="project-progress-page"><header><h1>Progress</h1><div class="project-progress-period" role="group" aria-label="Chart period">${[30,90,365].map(n=>`<button data-days="${n}" aria-pressed="${n===days}">${n} days</button>`).join('')}</div></header><div class="project-progress-results"><p role="status">Loading progress…</p></div></section>`;
+  container.innerHTML = `<section class="project-progress-page"><header><h1>Progress</h1><div class="seg" role="group" aria-label="Chart period">${[30,90,365].map(n=>`<button type="button" data-days="${n}" aria-pressed="${n===days}">${n} days</button>`).join('')}</div></header><div class="project-progress-results"><p role="status">Loading progress…</p></div></section>`;
   container.querySelectorAll('[data-days]').forEach(b => b.onclick = () => renderProjectProgress(container,Number(b.dataset.days)));
   try {
     const data = coreData(await post(`/project/${encodeURIComponent(project)}/operations/project_progress_get`, {days}));
@@ -19,6 +19,6 @@ async function renderProjectProgress(container, days=30) {
   } catch (error) {
     if (!active()) return;
     container.querySelector('[role=status]').textContent = error.message || 'Progress unavailable.';
-    const retry = document.createElement('button'); retry.textContent = 'Retry'; retry.onclick = () => renderProjectProgress(container, days); container.querySelector('.project-progress-results').appendChild(retry);
+    const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn-line btn-sm'; retry.textContent = 'Try again'; retry.onclick = () => renderProjectProgress(container, days); container.querySelector('.project-progress-results').appendChild(retry);
   }
 }

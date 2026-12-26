@@ -36,8 +36,8 @@ Object.assign(T_VIEW_ICON, {
   project: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12a24 24 0 0 0 18 0M10 13h4"/></svg>',
   global_context: SVG_BRAIN,
   context_graph: SVG_BRAIN,
-  journal: T_VIEW_ICON.notes,
-  agentic_layer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/></svg>',
+  journal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6.5C9.8 5.1 6.9 4.6 3.5 5v13.5c3.4-.4 6.3.1 8.5 1.5 2.2-1.4 5.1-1.9 8.5-1.5V5c-3.4-.4-6.3.1-8.5 1.5Z"/><path d="M12 6.5V20"/></svg>',
+  agentic_layer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8 12 3.5Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/></svg>',
 });
 
 // The old standalone Context page is a view of one registered agent, selected by stable role id (Tables is a
@@ -101,12 +101,8 @@ function agentWorkspaceStore(descriptor) {
 function agentWorkspaceRehydrate() {
   let descriptor = history.state?.agentPane;
   if (!descriptor || typeof descriptor !== 'object' || location.hash !== '#/global/agents') return null;
-  // The retired standalone Tables key translates here (a retired Tables record was always Global's).
-  if (descriptor.view === 'tables') {
-    agentWorkspaceStore(null);
-    globalThis.ovOpen?.('tables', {scope: 'global', id: descriptor.table, mode: descriptor.mode});
-    return null;
-  }
+  // The retired standalone Tables key names no view any more.
+  if (descriptor.view === 'tables') { agentWorkspaceStore(null); return null; }
   return AGENT_PANE_DESCRIPTOR_VIEWS.includes(descriptor.view) ? descriptor : null;
 }
 // A pane view or agent change that leaves the described destination drops it, so stale records never reopen.
@@ -139,7 +135,7 @@ function agentWorkspaceUnavailable(c, tab) {
   const {label, role} = AGENT_PANE_DESTINATIONS[tab];
   c.innerHTML = `<section class="pane global-content" aria-label="${esc(label)}"><div class="global-eyebrow">Global</div><h1>${esc(label)}</h1>
     <p role="alert">${esc(label)} opens in the ${role === 'ordubashy' ? 'Ordubashy' : 'Learning Applier'} agent pane, and that agent is not available.</p>
-    <button type="button" id="agent-pane-retry">Retry</button></section>`;
+    <button type="button" class="btn-line btn-sm" id="agent-pane-retry">Try again</button></section>`;
   $('#agent-pane-retry', c).onclick = () => { globalAgentProfilesRequest = undefined; goGlobalTab(tab); };
 }
 // Embedded pages cannot change the surrounding app; they ask it to open an agent or a project view.
@@ -147,7 +143,7 @@ async function agentWorkspaceEscape({agent, project, table, signoffs}) {
   if (signoffs) return sgAttentionNavigate(null);
   if (agent) return globalAgentsNavigate(agent);
   if (table) return tablesOpen(table.scope === 'global' ? null : table.scope, table.id, table.mode);
-  if (!state.projects.some(b => b.slug === project)) { toast('This project is unavailable.'); return; }
+  if (!state.projects.some(b => b.slug === project)) { say('This project is no longer available.', {error: true}); return; }
   // A selected agent with no Project pane leaves the project to the guarded top-level selection.
   if (!_agpad?.views.includes('project')) return selectProject(project);
   ls(AGENT_WORKSPACE_PROJECT_KEY, project); ls(agentWorkspaceSectionKey(project), 'tasks');
@@ -163,7 +159,8 @@ function agentWorkspaceViews(scope, role) {
   if (role === 'ordubashy') return ['calendar', 'context_graph', 'journal', 'agentic_layer'];
   return [];
 }
-// Ordubashy opens Focus and Learning Applier Context.
+// The view a new visit opens: Focus for Ordubashy, Context for the Learning Applier. Within a visit the agent's last tab wins
+// (js/agentpane.js).
 function agentWorkspaceDefault(p) {
   if (p.workspaceScope !== 'global') return null;
   if (p.workspaceRole === 'ordubashy') return 'focus';
@@ -222,9 +219,7 @@ async function agentWorkspacePairedRecord(child, source, parentTable = null) {
     // the same one, and the Chat area always leaves the thread that is gone.
     if (typeof child.agentWorkspacePairedUnavailable === 'function') await child.agentWorkspacePairedUnavailable(canonical);
     if (!live()) return false;
-    const cleared = await agentWorkspacePairedRecord(child, null, null);
-    if (cleared !== false && typeof toast === 'function') toast('This thread is no longer available.');
-    return cleared;
+    return agentWorkspacePairedRecord(child, null, null);
   }, ref => {
     if (generation === agentWorkspacePairedGeneration && agentWorkspacePairedCurrent(child))
       return child.agentWorkspacePairedReference?.(ref) ?? false;
@@ -290,8 +285,8 @@ function agentWorkspaceFrame(view, project, section, hint) {
     } catch (error) {
       if (!frame.isConnected) return false;
       const doc = frame.contentDocument;
-      doc.body.innerHTML = '<p role="alert"></p><button type="button">Retry</button>';
-      doc.querySelector('p').textContent = "Couldn't load. Retry";
+      doc.body.innerHTML = '<p role="alert"></p><button type="button">Try again</button>';
+      doc.querySelector('p').textContent = 'Could not load this.';
       doc.querySelector('button').onclick = () => { frame.workspaceReady = load(); };
       return false;
     }
@@ -312,7 +307,7 @@ function agentWorkspaceMount(p, view) {
     const host = document.createElement('div');
     host.className = 'agent-calendar-host';
     body.replaceChildren(host);
-    const dispose = calendarMount(host, {embedded: true, isCurrent: () => _agpad === p && p.view === 'calendar' && host.isConnected});
+    const dispose = calendarMount(host, {isCurrent: () => _agpad === p && p.view === 'calendar' && host.isConnected});
     p.workspaceDispose = () => { dispose(); host.remove(); };
     return true;
   }
@@ -419,9 +414,11 @@ function agentWorkspaceMount(p, view) {
 
 // Native editors retain their save/leave contract when hosted in a pane.
 async function agentWorkspaceCanLeave(p) {
+  // Settings asks about unsaved environment variables (js/settings.js).
+  if (typeof settingsCanLeave === 'function' && !await settingsCanLeave()) return false;
   // Leaving Focus closes the thread it opened in the Chat area, which must not drop a send or a signoff.
   if ((p?.view === 'focus' || p?.view === 'explorer' || p?.view === 'work' || p?.workspaceFrame) && typeof agentWorkspacePairedBusy === 'function' && agentWorkspacePairedBusy()) {
-    if (typeof toast === 'function') toast(typeof PAIRED_THREAD_BUSY === 'string' ? PAIRED_THREAD_BUSY : 'Wait for the message to send, or save the signoff, before leaving this thread.');
+    say(typeof PAIRED_THREAD_BUSY === 'string' ? PAIRED_THREAD_BUSY : 'Wait for the message to send, or save the signoff, before leaving this thread.', {at: p.el, error: true});
     return false;
   }
   if (p?.view === 'focus' && !await agpadFocusCanLeave(p)) return false;
@@ -484,7 +481,7 @@ async function agentWorkspaceBootEmbedded() {
     // Reuse the parent's data-change stream; no background drawers or agent feeds.
     connectEvents();
   } catch (error) {
-    c.innerHTML = `<p role="alert">Couldn't load. Retry</p><button type="button" data-embed-retry>Retry</button>`;
+    c.innerHTML = `<p role="alert">Could not load this.</p><button type="button" class="btn-line btn-sm" data-embed-retry>Try again</button>`;
     $('[data-embed-retry]', c).onclick = agentWorkspaceBootEmbedded;
   }
 }
@@ -550,8 +547,8 @@ function agentWorkspaceShellStart() {
   $('#workspace-back button').onclick = () => selectGlobal('agents');
   window.addEventListener('beforeunload', event => {
     // A native editor cannot finish a save while the page is leaving, so warn instead of promising one.
-    // The mount reports false once its edit is saved and once it is disposed.
-    if (_agpad?.journalMount?.dirty() || _agpad?.agenticLayerMount?.dirty()) { event.preventDefault(); event.returnValue = ''; return; }
+    // The mount reports false once its edit is saved and once it is disposed. The Journal asks for itself (js/notes.js).
+    if (_agpad?.agenticLayerMount?.dirty()) { event.preventDefault(); event.returnValue = ''; return; }
     const child = _agpad?.workspaceFrame?.contentWindow;
     if (!child) return;
     const pending = new Event('beforeunload', {cancelable: true});
@@ -599,7 +596,7 @@ async function agentFilePreviewOpen(reference) {
       return ()=>{media.onerror=null;if(media.tagName==='IFRAME')media.src='about:blank';media.remove();reader.remove();};
     }});
     return !!session;
-  }catch(_){toast('Could not open the file preview.');return false;}
+  }catch(_){say('Could not open the file preview.',{error:true});return false;}
 }
 
 // Exact record links remain usable after removing the drawer's management screens.
@@ -607,7 +604,7 @@ async function agentFilePreviewOpen(reference) {
 async function agentOpenRecordReference(ref) {
   if(embeddedAgentPane)return parent.agentOpenRecordReference(ref);
   const agent=(await loadGlobalAgentProfiles()).find(a=>globalRosterAgent(a) && a.role?.id==='ordubashy');
-  if(!agent){toast('Ordubashy is unavailable.');return false;}
+  if(!agent){say('Ordubashy is not available, so this cannot be opened.',{error:true});return false;}
   if(state.scope!=='global' || state.globalTab!=='agents')await selectGlobal('agents');
   if(!await globalAgentsNavigate(agent.agent_id,{view:'focus'}))return false;
   const pane=_agpad;

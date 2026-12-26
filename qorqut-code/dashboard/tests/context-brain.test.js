@@ -53,22 +53,24 @@ async function each(run, {ref = '', mount = true, view = 'main'} = {}) {
     const page = await browser.newPage({viewport: {width: 1000, height: 700}}), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.setContent('<body style="margin:0"><div id="host" style="display:flex;flex-direction:column;width:1000px;height:700px"></div></body>');
-    for (const file of ['app.css', 'css/search-field.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/context-brain.css']) await page.addStyleTag({path: path.join(root, file)});
+    for (const file of ['app.css', 'css/shared.css', 'css/search-field.css', 'css/agent-files.css', 'css/agent-explorer.css', 'css/context-brain.css']) await page.addStyleTag({path: path.join(root, file)});
     await page.evaluate(({data, view}) => {
       window.esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
       window.coreData = value => value; window.T_VIEW_LABEL = {}; window.T_VIEW_ICON = {};
       const kept = new Map([['qorqut.context.chart', JSON.stringify({view})]]);
       Object.defineProperty(window, 'localStorage', {configurable: true, value: {getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, String(v)), removeItem: k => kept.delete(k)}});
-      window.DATA = data; window.calls = []; window.failing = false;
+      window.DATA = data; window.calls = []; window.failing = false; window.answers = {};
+      window.sjDateTime = window.sjDayLabel = value => String(value).slice(0, 10);
       window.pageReadPost = async (url, body) => {
         calls.push([url, body]);
         if (failing) throw new Error('not now');
         if (url === '/root/operations/context_overview') return DATA;
+        if (answers[url.split('/').at(-1)]) return answers[url.split('/').at(-1)](body);
         if (url === '/root/operations/context_object') return {status: 'ready', object: {summary: '', attributes: {definition: ['About **' + body.ref + '**.']}}};
         throw new Error('unexpected ' + url);
       };
     }, {data: DATA, view});
-    for (const file of ['search-field', 'agent-files', 'explorer-chart', 'vendor/force-graph.min', 'context-map', 'context-brain']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
+    for (const file of ['feedback', 'context-published', 'search-field', 'agent-files', 'explorer-chart', 'vendor/force-graph.min', 'context-map', 'context-brain']) await page.addScriptTag({path: path.join(root, 'js', file + '.js')});
     await page.evaluate(() => { const make = contextMap; window.contextMap = (host, on) => window.map = make(host, on); });
     if (mount) {
       await page.evaluate(ref => { window.leave = contextBrainMount(document.querySelector('#host'), {ref}); }, ref);
@@ -89,10 +91,10 @@ const list = page => page.evaluate(() => [...document.querySelectorAll('.agexplo
 test('a click drops down what is known about a record; a record in it opens in its place, and Back returns', {skip: !available}, () => each(async page => {
   await page.click('[data-node="acme"]');
   await page.getByText('About node:acme.').waitFor();
-  assert.deepEqual(await list(page), ['Acme', 'Company, 4 links', 'About node:acme.', 'People | 2', 'Ann Example | works at, founder of', 'Bo Example | works at', 'Products and services | 1', 'Widget | made by', 'Notes and documents | 1', 'Kick-off notes | about', 'Agents | 1']);
+  assert.deepEqual(await list(page), ['Acme', 'Company, 4 links', 'About node:acme.', 'People | 2', 'Ann Example | works at, founder of', 'Bo Example | works at', 'Products and services | 1', 'Widget | made by', 'Notes and documents | 1', 'Kick-off notes | about', 'Agents | 1', 'Sources and history']);
   // What an agent did is folded until it is asked for.
   await page.click('[data-fold="agent"]');
-  assert.equal((await list(page)).at(-1), 'Helper | checked the site');
+  assert.equal((await list(page)).at(-2), 'Helper | checked the site');
   // A note does not stand on the chart, so its list stays where the click was.
   await page.click('[data-record="n1"]');
   assert.deepEqual((await list(page)).slice(0, 2), ['Kick-off notes', 'Note, 1 link']);
@@ -112,8 +114,57 @@ test('search reaches every record, also one that is linked to nothing', {skip: !
   await page.fill('input[type=search]', 'lone');
   await page.keyboard.press('Enter');
   assert.deepEqual((await list(page)).slice(0, 2), ['Loner', 'Topic, 0 links']);
-  await page.fill('input[type=search]', 'zzz');
+  await page.fill('input[type=search]', 'zz');
   assert.equal(await page.locator('.agexplorer-found').textContent(), 'No record matches.');
+}));
+
+test('a search that no name matches looks in the text of the records', {skip: !available}, () => each(async page => {
+  const words = () => page.locator('.agexplorer-found').textContent();
+  await page.evaluate(() => { answers.context_find = ({query, limit}) => ({status: 'ready', revision: 'a'.repeat(40), query, match: 'all_words',
+    items: query === 'deposit' ? [{kind: 'node', id: 'rival', ref: 'node:rival', summary: 'Holds the deposit', attributes: {}, truncated: false}] : [],
+    page: {limit, returned: query === 'deposit' ? 1 : 0, has_more: false, next_cursor: null}}); });
+  await page.fill('input[type=search]', 'deposit');
+  assert.equal(await words(), 'No name matches. Searching the text…');
+  await page.locator('.agexplorer-found [data-record="rival"]').waitFor();
+  assert.match(await words(), /^No name matches\. Found in the text:Rival/);
+  await page.keyboard.press('Enter');
+  assert.equal((await list(page))[0], 'Rival');
+  await page.fill('input[type=search]', 'nothing');
+  await page.getByText('No record matches.').waitFor();
+  await page.evaluate(() => { answers.context_find = () => { throw new Error('not now'); }; });
+  await page.fill('input[type=search]', 'nothing at all');
+  await page.getByText('No name matches, and the text could not be searched.').waitFor();
+}));
+
+test('a record’s sources and history are read when asked for, and a source shows its text in their place', {skip: !available}, () => each(async page => {
+  await page.evaluate(() => {
+    const revision = 'a'.repeat(40), when = '2026-12-01T10:00:00Z', source = {id: 'src01', ref: 'source:src01', title: 'Call with Ann', source_kind: 'chat', origin: 'chat', origin_ref: null, created_at: when};
+    answers.context_object = ({ref, history_limit: limit, text_limit}) => {
+      const history = items => ({total: items.length, items, page: {limit, returned: items.length, has_more: false, next_cursor: null}});
+      if (ref === source.ref) return {status: 'ready', revision, object: {...source, kind: 'source', input_mode: 'GENERAL', operation: 'add', withdrawn: false}, supports: {count: 0, items: [], truncated: false}, history: history([]),
+        content: {text: 'Ann said Acme <moved>.', offset: 0, limit: text_limit, total_characters: 22, has_more: false, next_cursor: null}};
+      return {status: 'ready', revision, object: {kind: 'node', id: 'acme1', ref: 'node:acme1', summary: 'Acme', attributes: {definition: ['Makes widgets.']}}, relationship_count: 0, relationships: [], relationships_truncated: false,
+        support: {count: 1, items: [{commit: revision, event_id: 'evt01', recorded_at: when, input_mode: 'GENERAL', source}], truncated: false},
+        history: history([{event_id: 'evt01', commit: revision, recorded_at: when, input_mode: 'GENERAL', operation: 'add', explanation: 'Named on the call.', citations: [], support_after: [], developments: [], source, before: null, after: null}])};
+    };
+  });
+  const facts = page.locator('.cbrain-facts'), reads = () => page.evaluate(() => calls.filter(([url]) => url.endsWith('/context_object')).length);
+  await page.click('[data-node="acme"]');
+  await page.getByText('Makes widgets.').waitFor();
+  assert.equal(await facts.textContent(), '');
+  const before = await reads();
+  await page.click('[data-facts]');
+  await facts.getByText('Named on the call.').waitFor();
+  assert.equal(await reads(), before + 1);
+  await facts.locator('.pub-evidence .pub-ref').click();
+  await facts.locator('.pub-source-text').waitFor();
+  assert.equal(await facts.locator('.pub-source-text').textContent(), 'Ann said Acme <moved>.');
+  await facts.locator('[data-facts-back]').click();
+  await facts.getByText('Named on the call.').waitFor();
+  // Another record starts with them closed.
+  await page.click('.agexplorer-list [data-record="ann"]');
+  assert.equal(await page.getAttribute('[data-facts]', 'aria-expanded'), 'false');
+  assert.equal(await facts.textContent(), '');
 }));
 
 test('an address opens its record, and says so when the graph does not hold it', {skip: !available}, async () => {

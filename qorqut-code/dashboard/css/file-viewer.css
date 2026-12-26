@@ -20,7 +20,6 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.6 var(--
 a { color: var(--link); }
 button { font: inherit; }
 [hidden] { display: none !important; }
-.fv-offscreen { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 
 .fv { max-width: 980px; margin: 0 auto; padding: 24px 20px 72px; }
@@ -28,10 +27,9 @@ button { font: inherit; }
 .fv-embedded .fv { padding: 18px 16px 40px; }
 .fv-embedded .fv-title { flex-basis: 180px; }
 .fv-embedded .fv-title h1 { font-size: 17px; }
-.fv-embedded .fv-path { font-size: 10px; }
 .fv-embedded .fv-actions { gap: 5px; }
 .fv-embedded .fv-btn { font-size: 12px; min-height: 28px; }
-.fv-embedded .fv-text { font-size: 11px; }
+.fv-embedded .fv-text { font-size: 12px; }
 .fv-loading, .fv-muted { color: var(--fg-2); }
 
 /* Header */
@@ -45,7 +43,7 @@ button { font: inherit; }
   border-radius: 8px; background: transparent; color: var(--fg); cursor: pointer; text-decoration: none; font-size: 14px; }
 .fv-icon { width: 32px; padding: 6px; }
 .fv-icon svg { width: 16px; height: 16px; }
-.fv-btn:hover { background: var(--hover); }
+@media (hover: hover) { .fv-btn:hover { background: var(--hover); } }
 .fv-btn[aria-pressed="true"], .fv-btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .fv-btn[disabled] { opacity: .5; cursor: default; }
 
@@ -116,7 +114,7 @@ button { font: inherit; }
 .fv-edit-bar .fv-muted { flex: 1 1 220px; min-width: 0; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
 .fv-editor { width: 100%; min-height: 60vh; padding: 14px 16px; resize: vertical; color: var(--fg); background: var(--surface);
   border: 1px solid var(--line-2); border-radius: 8px; font: 13px/1.55 var(--mono); tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fv-embedded .fv-editor { font-size: 11px; }
+.fv-embedded .fv-editor { font-size: 12px; }
 
 /* Editing the text of an HTML page: the page keeps running in its own frame, and a small editor floats over it. */
 .fv-page-frame { position: relative; }
@@ -128,10 +126,15 @@ button { font: inherit; }
 .fv-page-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .fv-edit .fv-page-frame .fv-frame { min-height: 60vh; }
 
-.fv-toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 8px 16px; border-radius: 999px;
-  background: var(--accent); color: var(--accent-fg); font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; }
-.fv-toast.on { opacity: 1; }
-.fv-manual { width: 100%; margin-top: 8px; padding: 6px 10px; font: 12px var(--mono); color: var(--fg); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; }
+/* A copy that worked is a tick on the button; one that did not is one line at the bottom (js/feedback.js). */
+.copied-tick { display: inline-flex; color: var(--ok); }
+.copied-tick svg { width: 16px; height: 16px; }
+.say-region { display: contents; }
+.say { position: fixed; z-index: 5; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; width: max-content; padding: 6px 8px 6px 14px;
+  border: 1px solid var(--danger); border-radius: 10px; background: var(--elevated); color: var(--fg); font-size: 13px; }
+.say-text { min-width: 0; overflow-wrap: anywhere; }
+.say-close { flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--fg-2); font-size: 17px; cursor: pointer; }
+.fv-manual { flex: 1 1 100%; width: 100%; margin-top: 8px; padding: 6px 10px; font: 12px var(--mono); color: var(--fg); background: var(--surface); border: 1px solid var(--line-2); border-radius: 6px; }
 
 @media (max-width: 640px) {
   .fv { padding: 16px 14px 56px; }
@@ -169,5 +172,3 @@ button { font: inherit; }
 .fv-image { display: block; max-width: 100%; max-height: calc(100dvh - 110px); width: auto; height: auto; object-fit: contain; margin: 0 auto; }
 .fv-pdf { display: block; width: 100%; height: calc(100dvh - 110px); min-height: 360px; border: 0; }
 
-/* No toast at the bottom of the viewer either. */
-.fv-toast { display: none !important; }

@@ -3,18 +3,17 @@
 .ac-row { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .ac-row-main { display: flex; align-items: flex-start; gap: 8px; }
 .ac-row-cat { color: var(--fg-2); line-height: 0; padding-top: 2px; }
-.ac-row-text { flex: 1; margin: 0; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
-.ac-row .ltask { flex: none; width: 26px; height: 26px; padding: 0; background: none; color: var(--fg-2); }
-.ac-row-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 0 24px; font: 11px/1.3 var(--mono, monospace); color: var(--fg-3); }
-.ac-row-details { margin: 6px 0 0 24px; font-size: 12px; color: var(--fg-2); }
+.ac-row-text { flex: 1; margin: 0; font-size: var(--text-s); line-height: 1.4; overflow-wrap: anywhere; }
+.ac-row .ltask { flex: none; width: 26px; height: 26px; padding: 0; color: var(--fg-2); }
+.ac-row-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 0 24px; font-size: var(--text-xs); line-height: 1.3; color: var(--fg-2); }
+.ac-row-details { margin: 6px 0 0 24px; font-size: var(--text-xs); color: var(--fg-2); }
 .ac-row-details p { white-space: pre-wrap; margin: 4px 0; }
-#ac-more { margin-top: 12px; }
 
 /* Corrections, withdrawal and the shared discussion */
 .ac-row.withdrawn .ac-row-text { text-decoration: line-through; color: var(--fg-3); }
-.ac-withdrawn { font: 10px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-3); border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; white-space: nowrap; }
+.ac-withdrawn { font-size: var(--text-xs); line-height: 1; color: var(--fg-2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; white-space: nowrap; }
 .ac-tag { border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; }
-.ac-row-discussion { margin-top: 8px; font-size: 12px; }
+.ac-row-discussion { margin-top: 8px; font-size: var(--text-xs); }
 .ac-row-discussion summary { cursor: pointer; color: var(--fg-2); }
 .ac-revisions { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; margin: 8px 0; }
 .ac-revision-text { min-width: 0; flex: 1 1 200px; overflow-wrap: anywhere; color: var(--fg-2); }
@@ -22,4 +21,4 @@
 /* The shared Chat view owns every message visual; this only sizes its container. */
 .ac-chat { display: flex; flex-direction: column; height: min(60vh, 420px); min-height: 200px; min-width: 0; }
 .ac-chat > .chat-view { flex: 1; min-height: 0; }
-.ac-private-note { font-size: 11px; }
+.ac-private-note { font-size: var(--text-xs); }

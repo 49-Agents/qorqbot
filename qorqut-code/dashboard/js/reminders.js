@@ -28,8 +28,6 @@ function remFromSchedule(schedule) {
 // The reminder named by a result: a schedule (the new tools) or an already-flat reminder (a record lookup).
 const remFromResult = data => data?.schedule ? remFromSchedule(data.schedule) : data?.reminder ? remNormalize(data.reminder) : null;
 const remMutable = reminder => !!remId(reminder) && reminder.revision != null && ['scheduled', 'due'].includes(reminder.state);
-// The installation's one clock (Settings > Timezone), never the browser's own zone.
-const remZone = () => SJ_ZONE;
 const remSelf = () => state.session?.principal_id || null;
 
 // A reminder in a project scope is read and written through that project's route; Global uses the root route.
@@ -131,7 +129,7 @@ function remindersDismissDue(reminder) {
     const owner=await remVerifiedOwner();
     if (remSelf() !== owner || reminder.recipient_id !== owner) throw new Error('Could not verify the reminder owner.');
     const args={reminder_id:remId(reminder),occurrence_id:reminder.occurrence_id};
-    if (remMatching(owner,reminder,null,'detail','schedules_message_dismiss',args) || remPending(owner,reminder,null,'detail').length || remPending(owner,reminder,null,'editor').length)
+    if (remMatching(owner,reminder,null,'detail','schedules_message_dismiss',args) || remPending(owner,reminder,null,'detail').length)
       throw new Error('This reminder has an unconfirmed change. Use Unconfirmed reminder changes to retry.');
     const attempt=await remAttempt(reminder,null,'detail','schedules_message_dismiss',args);
     if (attempt.owner !== owner || remSelf() !== owner) throw new Error('The owner session changed. Retry.');
@@ -147,7 +145,7 @@ function remindersDismissDue(reminder) {
 // Snooze one due occurrence from a notification: the same checks, request identity and unconfirmed-retry handling as a dismissal.
 const remSnoozes = new Map();
 function remindersSnoozeDue(reminder, date) {
-  const at = remOffsetISO(remInputOf(date)), key = JSON.stringify([remId(reminder), reminder?.occurrence_id, at]);
+  const at = remOffsetISO(remLocalInput(date)), key = JSON.stringify([remId(reminder), reminder?.occurrence_id, at]);
   if (remSnoozes.has(key)) return remSnoozes.get(key);
   const work = (async () => {
     if (!remId(reminder) || reminder.revision == null || !remMutable(reminder))
@@ -158,7 +156,7 @@ function remindersSnoozeDue(reminder, date) {
     const owner = await remVerifiedOwner();
     if (remSelf() !== owner || reminder.recipient_id !== owner) throw new Error('Could not verify the reminder owner.');
     const args = {reminder_id: remId(reminder), until: at, ...(reminder.occurrence_id ? {occurrence_id: reminder.occurrence_id} : {})};
-    if (remMatching(owner, reminder, null, 'detail', 'schedules_message_snooze', args) || remPending(owner, reminder, null, 'detail').length || remPending(owner, reminder, null, 'editor').length)
+    if (remMatching(owner, reminder, null, 'detail', 'schedules_message_snooze', args) || remPending(owner, reminder, null, 'detail').length)
       throw new Error('This reminder has an unconfirmed change. Use Unconfirmed reminder changes to retry.');
     const attempt = await remAttempt(reminder, null, 'detail', 'schedules_message_snooze', args);
     if (attempt.owner !== owner || remSelf() !== owner) throw new Error('The owner session changed. Retry.');
@@ -171,18 +169,10 @@ function remindersSnoozeDue(reminder, date) {
   return work;
 }
 
-// Snooze presets use the app's time zone, as every other reminder time here, and write an explicit offset.
-const REM_SNOOZES = [['1h', '1 hour'], ['3h', '3 hours'], ['tomorrow', 'Tomorrow 9:00'], ['week', 'Next week']];
-function remSnoozeTime(option, now = new Date()) {
-  if (option === '1h' || option === '3h') return new Date(now.getTime() + (option === '1h' ? 1 : 3) * 3600000);
-  return sjInstant(sjAddDays(sjToday(now), option === 'week' ? 7 : 1), 9);
-}
-const remInputOf = date => remLocalInput(date);
-
 // ---------------------------------------------------------------- detail (shared by modal and record reader)
 // Controller for one reminder. `opts.onChange(reminder|null, op)` runs after an applied or refreshed result.
 function remindersDetailMount(host, initial, opts = {}) {
-  let current = remNormalize(initial), busy = false, verifiedOwner = null, duplicate = null, error = '', gone = false, snoozeOpen = false, snoozeAt = '', disposed = false, loaded = false;
+  let current = remNormalize(initial), busy = false, verifiedOwner = null, duplicate = null, error = '', gone = false, disposed = false, loaded = false;
   const box = document.createElement('div');
   box.className = 'rem-detail';
   host.append(box);
@@ -192,7 +182,7 @@ function remindersDetailMount(host, initial, opts = {}) {
   };
   window.addEventListener('focus', acknowledge);
   document.addEventListener('visibilitychange', acknowledge);
-  const node = (tag, className, text) => { const n = document.createElement(tag); if (className) n.className = className; if (text != null) n.textContent = text; return n; };
+  const node = elt;
 
   // The unconfirmed-request and duplicate-request prompts, shared by the plain detail and the Signoff-style card.
   function pendingNodes() {
@@ -200,15 +190,15 @@ function remindersDetailMount(host, initial, opts = {}) {
     for (const attempt of verifiedOwner && remSelf()===verifiedOwner ? remPending(verifiedOwner, initial, opts.project, 'detail') : []) {
       const pending = node('div', 'rem-pending');
       pending.append(node('p', 'rem-note', `Unconfirmed: ${remAttemptLabel(attempt)}`));
-      const check = node('button', 'quiet', 'Retry the same request'); check.type='button'; check.disabled=busy;
+      const check = node('button', 'btn-line btn-sm', 'Retry the same request'); check.type='button'; check.disabled=busy;
       check.onclick=()=>void run(attempt.op, {}, attempt); pending.append(check); out.push(pending);
     }
     if (duplicate && verifiedOwner === duplicate.owner && remSelf() === verifiedOwner) {
       const choice=node('div','rem-pending');
       choice.append(node('p','rem-note','This request is unconfirmed. Retry the same request or cancel.'));
-      const retry=node('button','quiet','Retry same request');retry.type='button';retry.disabled=busy;
+      const retry=node('button','btn-line btn-sm','Retry same request');retry.type='button';retry.disabled=busy;
       retry.onclick=()=>{const attempt=duplicate;duplicate=null;void run(attempt.op,{},attempt);};
-      const cancel=node('button','quiet','Cancel');cancel.type='button';cancel.disabled=busy;
+      const cancel=node('button','btn-sm','Cancel');cancel.type='button';cancel.disabled=busy;
       cancel.onclick=()=>{duplicate=null;paint();};choice.append(retry,cancel);out.push(choice);
     }
     return out;
@@ -230,9 +220,9 @@ function remindersDetailMount(host, initial, opts = {}) {
     if (r.linked_item && r.link_available !== false) {
       const line = node('p', '', 'Linked: ');
       if (typeof agentOpenRecordReference === 'function') {
-        const b = node('button', 'quiet rem-link-open', remLinkText(r.linked_item)); b.type = 'button';
+        const b = node('button', 'rem-link-open', remLinkText(r.linked_item)); b.type = 'button';
         b.setAttribute('aria-label', 'Open linked ' + remLinkText(r.linked_item));
-        b.onclick = () => void Promise.resolve(agentOpenRecordReference(r.linked_item)).catch(() => toast('The linked item could not be opened.'));
+        b.onclick = () => void Promise.resolve(agentOpenRecordReference(r.linked_item)).catch(() => say('The linked item could not be opened.', {at: b, error: true}));
         line.append(b);
       } else line.append(remLinkText(r.linked_item));
       extra.push(line);
@@ -244,8 +234,7 @@ function remindersDetailMount(host, initial, opts = {}) {
     if (mutable) {
       const actions = node('div', 'sg-actions');
       const add = (label, handler, cls = 'sg-reject', key = label) => { const b = node('button', cls, label); b.dataset.remFocus = key; b.type = 'button'; b.disabled = busy; b.onclick = handler; actions.append(b); return b; };
-      add('Tomorrow 9 AM', () => choose(remSnoozeTime('tomorrow')), 'sg-reject', 'tomorrow');
-      add('In 1 hour', () => choose(remSnoozeTime('1h')), 'sg-reject', '1h');
+      add('Later', event => later(event.currentTarget), 'sg-later', 'later');
       if (r.state === 'due' && r.occurrence_id) {
         const done = add('Done', () => run('schedules_message_dismiss', {occurrence_id: r.occurrence_id}), 'sg-approve sg-primary-action', 'done');
         done.insertAdjacentHTML?.('afterbegin', REM_CHECK);
@@ -282,9 +271,9 @@ function remindersDetailMount(host, initial, opts = {}) {
       const open = typeof agentOpenRecordReference === 'function';
       const cell = node('dd', '');
       if (open) {
-        const b = node('button', 'quiet rem-link-open', remLinkText(r.linked_item)); b.type = 'button';
+        const b = node('button', 'rem-link-open', remLinkText(r.linked_item)); b.type = 'button';
         b.setAttribute('aria-label', 'Open linked ' + remLinkText(r.linked_item));
-        b.onclick = () => void Promise.resolve(agentOpenRecordReference(r.linked_item)).catch(() => toast('The linked item could not be opened.'));
+        b.onclick = () => void Promise.resolve(agentOpenRecordReference(r.linked_item)).catch(() => say('The linked item could not be opened.', {at: b, error: true}));
         cell.append(b);
       } else cell.textContent = remLinkText(r.linked_item);
       list.append(node('dt', '', 'Linked'), cell);
@@ -297,33 +286,14 @@ function remindersDetailMount(host, initial, opts = {}) {
     if (!mutable) return;
     const actions = node('div', 'rem-actions');
     const add = (label, handler, cls = 'quiet', key = label) => { const b = node('button', cls, label); b.dataset.remFocus = key; b.type = 'button'; b.disabled = busy; b.onclick = handler; actions.append(b); return b; };
-    if (r.state === 'due' && r.occurrence_id) add('Dismiss', () => run('schedules_message_dismiss', {occurrence_id: r.occurrence_id}), 'primary');
-    add('Snooze…', () => { snoozeOpen = !snoozeOpen; paint(); });
+    if (r.state === 'due' && r.occurrence_id) add('Done', () => run('schedules_message_dismiss', {occurrence_id: r.occurrence_id}), 'btn-main', 'done');
+    add('Later', event => later(event.currentTarget), 'btn-line', 'later');
     box.append(actions);
-    if (snoozeOpen) box.append(snoozePicker());
   }
-  function snoozePicker() {
-    const picker = node('div', 'rem-snooze');
-    picker.append(node('p', 'muted rem-note', current.recurrence ? 'Skips repeats until then, then resumes the schedule.' : 'Returns at the chosen time.'));
-    const row = node('div', 'rem-snooze-presets');
-    for (const [key, label] of REM_SNOOZES) {
-      const b = node('button', 'quiet', label); b.type = 'button'; b.disabled = busy;
-      b.onclick = () => choose(remSnoozeTime(key));
-      row.append(b);
-    }
-    picker.append(row);
-    const custom = node('div', 'rem-snooze-custom');
-    const input = node('input', 'inp'); input.type = 'datetime-local'; input.setAttribute('aria-label', 'Snooze until'); input.value = snoozeAt || remInputOf(remSnoozeTime('1h'));
-    input.dataset.remFocus = 'until'; input.oninput = () => { snoozeAt = input.value; };     // kept over a repaint
-    const go = node('button', 'quiet', 'Snooze'); go.type = 'button'; go.disabled = busy;
-    go.onclick = () => choose(remInstant(input.value) || new Date(NaN));
-    custom.append(input, go);
-    picker.append(custom);
-    return picker;
-  }
+  const later = button => laterMenu(button, choose, {note: current.recurrence ? 'Skips repeats until then.' : ''});
   function choose(date) {
     if (!Number.isFinite(date.getTime()) || date.getTime() <= Date.now()) { error = 'Choose a future date and time.'; paint(); return; }
-    void run('schedules_message_snooze', {until: remOffsetISO(remInputOf(date)), ...(current.occurrence_id ? {occurrence_id: current.occurrence_id} : {})});
+    void run('schedules_message_snooze', {until: remOffsetISO(remLocalInput(date)), ...(current.occurrence_id ? {occurrence_id: current.occurrence_id} : {})});
   }
   // One authorized read repaints the mounted view with the refreshed reminder. Losing access or the source removes the actions
   // at once; any other failure is transient, so the last content stays with the failure shown. Resolves true when refreshed.
@@ -360,7 +330,6 @@ function remindersDetailMount(host, initial, opts = {}) {
         if (attempt.owner !== owner) throw new Error('The owner session changed. Retry.');
       }
       const data = await remSubmitAttempt(attempt);
-      snoozeOpen = false; snoozeAt = '';
       if (saved || !data.reminder) await reload(); else current = remNormalize(data.reminder);
       opts.onChange?.(current, op);
     } catch (failure) {
@@ -393,7 +362,7 @@ function remindersDetailMount(host, initial, opts = {}) {
 // A detail dialog for one reminder; closing it never changes the reminder.
 function remindersOpenDetail(reminder, opts = {}) {
   return window.focusExpansion.open({title:reminder.text || 'Reminder', mount(host, session) {
-    let view, child;
+    let view;
     const surface = host.closest('.agfocus-surface');
     surface?.classList.add('agfocus-review-open', 'agfocus-reminder-open');
     const show = current => {
@@ -403,7 +372,7 @@ function remindersOpenDetail(reminder, opts = {}) {
       session.setBeforeLeave(async () => !view.isBusy());
     };
     show(reminder);
-    return () => { view?.dispose(); child?.dispose?.(); surface?.classList.remove('agfocus-review-open', 'agfocus-reminder-open'); opts.onClose?.(); };
+    return () => { view?.dispose(); surface?.classList.remove('agfocus-review-open', 'agfocus-reminder-open'); opts.onClose?.(); };
   }});
 }
 
@@ -411,7 +380,7 @@ function remindersOpenDetail(reminder, opts = {}) {
 function remindersOpenUnconfirmed() {
   return window.focusExpansion.open({title:'Unconfirmed reminder changes', mount(host, session) {
     let disposed=false, busy=false, owner=null, error='', confirming=null;
-    const node=(tag,text)=>{const el=document.createElement(tag); if(text != null)el.textContent=text;return el;};
+    const node=(tag,text)=>elt(tag,'',text);
     async function refresh(preserveError=false) {
       owner=null; paint();
       try { owner=await remVerifiedOwner(); if (!preserveError) error=''; }
@@ -422,19 +391,19 @@ function remindersOpenUnconfirmed() {
       if (disposed) return;
       host.replaceChildren();
       if (error) { const message=node('p',error);message.setAttribute('role','alert');host.append(message);
-        const retry=node('button','Retry session check');retry.type='button';retry.onclick=()=>void refresh();host.append(retry); }
+        const retry=elt('button','btn-line btn-sm','Retry session check');retry.type='button';retry.onclick=()=>void refresh();host.append(retry); }
       if (!owner) { host.append(node('p','Checking the owner session…'));return; }
       const attempts=[...remAttempts.values()].filter(a=>a.owner===owner);
       if (!attempts.length) host.append(node('p','No unconfirmed reminder changes.'));
       for (const attempt of attempts) {
         const row=node('div');row.className='rem-pending';row.append(node('p',remAttemptLabel(attempt)));
-        const retry=node('button','Retry same request');retry.type='button';retry.disabled=busy;
+        const retry=elt('button','btn-line btn-sm','Retry same request');retry.type='button';retry.disabled=busy;
         retry.onclick=async()=>{ if(busy)return;busy=true;error='';paint();
           try { await remSubmitAttempt(attempt); if (typeof attentionQueue !== 'undefined') void attentionQueue.refreshSignoffs(); }
           catch (failure) { error=failure.message || 'Could not confirm the reminder change. Retry.'; }
           finally { busy=false;await refresh(true); }
         };
-        const forget=node('button',confirming===attempt.identity?'Confirm forget':'Forget');forget.type='button';forget.disabled=busy;
+        const forget=elt('button','btn-sm',confirming===attempt.identity?'Confirm forget':'Forget');forget.type='button';forget.disabled=busy;
         forget.onclick=async()=>{
           if(confirming!==attempt.identity){confirming=attempt.identity;paint();return;}
           busy=true;paint();
@@ -500,8 +469,8 @@ const reminderNotifications = (() => {
             if (typeof attentionQueue !== 'undefined') void attentionQueue.refreshSignoffs();
           }});
           notify({text: reminder.text || 'Reminder due', sub: (critical ? 'Time-critical' : 'Reminder') + ' · due ' + remFormatTime(reminder.due_at || reminder.at), reminder: true, urgent: critical, onDismiss: () => remindersDismissDue(reminder), onClick: openDue,
-            actions: [{label: 'In 1 hour', run: () => remindersSnoozeDue(reminder, remSnoozeTime('1h'))},
-              {label: 'Tomorrow', run: () => remindersSnoozeDue(reminder, remSnoozeTime('tomorrow'))},
+            actions: [{label: 'In 1 hour', run: () => remindersSnoozeDue(reminder, laterTime('1h'))},
+              {label: 'Tomorrow', run: () => remindersSnoozeDue(reminder, laterTime('tomorrow'))},
               {label: 'Done', run: () => remindersDismissDue(reminder)}]});
           if (critical && typeof urgentAlert !== 'undefined') urgentAlert.ring({key: 'reminder:' + key, title: 'Time-critical', body: reminder.text || 'Reminder due', tag: 'reminder:' + key, onClick: openDue});
           else if (typeof desktopNotify !== 'undefined') desktopNotify.send({kind: 'reminders', title: 'Reminder', body: reminder.text || 'Reminder due', tag: 'reminder:' + key, onClick: openDue});

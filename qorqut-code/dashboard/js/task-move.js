@@ -1,12 +1,18 @@
-// Move to project: one controller for saved Tasks, Stories and Customers on every surface (record workspace, Task
-// drawer, Global editor). The source scope is always the record's own canonical project_id (null is Global) and the
+// Move to project: one controller for saved Tasks, Stories and Customers, opened from the last line of their page. The source scope is always the record's own canonical project_id (null is Global) and the
 // destination is always a project the owner chose from tasks_move_targets; nothing is inferred from the sidebar.
 // A preview is a read-only snapshot. Move is only ever sent for the exact preview on screen, with one idempotency key
 // per attempt; a transport failure retries that same key and payload, anything else needs a fresh preview.
-const TASK_MOVE_COUNTS = [['tasks', 'tasks (with descendants)'], ['comments', 'comments'], ['private_messages', 'private messages'],
-  ['project_links', 'project links'], ['focus_cards', 'Focus cards'], ['crm_entries', 'CRM entries'],
-  ['linking_tasks', 'linked Tasks elsewhere (their links follow)'], ['historical_relationships', 'links kept in this project as history'],
-  ['extension_receipts', 'Outreach handoff receipts']];
+// What the server counts, as [key, one, many]. The one line names only what there is.
+const TASK_MOVE_COUNTS = [['comments', 'comment', 'comments'], ['private_messages', 'private message', 'private messages'],
+  ['project_links', 'project link', 'project links'], ['focus_cards', 'Focus card', 'Focus cards'], ['crm_entries', 'CRM entry', 'CRM entries'],
+  ['extension_receipts', 'Outreach handoff receipt', 'Outreach handoff receipts']];
+// "Moves this task and 2 comments to Garden Shop", from `what` ("this task") and the counts above zero.
+function moveSentence(what, counts, nouns, destination) {
+  const parts = [what, ...nouns.filter(([key]) => counts?.[key] > 0).map(([key, one, many]) => `${counts[key]} ${counts[key] === 1 ? one : many}`)];
+  return `Moves ${parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]} to ${destination}.`;
+}
+// Links to records that do not move along stay behind as history; said only when there are some.
+const moveHistorySentence = count => count > 0 ? `${count} ${count === 1 ? 'link stays' : 'links stay'} in the current project as history.` : '';
 const TASK_MOVE_LISTED = 50;
 const taskMoveCall = async (operation, args, slug = null) =>
   coreData(await post(`${slug == null ? '/root' : `/project/${encodeURIComponent(slug)}`}/operations/${operation}`, args));
@@ -39,7 +45,7 @@ function taskMoveInvalidate(ids, sourceProjectId, destination) {
 // onMoved(reference, result) runs only while the dialog is still open; the invalidation above always runs.
 // onMovedElsewhere(reference) is the owner's choice to open a record the server reports as already moved.
 function taskMoveOpen({task, sourceProjectId, sourceName = '', onMoved = null, sourceSlug = null, onSourceLost = null, onSourceMoved = null, onMovedElsewhere = null, onClosed = null, hostedContent = null, onRequestClose = null} = {}) {
-  if (!task?.id || sourceProjectId === undefined) { toast('This record’s project is unavailable.'); return null; }
+  if (!task?.id || sourceProjectId === undefined) { say('This record’s project is unavailable.', {error: true}); return null; }
   const taskIds = [String(task.id)];
   let alive = true, closeModal = null, el = null;
   let targets = null, targetsFailed = false, destinationId = '', preview = null, previewGeneration = 0, previewLoading = false;
@@ -67,9 +73,9 @@ function taskMoveOpen({task, sourceProjectId, sourceName = '', onMoved = null, s
     sel.value = destinationId;
     const box = el.querySelector('[data-move-preview]');
     box.replaceChildren();
-    if (targetsFailed) box.append(taskMoveText('p', 'muted', 'Projects could not be loaded.'), taskMoveButton('Retry', () => void loadTargets()));
-    else if (!destinationId) box.append(taskMoveText('p', 'muted', targets && !targets.length ? 'There is no other active project to move this record to.' : 'Choose a destination to see exactly what moves.'));
-    else if (previewLoading) box.append(taskMoveText('p', 'muted', 'Loading preview…'));
+    if (targetsFailed) box.append(elt('p', 'muted', 'Projects could not be loaded.'), taskMoveButton('Try again', () => void loadTargets()));
+    else if (!destinationId) box.append(elt('p', 'muted', targets && !targets.length ? 'There is no other active project to move this record to.' : 'Choose a destination to see exactly what moves.'));
+    else if (previewLoading) box.append(elt('p', 'muted', 'Loading preview…'));
     else if (preview) paintPreview(box);
     const errorEl = el.querySelector('[data-move-error]');
     errorEl.textContent = [notice, failure].filter(Boolean).join(' ');
@@ -88,37 +94,37 @@ function taskMoveOpen({task, sourceProjectId, sourceName = '', onMoved = null, s
     confirm.disabled = !ok;
     confirm.textContent = pending ? 'Moving…' : 'Move';
     el.querySelector('[data-move-cancel]').textContent = pending ? 'Close' : 'Cancel';
-    if (pending) box.append(taskMoveText('p', 'muted tmove-pending', hostedContent ? 'The move is in progress.' : 'Closing this dialog does not cancel the move; it stays in progress.'));
+    if (pending) box.append(elt('p', 'muted tmove-pending', hostedContent ? 'The move is in progress.' : 'Closing this dialog does not cancel the move; it stays in progress.'));
     el.querySelector('.tmove').setAttribute('aria-busy', String(pending || previewLoading));
   }
-  function taskMoveText(tag, className, text) { const node = document.createElement(tag); if (className) node.className = className; node.textContent = text; return node; }
-  function taskMoveButton(text, onClick) { const b = taskMoveText('button', 'quiet', text); b.type = 'button'; b.onclick = onClick; return b; }
+  function taskMoveButton(text, onClick) { const b = elt('button', 'btn-line btn-sm', text); b.type = 'button'; b.onclick = onClick; return b; }
   function paintPreview(box) {
     const titles = new Map((preview.tasks || []).map(row => [row.id, row.title]));
-    const heading = taskMoveText('p', 'tmove-route', `From ${label(preview.source?.name || 'Global')} to ${label(preview.destination?.name)}`);
-    const counts = document.createElement('ul'); counts.className = 'tmove-counts';
-    for (const [key, noun] of TASK_MOVE_COUNTS) counts.append(taskMoveText('li', '', `${preview.counts?.[key] ?? 0} ${noun}`));
-    box.append(heading, counts);
-    const roots = (preview.roots || []).filter(root => root.previous_parent_id != null);
-    if (roots.length) box.append(taskMoveText('p', 'tmove-detach', roots.length === 1
-      ? 'This record becomes top-level in the destination and leaves its current parent, which stays where it is.'
-      : `${roots.length} selected records become top-level in the destination and leave their current parents, which stay where they are.`));
-    else box.append(taskMoveText('p', 'tmove-detach', 'This record becomes top-level in the destination.'));
-    const list = document.createElement('ul'); list.className = 'tmove-tasks'; list.setAttribute('aria-label', 'Records that move');
-    for (const row of (preview.tasks || []).slice(0, TASK_MOVE_LISTED)) {
-      list.append(taskMoveText('li', row.archived ? 'tmove-archived' : '', `${label(row.title || row.id)}${row.archived ? ' (archived)' : ''}`));
+    const others = (preview.counts?.tasks || 1) - 1;
+    const kind = (TASK_TYPE_LABELS[task.task_type || 'task'] || 'Task').toLowerCase();
+    box.append(elt('p', 'tmove-route', moveSentence(`this ${kind}`, {...preview.counts, below: others},
+      [['below', 'task below it', 'tasks below it'], ...TASK_MOVE_COUNTS], label(preview.destination?.name))));
+    // The parent stays behind, so the record stands on its own afterwards; a record without one loses nothing.
+    const kept = [(preview.roots || []).some(root => root.previous_parent_id != null) ? 'It leaves its parent, which stays where it is.' : '',
+      preview.counts?.linking_tasks > 0 ? `${preview.counts.linking_tasks} linked ${preview.counts.linking_tasks === 1 ? 'task keeps its link' : 'tasks keep their links'}.` : '',
+      moveHistorySentence(preview.counts?.historical_relationships)].filter(Boolean).join(' ');
+    if (kept) box.append(elt('p', 'tmove-detach', kept));
+    // Everything that moves by name, once there is more than the record itself; an archived one is always named.
+    const rows = preview.tasks || [];
+    if (rows.length > 1 || rows.some(row => row.archived)) {
+      const list = elt('ul', 'tmove-tasks'); list.setAttribute('aria-label', 'Records that move');
+      for (const row of rows.slice(0, TASK_MOVE_LISTED)) list.append(elt('li', row.archived ? 'tmove-archived' : '', `${label(row.title || row.id)}${row.archived ? ' (archived)' : ''}`));
+      box.append(list);
     }
-    box.append(list);
-    if ((preview.tasks || []).length > TASK_MOVE_LISTED) box.append(taskMoveText('p', 'muted', `and ${(preview.tasks || []).length - TASK_MOVE_LISTED} more`));
-    box.append(taskMoveText('p', 'tmove-visibility', 'Ordinary task access follows the destination project’s rules. Private owner–Ordubashy conversations stay private, and moving never grants anyone membership.'));
-    if (preview.visibility?.summary) box.append(taskMoveText('p', 'tmove-visibility', label(preview.visibility.summary)));
+    if ((preview.tasks || []).length > TASK_MOVE_LISTED) box.append(elt('p', 'muted', `and ${(preview.tasks || []).length - TASK_MOVE_LISTED} more`));
+    box.append(elt('p', 'tmove-visibility', `From then on ${label(preview.destination?.name)} decides who can see it. Private messages stay private.`));
     if ((preview.blockers || []).length) {
       const blockers = document.createElement('ul'); blockers.className = 'tmove-blockers'; blockers.setAttribute('role', 'alert');
       for (const blocker of preview.blockers) {
-        const row = taskMoveText('li', '', `${label(blocker.message || blocker.code)}${blocker.task_id && titles.get(blocker.task_id) ? ` (${titles.get(blocker.task_id)})` : ''}`);
+        const row = elt('li', '', `${label(blocker.message || blocker.code)}${blocker.task_id && titles.get(blocker.task_id) ? ` (${titles.get(blocker.task_id)})` : ''}`);
         blockers.append(row);
       }
-      box.append(taskMoveText('p', 'tmove-blocked', 'This move is blocked:'), blockers);
+      box.append(elt('p', 'tmove-blocked', 'This move is blocked:'), blockers);
     }
   }
 
@@ -229,7 +235,7 @@ function taskMoveOpen({task, sourceProjectId, sourceName = '', onMoved = null, s
   }
   function cleanup() { if (!alive) return; alive = false; previewGeneration++; el = null; onClosed?.(); }
   if (hostedContent) {
-    hostedContent.innerHTML = `<h3>Move to project</h3>${body}<div class="mfoot"><button type="button" class="quiet">Cancel</button><button type="button" class="primary">Move</button></div>`;
+    hostedContent.innerHTML = `<h3>Move to project</h3>${body}<div class="mfoot"><button type="button">Cancel</button><button type="button" class="btn-main">Move</button></div>`;
     closeModal = () => { cleanup(); hostedContent.replaceChildren(); };
     const buttons = hostedContent.querySelectorAll('.mfoot button');
     buttons[0].onclick = () => onRequestClose ? onRequestClose() : closeModal();
@@ -242,10 +248,4 @@ function taskMoveOpen({task, sourceProjectId, sourceName = '', onMoved = null, s
     onOpen: setup, onClose: cleanup});
   closeModal = dialog.close;
   return {close: dialog.close, el: dialog.el};
-}
-
-// The canonical opener for surfaces that are not the record workspace (Task drawer, Global editor).
-function taskMoveOpenReference(reference) {
-  return Promise.resolve(taskLinkOpen({project_id: reference.project_id, project_slug: reference.project_slug, task_id: reference.id}))
-    .catch(error => toast(uiFailure(error, {load: true})));
 }

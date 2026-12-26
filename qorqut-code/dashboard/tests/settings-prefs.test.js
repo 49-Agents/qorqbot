@@ -72,6 +72,4 @@ test('display choices from Ordubashy are applied once per revision', () => {
   assert.deepEqual(sync.plan(view, 2), {appearance: {textSize: 'large'}, alerts: {}, revision: 4});
   assert.deepEqual(sync.plan(view, 4), {appearance: {}, alerts: {}, revision: 4});
   assert.deepEqual(sync.plan(null, 0), {appearance: {}, alerts: {}, revision: 0});
-  assert.equal(sync.blockedNote([]), '');
-  assert.match(sync.blockedNote(['replies', 'routines']), /agent replies and failed routines/);
 });

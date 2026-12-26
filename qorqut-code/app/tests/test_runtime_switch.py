@@ -242,7 +242,7 @@ class Refusals(unittest.TestCase):
         error = world.refusal(self, OWNER, "terminal")
         self.assertEqual(error.code, "codex_agents")
         self.assertEqual(error.message, "Mira and Dev use Codex. Only Claude Code agents can run in terminals. "
-                                        "Set them to Claude Code under Client, model and effort first.")
+                                        "Set them to Claude Code under Each agent first.")
         self.assertEqual([item["name"] for item in error.details["agents"]], ["Mira", "Dev"])
         one = World(self, agents=[agent("m", "Mira", client="codex")])
         self.assertTrue(one.refusal(self, OWNER, "terminal").message.startswith("Mira uses Codex. Only Claude Code agents"))

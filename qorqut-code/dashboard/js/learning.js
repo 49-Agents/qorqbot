@@ -38,21 +38,22 @@ const LN_BUCKETS = {
 const LN_STATE_HEX = { accepted: "#30D158", "in-progress": "#30D158", rejected: "#FF453A", "rejected-in-work": "#FF453A" };
 const lnCanRevert = it => ["accepted", "rejected"].includes(it && it.state) && !it.intake_pending && !(it.filing && it.filing.upload_id);
 
+// said: what went wrong with the last action on a card, shown on that card until the next one;
 // notes: draft notes per item, kept in localStorage per project until the decision goes through, so a
 // repaint, a reload or a revert never loses them; noteOpen: cards whose notes box is open; busy: ids with a
 // write in flight; q: the search box; view: factual review or the read-only historical inventory;
 // hist: the paginated archive state (inventory, selected detail, per-collection cursors and completeness)
-let _ln = { project: null, items: [], counts: null, notes: {}, noteOpen: {}, busy: {}, q: "", view: "review", hist: null };
+let _ln = { project: null, items: [], notes: {}, noteOpen: {}, said: {}, busy: {}, q: "", view: "review", hist: null };
 const lnWorkspace = () => state.scope === 'global' ? 'global' : state.project;
 const lnBase = () => state.scope === 'global' ? '/root/learnings' : `/project/${state.project}/learnings`;
 const lnActive = () => state.scope === 'global' ? state.globalTab === 'context' && location.hash.split('/')[3] === 'learning' : state.ctx === '_learning';
 const lnDraftKey = () => `lnnotes:${lnWorkspace()}`;
 function lnDraftsLoad() { try { return JSON.parse(ls(lnDraftKey()) || "{}") || {}; } catch (e) { return {}; } }
 function lnDraftsSave() { ls(lnDraftKey(), JSON.stringify(_ln.notes)); }
-function lnFresh() { return { project: lnWorkspace(), items: [], counts: null, notes: lnDraftsLoad(), noteOpen: {}, busy: {}, q: "", view: "review", hist: null }; }
+function lnFresh() { return { project: lnWorkspace(), items: [], notes: lnDraftsLoad(), noteOpen: {}, said: {}, busy: {}, q: "", view: "review", hist: null }; }
 // The inventory page size matches the operation's bounded limit; every request stays one bounded page.
 const LN_HISTORY_LIMIT = 50;
-// One user action reads at most this many byte chunks; a larger valid page is resumed by its Continue control.
+// One user action reads at most this many byte chunks; a larger valid page is resumed by its Keep loading button.
 const LN_CONTENT_CHUNKS_PER_ACTION = 40;
 // The global Learning route keeps the candidate ID as its last hash segment, so an existing link still opens
 // that record's read-only history. The project page has no per-ID route in the existing router.
@@ -67,6 +68,7 @@ const lnCreated = it => Date.parse((it && it.created) || "") || 0;
 const lnDecided = it => Date.parse((it && it.decision && it.decision.created) || (it && it.created) || "") || 0;
 const lnNote = it => (it && it.decision && it.decision.note) || "";
 const lnErr = r => r?.error?.message || r?.error || "No reply from the server";
+const lnReason = e => explainFailure(String(e?.code || ""), e?.message, e?.httpStatus, e?.details);
 const lnWho = a => String(a || "").replace(/^(agent|human|system):/, "");
 // "in 3h" / "2h ago" / "in 1d"; `t` is an ISO string or epoch seconds
 function lnRel(t) {
@@ -100,7 +102,7 @@ function lnSplit(items) {
 // Who a decision would touch: every
 // person the text names. Pure so the test can check it without a DOM.
 function lnTouches(item, people) {
-  const it = item || {}, obs = it.observed || {}, out = [];
+  const it = item || {}, out = [];
   const text = String(it.text || "");
   for (const p of people || []) {
     const names = [p.name].concat(p.aka || []).filter(Boolean);
@@ -162,9 +164,9 @@ function lnPageCollections(page) {
   return found;
 }
 function lnDetailFresh(id) {
-  return { id, item: null, sources: [], history: [], evidence_status: "", evidence_complete: false,
-    references_complete: false, history_complete: false, source_kind: "", original_transcripts_included: null,
-    next_evidence_cursor: null, next_history_cursor: null, read_only: true, loading: true, busy: "", error: "",
+  return { id, item: null, sources: [], history: [], evidence_complete: false,
+    references_complete: false, history_complete: false, original_transcripts_included: null,
+    next_evidence_cursor: null, next_history_cursor: null, loading: true, busy: "", error: "",
     streams: {} };
 }
 // Merge one decoded page into the selected detail. Only the collections the page names are touched, so
@@ -172,15 +174,13 @@ function lnDetailFresh(id) {
 function lnApplyDetailPage(detail, page) {
   const collections = lnPageCollections(page);
   if (page && page.item) detail.item = page.item;
-  for (const key of ["source_kind", "original_transcripts_included"]) if (page && page[key] !== undefined) detail[key] = page[key];
-  if (page && page.read_only !== undefined) detail.read_only = !!page.read_only;
+  if (page && page.original_transcripts_included !== undefined) detail.original_transcripts_included = page.original_transcripts_included;
   if (collections.includes("evidence")) {
     detail.sources = lnMergeSources(detail.sources, page.sources);
     if (page.evidence_complete !== undefined) detail.evidence_complete = !!page.evidence_complete;
     if (page.references_complete !== undefined) detail.references_complete = !!page.references_complete;
-    // Keep the page label for diagnostics only. Displayed availability is derived from the merged sources and
-    // the current enumeration indicators, so an intermediate empty/partial page label cannot latch forever.
-    if (page.evidence_status !== undefined) detail.evidence_status = String(page.evidence_status || "");
+    // The page's own availability label is not kept: what is shown is derived from the merged sources and the current
+    // enumeration indicators, so an intermediate empty or partial page cannot latch forever.
     detail.next_evidence_cursor = page.next_evidence_cursor || null;
   }
   if (collections.includes("history")) {
@@ -206,26 +206,25 @@ function lnReviewUrl(base, id, selection) {
 }
 function lnStreamFresh(kind, selection, candidate) {
   return { kind, candidate, workspace: lnWorkspace(), selection: { ...(selection || {}) },
-    parts: [], next: null, seen: [], chunks: 0 };
+    parts: [], next: null, seen: [] };
 }
-const lnStreamError = message => ({ error: { message } });
+const lnStreamError = () => ({ error: { message: "The server's answer could not be read." } });
 function lnStreamText(stream) { return (stream.parts || []).join(""); }
 function lnStreamPage(stream) {
   try { return { page: JSON.parse(lnStreamText(stream)) }; }
-  catch (error) { return lnStreamError("The history page could not be decoded"); }
+  catch (error) { return lnStreamError(); }
 }
 // Validate one chunk and advance the stream. A repeated or non-progressing cursor is an explicit protocol
 // error; it is never followed in a loop and never silently starts the page again.
 function lnAdvanceStream(stream, chunk, requestCursor) {
   if (!chunk || chunk.error) return chunk;
   if (typeof chunk.content !== "string" || chunk.encoding !== "json")
-    return lnStreamError("The history page could not be reassembled");
+    return lnStreamError();
   const next = chunk.complete ? null : chunk.next_content_cursor;
   if (!chunk.complete && (!next || next === requestCursor || stream.seen.includes(next)))
-    return lnStreamError("The history page repeated a byte cursor instead of advancing");
+    return lnStreamError();
   if (requestCursor !== null) stream.seen.push(requestCursor);
   stream.parts.push(chunk.content);
-  stream.chunks += 1;
   stream.next = next;
   return chunk.complete ? null : "more";
 }
@@ -259,7 +258,7 @@ async function lnReadReviewPage(detail, kind, selection) {
   }
   while (budget > 0 && stream.next) {
     const cursor = stream.next;
-    if (stream.seen.includes(cursor)) { delete detail.streams[kind]; return lnStreamError("The history page repeated a byte cursor instead of advancing"); }
+    if (stream.seen.includes(cursor)) { delete detail.streams[kind]; return lnStreamError(); }
     const chunk = await api(lnReviewUrl(base, id, { ...stream.selection, content_cursor: cursor }));
     if (!chunk || chunk.error) { stream.next = cursor; return chunk; }
     const movement = lnAdvanceStream(stream, chunk, cursor);
@@ -307,7 +306,7 @@ async function lnFetch() {
   const d = await api(lnBase());
   if (workspace !== lnWorkspace()) return null;
   if (!d || d.error || !Array.isArray(d.items)) return d;
-  _ln.project = lnWorkspace(); _ln.items = d.items; _ln.counts = d.counts || null;
+  _ln.project = lnWorkspace(); _ln.items = d.items;
   // a reverted decision hands its note back as the draft, unless the owner already typed a new one
   for (const it of d.items) if (lnOpenItem(it) && _ln.notes[it.id] === undefined) {
     const note = (it.reopened && it.reopened.note) || lnNote(it);
@@ -332,15 +331,19 @@ async function openLearning() {
     return;
   }
   lnPaint(!_ln.items.length);
-  const d = await lnFetch();
-  if (!lnActive()) return;                      // navigated away while the CLI ran
-  if (d && d.error) { const v = $("#ctxview"); if (v) v.innerHTML = `<div class="empty bad">${esc(lnErr(d))}</div>`; return; }
+  await lnReviewLoad();
+}
+async function lnReviewLoad() {
+  let d;
+  try { d = await lnFetch(); } catch (error) { d = { error: uiFailure(error, { load: true }) }; }
+  if (!lnActive() || _ln.view !== "review") return;                     // moved on while it was loading
+  if (d && d.error) { $("#ctxview")?.replaceChildren(stateBlock("failed", lnErr(d), { run: openLearning })); return; }
   lnPaint();
 }
 function lnViewTabs() {
-  return `<div class="lnviews" role="tablist" aria-label="Learning view">
-    <button type="button" role="tab" class="lnview ${_ln.view !== "history" ? "on" : ""}" aria-selected="${_ln.view !== "history"}" data-view="review">Context learning</button>
-    <button type="button" role="tab" class="lnview ${_ln.view === "history" ? "on" : ""}" aria-selected="${_ln.view === "history"}" data-view="history">Historical procedural records</button></div>`;
+  return `<div class="seg" role="group" aria-label="Learning view">
+    <button type="button" aria-pressed="${_ln.view !== "history"}" data-view="review">Learnings</button>
+    <button type="button" aria-pressed="${_ln.view === "history"}" data-view="history">Older records</button></div>`;
 }
 function lnWireViewTabs(v) {
   v.querySelectorAll("[data-view]").forEach(button => button.onclick = () => {
@@ -350,7 +353,7 @@ function lnWireViewTabs(v) {
     if (view === "history" && !_ln.hist) _ln.hist = lnHistFresh();
     lnPaint(!_ln.items.length && view === "review");
     if (view === "history") lnHistoryLoad({ reset: !(_ln.hist.items.length) }).then(() => { if (lnActive()) lnHistPaint(); });
-    else if (!_ln.items.length) lnFetch().then(() => { if (lnActive() && _ln.view === "review") lnPaint(); });
+    else if (!_ln.items.length) lnReviewLoad();
   });
 }
 function lnPaint(loading) {
@@ -358,8 +361,8 @@ function lnPaint(loading) {
   const history = _ln.view === "history";
   v.innerHTML = `${state.scope !== "global" && typeof ctxCrumbs === "function" ? ctxCrumbs("", "Learning") : ""}
     <div class="th"><h2>Learning</h2><span class="sp"></span>${lnViewTabs()}
-      <input class="inp lnsearch" id="lnsearch" type="search" placeholder="${history ? "search historical records" : "search both sides"}" spellcheck="false" value="${esc(_ln.q)}"></div>
-    ${history ? `<p class="lnfootnote">Retained procedural records. Read-only history: no decisions, edits, work transitions or automatic conversion; the original IDs and statuses are preserved.</p><div class="lnhist"></div>`
+      <input class="inp lnsearch" id="lnsearch" type="search" placeholder="${history ? "Search older records" : "Search"}" aria-label="Search" spellcheck="false" value="${esc(_ln.q)}"></div>
+    ${history ? `<p class="lnfootnote">Older learnings about how agents work. They are kept to read; nothing here can be changed.</p><div class="lnhist"></div>`
       : `<div class="lnsplit">
       <div class="lnq"><div class="sh">Waiting on you <span class="cnt"></span></div><div class="lnbody"></div></div>
       <div class="lndone"><div class="sh">Decided <span class="cnt"></span></div><div class="lnbody"></div></div>
@@ -378,9 +381,9 @@ function lnPaintCols(loading) {
   const open = all.open.filter(it => lnMatch(it, q, people, _ln.notes[it.id]));
   const decided = all.decided.filter(it => lnMatch(it, q, people));
   const cards = list => `<div class="mkcards">${lnRelatedGroups(list).map(group => group.length > 1
-    ? `<section class="lnrelatedgroup"><p class="lnpending">Related statements — review together</p>${group.map(it => lnCardHtml(it, people)).join('')}</section>`
+    ? `<section class="lnrelatedgroup"><p class="lnpending">These are related. Look at them together.</p>${group.map(it => lnCardHtml(it, people)).join('')}</section>`
     : lnCardHtml(group[0], people)).join('')}</div>`;
-  const left = loading ? `<div class="empty">loading…</div>`
+  const left = loading ? `<div class="empty">Loading…</div>`
     : open.length ? cards(open)
     : q ? `<div class="empty">No open card matches.</div>` : `<div class="empty">Nothing waiting on you.</div>`;
   const right = decided.length ? cards(decided)
@@ -420,7 +423,7 @@ async function lnHistoryLoad({ reset = false, cursor } = {}) {
     if (failure.lost) {
       // Access loss withholds the inventory and any selected detail; the retry starts cleanly rather than
       // merging a later page into rows from an earlier authorization.
-      hist.items = []; hist.count = null; hist.next_cursor = null; hist.complete = false;
+      hist.items = []; hist.count = null; hist.next_cursor = null;
       hist.detail = null; hist.failed = { reset: true, cursor: null };
     } else {
       hist.failed = { reset, cursor: requested };
@@ -431,8 +434,6 @@ async function lnHistoryLoad({ reset = false, cursor } = {}) {
   hist.items = reset ? page.items : lnMergeInventory(hist.items, page.items);
   if (Number.isFinite(page.count)) hist.count = page.count;
   hist.next_cursor = page.next_cursor || null;
-  hist.complete = !hist.next_cursor;
-  hist.read_only = page.read_only !== false;
   hist.failed = null;
   lnHistPaint();
 }
@@ -503,8 +504,7 @@ function lnHistoryRetry() {
 const lnHistoryTotal = hist => Number.isFinite(hist.count) ? hist.count : hist.items.length;
 function lnHistoryCompleteness(hist) {
   const shown = hist.items.length, total = lnHistoryTotal(hist);
-  if (hist.next_cursor) return `showing ${shown} of ${total}`;
-  return shown < total ? `${shown} of ${total} loaded; no further page was offered` : `all ${total} loaded`;
+  return shown < total ? `${shown} of ${total}` : `All ${total}`;
 }
 function lnHistCaption(hist) {
   const scope = state.scope === "global" ? "all projects" : "this project";
@@ -524,10 +524,10 @@ function lnHistoricalStatus(it) {
 }
 function lnHistRowHtml(it) {
   const id = lnHistoryId(it), state = lnHistoricalStatus(it), t = lnTag(it.tag);
-  const truncated = it.text_truncated ? `<span class="lntrunc">truncated summary</span>` : "";
+  const truncated = it.text_truncated ? `<span class="lntrunc">Shortened</span>` : "";
   return `<button type="button" class="lnhistrow" data-hist-id="${esc(id)}">
     <div class="lnhisthead"><span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>
-      <span class="lnreadonly">read-only</span>${it.filed ? `<span class="lnstatus">Filed</span>` : ""}${it.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(it.reconciled_into)}</span>` : ""}
+      ${it.filed ? `<span class="lnstatus">Filed</span>` : ""}${it.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(it.reconciled_into)}</span>` : ""}
       <span class="sp"></span><span class="ago">${esc(lnRel(it.created))}</span></div>
     <div class="lnhisttext">${esc(it.text || "")}</div>${truncated}
     <div class="lnhistmeta"><span>${esc(state)}</span><span class="lnhistid">${esc(id)}</span><span>${esc((LN_SCOPE_BY_KEY[it.scope] || {}).label || it.scope || "")}</span></div>
@@ -538,15 +538,15 @@ function lnHistListHtml(hist) {
   const items = hist.items.filter(it => lnMatch(it, q, [], ""));
   const banner = hist.error ? `<div class="empty bad lnhistfailure">${esc(hist.error)}</div>` : "";
   const retry = hist.error && hist.failed
-    ? `<button type="button" class="mka" data-hist-retry ${hist.busy ? "disabled" : ""}>Retry loading records</button>` : "";
+    ? `<button type="button" class="btn-line btn-sm" data-hist-retry ${hist.busy ? "disabled" : ""}>Try again</button>` : "";
   const foot = `<div class="lnhistfoot"><span>${hist.items.length ? esc(lnHistCaption(hist)) : ""}</span><span class="sp"></span>
-    ${retry || (hist.next_cursor ? `<button type="button" class="mka" data-hist-more ${hist.busy ? "disabled" : ""}>Load more records</button>` : "")}</div>`;
+    ${retry || (hist.next_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more ${hist.busy ? "disabled" : ""}>Load more</button>` : "")}</div>`;
   if (!hist.items.length) {
-    if (hist.busy && !hist.error) return `<div class="empty">loading…</div>`;
+    if (hist.busy && !hist.error) return `<div class="empty">Loading…</div>`;
     if (hist.error) return `${banner}${foot}`;
-    return `<div class="empty">No retained procedural records in this scope.</div>`;
+    return `<div class="empty">No older records here.</div>`;
   }
-  return `${banner}<div class="lnhistlist">${items.length ? items.map(lnHistRowHtml).join("") : `<div class="empty">No historical record matches.</div>`}</div>${foot}`;
+  return `${banner}<div class="lnhistlist">${items.length ? items.map(lnHistRowHtml).join("") : `<div class="empty">No record matches.</div>`}</div>${foot}`;
 }
 function lnSnapshotSummary(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return "";
@@ -561,117 +561,91 @@ function lnSnapshotSummary(snapshot) {
   return bits.join(" · ");
 }
 function lnHistEventHtml(event) {
-  const id = lnEventKey(event) || "(no event id)";
+  const id = lnEventKey(event);
   const before = lnSnapshotSummary(event.before_json), after = lnSnapshotSummary(event.after_json);
   return `<article class="lnhistevent" data-event="${esc(id)}">
     <div class="lnhisthead"><span class="lnhisteventname">${esc(event.event || "change")}</span><span class="sp"></span>
-      <span class="ago">${esc(event.created_at || "")}</span></div>
-    <div class="lnhistmeta"><span>${esc(event.actor_id || "")}</span><span class="lnhistid">${esc(id)}</span></div>
+      <span class="ago">${esc(event.created_at ? sjDateTime(event.created_at) : "")}</span></div>
+    <div class="lnhistmeta"><span>${esc(lnWho(event.actor_id))}</span><span class="lnhistid">${esc(id)}</span></div>
     ${before ? `<div class="lnhiststate"><span class="lnnotelabel">Before</span>${esc(before)}</div>` : ""}
     ${after ? `<div class="lnhiststate"><span class="lnnotelabel">After</span>${esc(after)}</div>` : ""}
-    <details class="lnhistjson"><summary>Full recorded snapshots</summary>
+    <details class="lnhistjson"><summary>Everything recorded</summary>
       <pre>${esc(JSON.stringify({ before: event.before_json, after: event.after_json }, null, 2))}</pre></details>
   </article>`;
 }
-function lnStreamSaved(detail, kind) {
-  const stream = detail.streams && detail.streams[kind];
-  return stream ? lnStreamText(stream).length : 0;
-}
 function lnStreamPendingHtml(detail, kind, subject) {
-  const stream = detail.streams && detail.streams[kind];
-  if (!stream) return "";
-  return `<p class="lncompleteness warn">${esc(subject)} is larger than one bounded read. ${lnStreamSaved(detail, kind).toLocaleString()} characters are saved; continue loading this same page before it is used. ${stream.chunks} chunk${stream.chunks === 1 ? "" : "s"} read so far.</p>`;
+  if (!(detail.streams && detail.streams[kind])) return "";
+  return `<p class="lncompleteness warn">${esc(subject)} is long and only part of it has been read. Press “Keep loading” to read the rest and show it.</p>`;
 }
 function lnStreamButtonHtml(detail, kind) {
   if (!(detail.streams && detail.streams[kind])) return "";
-  return `<button type="button" class="mka" data-hist-more="${esc(kind)}" ${detail.busy ? "disabled" : ""}>${detail.error ? "Retry loading" : "Continue loading"}</button>`;
+  return `<button type="button" class="btn-line btn-sm" data-hist-more="${esc(kind)}" ${detail.busy ? "disabled" : ""}>${detail.error ? "Try again" : "Keep loading"}</button>`;
 }
-const lnMoreLabel = (detail, text) => detail.error ? "Retry loading" : text;
-// The summary follows every accumulated source and the current traversal indicators, not a stored severity
-// rank. An empty/partial intermediate page cannot assert a permanent record-level gap; real missing entries and
-// unresolved reference metadata still warn.
+const lnMoreLabel = detail => detail.error ? "Try again" : "Load more";
+// What the sources loaded so far amount to. Only a source that cannot be shown is worth a line here; whether there are
+// more to load is said once, below the list.
 function lnEvidenceView(detail) {
-  const sources = detail.sources || [];
-  const available = sources.filter(source => source.status === "available").length;
+  const sources = detail.sources || [], available = sources.filter(source => source.status === "available").length;
   const missing = sources.length - available;
-  const complete = !!detail.evidence_complete;
-  const referencesComplete = detail.references_complete !== false;
-  let status = "", text = "";
-  if (missing) {
-    status = available ? "partial" : "missing";
-    text = available
-      ? `Saved evidence is partial: ${missing} of ${sources.length} listed source${sources.length === 1 ? "" : "s"} cannot be shown.`
-      : `Saved evidence is missing for ${missing} listed source${missing === 1 ? "" : "s"}; no frozen source content is available.`;
-  } else if (available) {
-    status = "available";
-    if (!complete) text = "All sources loaded so far have saved content; evidence enumeration is not complete.";
-    else if (!referencesComplete) text = "All listed sources have saved content, but some reference metadata is unresolved.";
-    else text = "All listed sources have saved content.";
-  } else if (!complete) {
-    text = "No saved sources have been loaded yet; evidence enumeration is not complete.";
-  } else if (!referencesComplete) {
-    status = "partial";
-    text = "No frozen source references are recorded, but reference metadata is unresolved.";
-  }
-  return { available, missing, status, text };
+  const text = !missing ? "" : available ? `${missing} of ${sources.length} sources cannot be shown.`
+    : `The text of ${missing === 1 ? "this source" : "these sources"} was not saved.`;
+  return { available, text };
 }
 function lnHistEvidenceHtml(detail) {
   const sources = detail.sources || [];
   const view = lnEvidenceView(detail);
   const pending = !!(detail.streams && detail.streams.evidence);
-  return `<section class="lnhistsection"><div class="sh">Saved evidence <span class="cnt">${view.available}/${sources.length}</span></div>
-    ${view.text ? `<p class="lncompleteness ${view.status === "available" ? "ok" : "warn"}">${esc(view.text)}</p>` : ""}
-    ${detail.original_transcripts_included === false ? `<p class="lnfootnote">Original transcripts are not included; these are frozen extraction snapshots.</p>` : ""}
-    ${lnStreamPendingHtml(detail, "evidence", "This evidence page")}
+  return `<section class="lnhistsection"><div class="sh">Sources <span class="cnt">${view.available}/${sources.length}</span></div>
+    ${view.text ? `<p class="lncompleteness warn">${esc(view.text)}</p>` : ""}
+    ${detail.original_transcripts_included === false ? `<p class="lnfootnote">These are the parts saved at the time, not the whole conversation.</p>` : ""}
+    ${lnStreamPendingHtml(detail, "evidence", "This list of sources")}
     ${sources.length ? `<div class="lnsources">${sources.map(source => `<article class="lnsource" data-run="${esc(source.run || "")}" data-session="${esc(source.session || "")}">
-      <div class="lnhisthead"><span class="lnsourcestatus ${source.status === "available" ? "ok" : "missing"}">${esc(source.status === "available" ? "available" : "missing")}</span><span class="sp"></span>
+      <div class="lnhisthead"><span class="lnsourcestatus ${source.status === "available" ? "ok" : "missing"}">${esc(source.status === "available" ? "saved" : "missing")}</span><span class="sp"></span>
         <span class="lnhistid">run ${esc(source.run || "unknown")} · session ${esc(source.session || "unknown")}</span></div>
-      ${source.core && source.core.markdown ? `<pre>${esc(source.core.markdown)}</pre>` : `<p class="lnmissing">No saved core content for this run/session pair.</p>`}
-    </article>`).join("")}</div>` : detail.evidence_complete ? `<div class="empty">No frozen source references are recorded.</div>` : ""}
-    ${!pending && !detail.evidence_complete ? `<p class="lncompleteness warn">More source references may exist; evidence traversal has not reached its end.</p>` : ""}
-    ${detail.references_complete === false ? `<p class="lncompleteness warn">Some reference metadata is unresolved, so this evidence is not a complete reference set.</p>` : ""}
+      ${source.core && source.core.markdown ? `<pre>${esc(source.core.markdown)}</pre>` : `<p class="lnmissing">The text of this source was not saved.</p>`}
+    </article>`).join("")}</div>` : detail.evidence_complete ? `<div class="empty">No sources are recorded.</div>` : ""}
+    ${!pending && !detail.evidence_complete ? `<p class="lncompleteness warn">There may be more sources than these.</p>` : ""}
+    ${detail.references_complete === false ? `<p class="lncompleteness warn">Some sources could not be identified, so this list may not be complete.</p>` : ""}
     <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "evidence")
-      || (detail.next_evidence_cursor ? `<button type="button" class="mka" data-hist-more="evidence" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail, "Load more evidence")}</button>` : "")}</div>
+      || (detail.next_evidence_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more="evidence" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail)}</button>` : "")}</div>
   </section>`;
 }
 function lnHistHistoryHtml(detail) {
   const events = detail.history || [];
   const pending = !!(detail.streams && detail.streams.history);
   return `<section class="lnhistsection"><div class="sh">History <span class="cnt">${events.length}</span></div>
-    ${events.length ? `<div class="lnhistevents">${events.map(lnHistEventHtml).join("")}</div>` : detail.history_complete && !pending ? `<div class="empty">No recorded history events.</div>` : ""}
-    ${lnStreamPendingHtml(detail, "history", "This history page")}
-    ${!pending && !detail.history_complete ? `<p class="lncompleteness warn">More history events may exist; this is not the complete history.</p>` : ""}
+    ${events.length ? `<div class="lnhistevents">${events.map(lnHistEventHtml).join("")}</div>` : detail.history_complete && !pending ? `<div class="empty">No history is recorded.</div>` : ""}
+    ${lnStreamPendingHtml(detail, "history", "This history")}
+    ${!pending && !detail.history_complete ? `<p class="lncompleteness warn">There may be more history than this.</p>` : ""}
     <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "history")
-      || (detail.next_history_cursor ? `<button type="button" class="mka" data-hist-more="history" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail, "Load more history")}</button>` : "")}</div>
+      || (detail.next_history_cursor ? `<button type="button" class="btn-line btn-sm" data-hist-more="history" ${detail.busy ? "disabled" : ""}>${lnMoreLabel(detail)}</button>` : "")}</div>
   </section>`;
 }
 function lnHistDetailHtml(detail) {
   const item = detail.item || {};
-  const head = `<div class="lnhistdetailhead"><button type="button" class="mka" data-hist-back>← Historical records</button><span class="sp"></span>
-    <span class="lnreadonly">read-only</span></div>`;
+  const head = `<div class="lnhistdetailhead"><button type="button" class="btn-line btn-sm" data-hist-back>← Older records</button></div>`;
   const failure = detail.error ? `<div class="empty bad lnhistfailure">${esc(detail.error)}</div>` : "";
   if (detail.streams && detail.streams.initial) return `${head}${failure}
-    <div class="lnhistdetail" data-id="${esc(detail.id)}">${lnStreamPendingHtml(detail, "initial", "This record page")}
+    <div class="lnhistdetail" data-id="${esc(detail.id)}">${lnStreamPendingHtml(detail, "initial", "This record")}
       <div class="lnhistfoot"><span class="sp"></span>${lnStreamButtonHtml(detail, "initial")}</div></div>`;
   if (!detail.item) {
-    if (detail.loading) return `${head}<div class="empty">loading…</div>`;
+    if (detail.loading) return `${head}<div class="empty">Loading…</div>`;
     if (detail.error) return `${head}${failure}<div class="lnhistfoot"><span class="sp"></span>
-      <button type="button" class="mka" data-hist-more="initial" ${detail.busy ? "disabled" : ""}>Retry</button></div>`;
-    return `${head}<div class="empty">No historical record is loaded.</div>`;
+      <button type="button" class="btn-line btn-sm" data-hist-more="initial" ${detail.busy ? "disabled" : ""}>Try again</button></div>`;
+    return `${head}<div class="empty">Nothing is open.</div>`;
   }
   const t = lnTag(item.tag);
   const note = lnNote(item);
   return `${head}${failure}
     <article class="lnhistdetail" data-id="${esc(detail.id)}">
       <div class="lnhisthead"><span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>
-        <span class="lnreadonly">historical procedural record</span>
         ${item.filed ? `<span class="lnstatus">Filed</span>` : ""}${item.reconciled_into ? `<span class="lnstatus">Reconciled into ${esc(item.reconciled_into)}</span>` : ""}
         <span class="sp"></span><span class="ago">${esc(lnRel(item.created))}</span></div>
       <div class="mkt">${esc(item.text || "")}</div>
-      ${item.text_truncated ? `<p class="lncompleteness warn">The summary text was truncated; the stored record is longer.</p>` : ""}
+      ${item.text_truncated ? `<p class="lncompleteness warn">This text is shortened; the whole record is longer.</p>` : ""}
       <div class="lnhistmeta"><span>${esc(lnHistoricalStatus(item))}</span><span>${esc((LN_SCOPE_BY_KEY[item.scope] || {}).label || item.scope || "")}</span>
         <span class="lnhistid">${esc(detail.id)}</span>${item.revision !== undefined ? `<span>revision ${esc(item.revision)}</span>` : ""}</div>
-      ${note ? `<div class="lnwhy"><span class="lnnotelabel">Owner note</span>${esc(note)}</div>` : ""}
+      ${note ? `<div class="lnwhy"><span class="lnnotelabel">Your note</span>${esc(note)}</div>` : ""}
       ${item.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(item.agent_note)}</div>` : ""}
       ${Array.isArray(item.targets) && item.targets.length ? `<div class="lnhiststate"><span class="lnnotelabel">Commit targets</span>${esc(JSON.stringify(item.targets, null, 2))}</div>` : ""}
       ${item.outcome && Object.keys(item.outcome).length ? `<div class="lnhiststate"><span class="lnnotelabel">Outcome</span>${esc(JSON.stringify(item.outcome, null, 2))}</div>` : ""}
@@ -682,7 +656,7 @@ function lnHistDetailHtml(detail) {
 function lnHistPaint() {
   const host = document.querySelector(".lnhist"); if (!host) return;
   const hist = _ln.hist;
-  if (!hist) { host.innerHTML = `<div class="empty">loading…</div>`; return; }
+  if (!hist) { host.innerHTML = `<div class="empty">Loading…</div>`; return; }
   host.innerHTML = hist.detail ? lnHistDetailHtml(hist.detail) : lnHistListHtml(hist);
   const back = host.querySelector("[data-hist-back]");
   if (back) back.onclick = lnHistoryBack;
@@ -725,7 +699,7 @@ function lnReconciliationHtml(it) {
     return `<details class="lnreconciliation"><summary>${esc(label)}</summary><p><strong>Earlier:</strong> ${esc(old.text || '')}</p>
       <p>${esc(lnSourceAge(old.evidence?.source_at || old.evidence?.source?.at))}</p>
       <blockquote>${esc(old.evidence?.owner_quote || '')}</blockquote><p>${esc(r.reason || '')}</p>
-      ${r.automatic && !r.kept_both ? '<button type="button" class="mka" data-act="keep-both">Keep both separately</button>' : ''}</details>`;
+      ${r.automatic && !r.kept_both ? '<button type="button" class="btn-line btn-sm" data-act="keep-both">Keep both</button>' : ''}</details>`;
   }).join('');
 }
 
@@ -734,46 +708,33 @@ async function lnKeepBoth(it) {
   try {
     const r = await post(`${lnBase()}/${encodeURIComponent(it.id)}/keep-both`, {expected_revision: it.revision});
     if (workspace !== lnWorkspace()) return;
-    if (r.error) { toast(r.error.message || 'Could not restore earlier learning'); return; }
+    if (r.error) { lnTell(it.id, `Could not keep both. ${lnErr(r)}`); return; }
     await lnRefetch();
-  } catch (error) { if (workspace === lnWorkspace()) toast(error.message); }
-}
-
-// A delta that an older server still returns in the collection remains only history: an explicit label, its
-// original status and a link to the read-only detail. No scope, note, decision, revert, keep-both or intake control.
-function lnLegacyCardHtml(it, t) {
-  const bk = LN_BUCKETS.delta;
-  const quote = (it.evidence || {}).owner_quote ? `<div class="lnquote">“${esc(it.evidence.owner_quote)}”</div>` : "";
-  return `<div class="mkcard lncard done lnlegacy" data-id="${esc(it.id)}" data-state="${esc(it.state || "open")}">
-    <div class="mkhead"><span class="lntag lnbucket" data-bucket="delta" style="--tc:${esc(bk.hex)}">${esc(bk.label)}</span>
-      <span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span><span class="lnreadonly">historical · read-only</span>
-      <span class="sp"></span><span class="ago">${esc(lnRel(it.created))}</span></div>
-    <div class="mkt">${esc(it.text || "")}</div>${quote}
-    ${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-    <div class="mkfoot"><span class="lnpending">${esc(lnHistoricalStatus(it))}</span><div class="mkacts">
-      <button type="button" class="mka" data-act="history">Open history</button></div></div></div>`;
+  } catch (error) { if (workspace === lnWorkspace()) lnTell(it.id, `Could not keep both. ${lnReason(error)}`); }
 }
 
 function lnCardHtml(item, people) {
   const it = item || {}, t = lnTag(it.tag), obs = it.observed || {}, ev = it.evidence || {};
-  if (lnIsHistorical(it)) return lnLegacyCardHtml(it, t);
   const locked = lnScopeLocked(it);
+  let choices = 0;
   const pick = LN_SCOPES.map(([k, label, ico]) => {
     const off = (locked && k !== (it.origin_scope === "global" ? "global" : "project")) ||
       (it.origin_scope === "global" && (k === "project" || (["agent", "agent_kind"].includes(k) && !it.observed?.agent))) || !!it.intake_pending;
-    const reason = locked ? 'Context stays in its originating workspace' : k === 'project' ? 'Global sources cannot select a project' : 'No observed transcript agent';
-    return `<button class="lnscope ${it.scope === k ? "on" : ""}" type="button" data-scope="${esc(k)}" ${off ? `disabled title="${esc(reason)}"` : `title="${esc(label)}"`}>${ico}</button>`;
+    if (!off) choices += 1;
+    const reason = k === 'project' ? 'This did not come from one project' : 'It is not known which agent this came from';
+    return `<button class="lnscope" type="button" aria-label="${esc(label)}" aria-pressed="${it.scope === k}" data-scope="${esc(k)}" ${off ? `disabled title="${esc(reason)}"` : `title="${esc(label)}"`}>${ico}</button>`;
   }).join("");
+  // Where it counts: a choice only when there is one, otherwise one word.
+  const scopeWord = `<span class="lnscopeword">${esc((LN_SCOPE_BY_KEY[it.scope] || {}).label || it.scope || "")}</span>`;
   const votes = it.votes != null && it.passes ? `<span class="chip" title="passes that agreed">${esc(it.votes)}/${esc(it.passes)}</span>` : "";
-  const touches = lnTouches(it, people).map(x => `<span class="chip ${esc(x.kind)}" ${x.title ? `title="${esc(x.title)}"` : ""}>${esc(x.label)}</span>`).join("");
-  const scopeIco = `<span class="lnscopeico" title="${esc((LN_SCOPE_BY_KEY[it.scope] || {}).label || it.scope || "")}">${(LN_SCOPE_BY_KEY[it.scope] || {}).ico || ""}</span>`;
+  const touches = lnTouches(it, people).map(x => `<span class="chip ${esc(x.kind)}">${esc(x.label)}</span>`).join("");
   const bk = LN_BUCKETS[it.bucket];
   const bucketIco = bk ? `<span class="lntag lnbucket" data-bucket="${esc(it.bucket)}" style="--tc:${esc(bk.hex)}">${esc(bk.label)}</span>` : "";
   const source = ev.source;
   const stamp = source ? [String(source.kind).replaceAll('_', ' '), source.actor_name, lnSourceAge(source.at)].filter(Boolean).join(' · ') : [(ev.turns || []).join(" "), lnWho(obs.agent), String(ev.session || "").slice(0, 8)].filter(Boolean).join(" · ");
   const conflict = it.contradicts?.length ? `<p class="lnpending">Possible conflict with ${it.contradicts.length} related learning${it.contradicts.length === 1 ? '' : 's'}.</p>` : '';
   const sourceInfo = `${lnReconciliationHtml(it)}${conflict}`;
-  const sourceButton = `<button type="button" class="mka" data-act="source">Source${it.contradicts?.length ? ' & conflicts' : ''}</button>`;
+  const sourceButton = `<button type="button" class="btn-line btn-sm" data-act="source">Source${it.contradicts?.length ? ' & conflicts' : ''}</button>`;
   const quote = ev.owner_quote ? `<div class="lnquote">“${esc(ev.owner_quote)}”<span class="src">${esc(stamp)}</span></div>` : "";
   const more = Array.isArray(it.evidence_more) ? it.evidence_more.filter(e => e && e.owner_quote) : [];
   const moreEv = more.length ? `<details class="mkchain"><summary title="Seen ${more.length} more time${more.length === 1 ? '' : 's'}">+${more.length} repeat${more.length === 1 ? "" : "s"}</summary>${more.map(e =>
@@ -784,35 +745,37 @@ function lnCardHtml(item, people) {
   if (!lnOpenItem(it)) {
     const st = String(it.state), note = lnNote(it);
     const pill = {"in-progress": "In progress", "rejected-in-work": "Rejected in work"}[st];
-    const pending = it.origin_scope === "global" && it.bucket === "context" && st === "accepted" ? "Accepted Global context" : it.intake_pending ? "Context handoff interrupted" : ({accepted: "awaiting selection", rejected: "rejected", "in-progress": "work in progress", "rejected-in-work": "work stopped"}[st] || st);
+    const pending = it.origin_scope === "global" && it.bucket === "context" && st === "accepted" ? "Accepted for all projects" : it.intake_pending ? "Not in Context yet" : ({accepted: "Accepted", rejected: "Rejected"}[st] || (pill ? "" : st));
     return `<div class="mkcard lncard done" data-id="${esc(it.id)}" data-state="${esc(st)}" style="--sc:${esc(LN_STATE_HEX[st] || "var(--fg-3)")}">
-      <div class="mkhead">${bucketIco}<span class="lnball" title="${esc(st)}"></span>${pill ? `<span class="lnstate">${esc(pill)}</span>` : ""}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>${scopeIco}${touches}<span class="sp"></span><span class="ago">${esc(lnRel((it.decision || {}).created || it.created))}</span></div>
+      <div class="mkhead">${bucketIco}<span class="lnball" title="${esc(st)}"></span>${pill ? `<span class="lnstate">${esc(pill)}</span>` : ""}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>${scopeWord}${touches}<span class="sp"></span><span class="ago">${esc(lnRel((it.decision || {}).created || it.created))}</span></div>
       <div class="mkt">${esc(it.text || "")}</div>
-      ${note ? `<div class="lnwhy"><span class="lnnotelabel">Owner note</span>${esc(note)}</div>` : ""}
+      ${note ? `<div class="lnwhy"><span class="lnnotelabel">Your note</span>${esc(note)}</div>` : ""}
       ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}</div>${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-      ${!it.intake_pending ? `<details class="lnowneredit"><summary>Edit owner note</summary><textarea class="lnnote" spellcheck="false">${esc(_ln.notes[it.id] ?? note)}</textarea><button class="mka" type="button" data-act="save-note">Save owner note</button></details>` : ""}
-      <div class="mkfoot"><span class="lnpending">${esc(pending)}</span><div class="mkacts">
-        ${it.intake_pending ? `<button class="mka" type="button" data-act="resume-intake">Resume handoff</button>` : ""}
-        ${lnCanRevert(it) ? `<button class="mka revert" type="button" data-act="reopen" title="Return to owner review; keep notes and work history">Revert</button>` : ""}
+      ${!it.intake_pending ? `<details class="lnowneredit"><summary>Edit your note</summary><textarea class="lnnote" spellcheck="false">${esc(_ln.notes[it.id] ?? note)}</textarea><button class="btn-line btn-sm" type="button" data-act="save-note">Save</button></details>` : ""}
+      ${lnSaidHtml(it.id)}<div class="mkfoot"><span class="lnpending">${esc(pending)}</span><div class="mkacts">
+        ${it.intake_pending ? `<button class="btn-line btn-sm" type="button" data-act="resume-intake">Try again</button>` : ""}
+        ${lnCanRevert(it) ? `<button class="btn-line btn-sm" type="button" data-act="reopen" title="Put it back under Waiting on you; the note stays">Revert</button>` : ""}
       </div></div></div>`;
   }
   const notes = _ln.notes[it.id] || "";
   const noteBox = `<textarea class="lnnote" placeholder="Note (required to reject)" spellcheck="false" ${_ln.noteOpen[it.id] || notes ? "" : "hidden"}>${esc(notes)}</textarea>`;
   const failed = it.intake_failed && !it.intake_pending ? `<p class="lnpending">Your approval could not be completed. This learning is still open. Please approve or reject it again.</p>` : "";
   return `<div class="mkcard lncard" tabindex="0" data-id="${esc(it.id)}" data-tag="${esc(it.tag || "")}">
-    <div class="mkhead">${bucketIco}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span><span class="lnpick">${pick}</span>${touches}
+    <div class="mkhead">${bucketIco}<span class="lntag" style="--tc:${esc(t.hex)}">${esc(t.label)}</span>${choices > 1 ? `<span class="lnpick">${pick}</span>` : scopeWord}${touches}
       <span class="who">${esc(lnWho(obs.agent))}</span><span class="sp"></span>${votes}<span class="ago">${esc(lnRel(it.created))}</span></div>
     <div class="mkt">${esc(it.text || "")}</div>
     ${quote}${sourceInfo}<div class="ln-evidence-tools">${sourceButton}${moreEv}${variants}</div>${noteBox}
     ${it.agent_note ? `<div class="lnagentnote"><span class="lnnotelabel">Agent note</span>${esc(it.agent_note)}</div>` : ""}
-    ${failed}<div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
-      ${it.intake_pending ? `<span class="lnpending">Context handoff interrupted</span><button class="mka" type="button" data-act="resume-intake">Resume handoff</button>` : `<button class="mka reject" type="button" data-act="reject">Reject</button>
-      <button class="mka approve" type="button" data-act="approve">Approve</button>`}
+    ${failed}${lnSaidHtml(it.id)}<div class="mkfoot"><div class="mklinks"></div><div class="mkacts">
+      ${it.intake_pending ? `<span class="lnpending">Not in Context yet</span><button class="btn-line btn-sm" type="button" data-act="resume-intake">Try again</button>` : `<button class="btn-line btn-sm" type="button" data-act="reject">Reject</button>
+      <button class="btn-main btn-sm" type="button" data-act="approve">Approve</button>`}
     </div></div></div>`;
 }
 
 // ---------------------------------------------------------------- wiring
 const lnFind = id => _ln.items.find(x => x.id === id);
+const lnSaidHtml = id => _ln.said[id] ? `<p class="lnsaid" role="alert">${esc(_ln.said[id])}</p>` : "";
+function lnTell(id, text) { _ln.said[id] = text; if (lnActive() && _ln.view === "review") lnPaintCols(); }
 // focusing a card opens its notes box and puts the caret there; nothing is re-rendered, so focus holds
 function lnOpenNote(card) {
   const ta = card.querySelector(".lnnote"); if (!ta) return;
@@ -827,18 +790,22 @@ function lnWire(root) {
     card.onclick = e => { if (!e.target.closest || !e.target.closest("button, a, summary, details")) lnOpenNote(card); };
   });
   root.querySelectorAll(".lncard .lnnote").forEach(ta => {
-    ta.oninput = () => { const c = ta.closest(".lncard"); if (c) { _ln.notes[c.dataset.id] = ta.value; lnDraftsSave(); } };
+    ta.oninput = () => { const c = ta.closest(".lncard"); if (!c) return;
+      _ln.notes[c.dataset.id] = ta.value; lnDraftsSave();
+      delete _ln.said[c.dataset.id]; c.querySelector(".lnsaid")?.remove();
+    };
   });
   root.querySelectorAll(".lnscope").forEach(b => b.onclick = e => {
     e.stopPropagation();
     const card = b.closest(".lncard"), it = card && lnFind(card.dataset.id);
     if (it && !b.disabled) lnSetScope(it, b.dataset.scope);
   });
-  root.querySelectorAll(".lncard .mka").forEach(b => b.onclick = e => {
+  root.querySelectorAll(".lncard [data-act]").forEach(b => b.onclick = e => {
     e.stopPropagation();
     const card = b.closest(".lncard"), it = card && lnFind(card.dataset.id);
     if (!it) return;
-    ({ "keep-both": lnKeepBoth, source: lnShowSource, history: lnOpenHistory, approve: lnApprove, reject: lnReject, reopen: lnReopen, "save-note": lnSaveOwnerNote, "resume-intake": lnResumeIntake }[b.dataset.act] || (() => {}))(it);
+    delete _ln.said[it.id]; card.querySelector(".lnsaid")?.remove();
+    ({ "keep-both": lnKeepBoth, source: lnShowSource, approve: lnApprove, reject: lnReject, reopen: lnReopen, "save-note": lnSaveOwnerNote, "resume-intake": lnResumeIntake }[b.dataset.act] || (() => {}))(it);
   });
 }
 // Keep drafts and the current card until the service confirms the durable change.
@@ -856,7 +823,8 @@ function lnUndecide(it) {
   if (note && !_ln.notes[it.id]) { _ln.notes[it.id] = note; lnDraftsSave(); }
   lnPaintCols();
 }
-async function lnRefetch() { const d = await lnFetch(); if (d && !d.error && lnActive()) lnPaintCols(); }
+// A refresh after an action; when it fails, the cards already shown stay.
+async function lnRefetch() { const d = await lnFetch().catch(() => null); if (d && !d.error && lnActive()) lnPaintCols(); }
 // Context decisions share an index: commit one review at a time, without blocking card interaction.
 let lnReviewQueue = Promise.resolve();
 function lnReviewBusy(id) {
@@ -868,10 +836,10 @@ function lnReviewBusy(id) {
   if (!status) { status = document.createElement('span'); status.className = 'lnsaving'; status.setAttribute('role', 'status'); card.querySelector('.mkfoot')?.prepend(status); }
   status.textContent = 'Saving…';
 }
-async function lnSend(it, st, note, apply, label) {
+async function lnSend(it, st, note, apply) {
   const id = it.id, project = lnWorkspace(), base = lnBase(), model = _ln;
   if (model.busy[id]) return;
-  model.busy[id] = 1;
+  model.busy[id] = 1; delete model.said[id];
   lnReviewBusy(id);
   const previous = lnReviewQueue;
   let release; lnReviewQueue = new Promise(resolve => { release = resolve; });
@@ -880,7 +848,7 @@ async function lnSend(it, st, note, apply, label) {
     // A queued click belongs to the workspace where it was made.
     const request = {state: st, ...(note !== undefined ? {note} : {}), ...(it.revision ? {expected_revision: it.revision} : {}), idempotency_key: newRequestId()};
     let r, observed;
-    try { r = await post(`${base}/${id}/state`, request); } catch (e) { r = {error: e.message}; }
+    try { r = await post(`${base}/${id}/state`, request); } catch (e) { r = {error: lnReason(e)}; }
     if (!r || r.error) {
       // A transport failure can happen after commit. Read this item, never resubmit blindly.
       try {
@@ -892,7 +860,7 @@ async function lnSend(it, st, note, apply, label) {
     if (lnWorkspace() !== project || _ln !== model) return;
     if (!r || r.error) {
       if (observed) Object.assign(lnFind(id) || it, observed);
-      notify({text: `${label} could not be confirmed`, sub: lnErr(r), color: 'var(--danger)'});
+      model.said[id] = `${observed ? 'This was not saved.' : 'It is not certain that this was saved.'} ${lnErr(r)}`;
       return;
     }
     delete model.notes[id]; delete model.noteOpen[id]; lnDraftsSave();
@@ -900,9 +868,11 @@ async function lnSend(it, st, note, apply, label) {
       const current = lnFind(id) || it;
       Object.assign(current, r.item);
       if (st === "open" && lnNote(current)) { model.notes[id] = lnNote(current); lnDraftsSave(); }
-      if (r.item.filing?.upload_id) model.items = model.items.filter(item => item.id !== id);
+      if (r.item.filing?.upload_id) {     // the card goes away here, so say where it went
+        model.items = model.items.filter(item => item.id !== id);
+        say('Approved. It is being added to Context.', {at: $("#ctxview")});
+      }
     } else { apply(); }
-    toast(label.toLowerCase());
   } finally {
     delete model.busy[id]; release();
     if (_ln === model && lnWorkspace() === project) { lnPaintCols(); }
@@ -911,40 +881,41 @@ async function lnSend(it, st, note, apply, label) {
 function lnApprove(it) {
   if (!lnOpenItem(it)) return;
   const note = (_ln.notes[it.id] || "").trim();
-  return lnSend(it, "accepted", note, () => lnDecide(it, "accepted", note), "Accepted");
+  return lnSend(it, "accepted", note, () => lnDecide(it, "accepted", note));
 }
 // Reject takes its reason from the notes box; without one it opens the box instead of a dialog
 function lnReject(it) {
   if (!lnOpenItem(it)) return;
   const note = (_ln.notes[it.id] || "").trim();
   if (!note) {
+    lnTell(it.id, "Write why, then press Reject again.");
     const card = document.querySelector(`.lncard[data-id="${it.id}"]`);
     if (card) lnOpenNote(card);
-    notify({ text: "Reject needs a note", sub: "write why in the notes box; that reason is what the record keeps", color: "var(--danger)" });
     return;
   }
-  return lnSend(it, "rejected", note, () => lnDecide(it, "rejected", note), "Rejected");
+  return lnSend(it, "rejected", note, () => lnDecide(it, "rejected", note));
 }
 // Revert: back to the left as if it never went right; the old note becomes the draft
 function lnReopen(it) {
   if (!lnCanRevert(it)) return;
-  return lnSend(it, "open", undefined, () => lnUndecide(it), "Reverted");
+  return lnSend(it, "open", undefined, () => lnUndecide(it));
 }
 function lnSaveOwnerNote(it) {
   const note = _ln.notes[it.id] ?? lnNote(it);
   return lnSend(it, (it.decision || {}).state || it.state, note, () => {
     it.decision = {...it.decision, note}; delete _ln.notes[it.id]; lnDraftsSave();
-  }, "Owner note saved");
+  });
 }
 async function lnResumeIntake(it) {
   const project = lnWorkspace(), base = lnBase(), model = _ln;
   if (_ln.busy[it.id]) return;
-  _ln.busy[it.id] = 1;
-  let r; try { r = await post(`${base}/${it.id}/intake/retry`, {}); } catch (e) { r = null; }
+  _ln.busy[it.id] = 1; delete model.said[it.id];
+  lnReviewBusy(it.id);
+  let r; try { r = await post(`${base}/${it.id}/intake/retry`, {}); } catch (e) { r = {error: lnReason(e)}; }
   delete model.busy[it.id];
   if (lnWorkspace() !== project || _ln !== model) return;
-  if (!r || r.error) notify({text: "Context handoff failed", sub: lnErr(r), color: "var(--danger)"});
-  else { delete _ln.notes[it.id]; lnDraftsSave(); toast("context sent to filer"); }
+  if (!r || r.error) lnTell(it.id, `Could not add this to Context. ${lnErr(r)}`);
+  else { delete _ln.notes[it.id]; lnDraftsSave(); lnPaintCols(); say("It is being added to Context.", {at: $("#ctxview")}); }
   return lnRefetch();
 }
 // the scope picker saves on the click; there is no Save button anywhere on this page
@@ -952,52 +923,38 @@ async function lnSetScope(it, scope) {
   if (!scope || it.scope === scope || _ln.busy[it.id]) return;
   const model = _ln, workspace = lnWorkspace(), base = lnBase();
   const was = it.scope;
-  _ln.busy[it.id] = 1;
+  _ln.busy[it.id] = 1; delete model.said[it.id];
   it.scope = scope; lnPaintCols();
-  let r; try { r = await post(`${base}/${it.id}/edit`, { scope }); } catch (e) { r = null; }
+  let r; try { r = await post(`${base}/${it.id}/edit`, { scope }); } catch (e) { r = { error: lnReason(e) }; }
   delete model.busy[it.id];
   if (_ln !== model || workspace !== lnWorkspace()) return;
-  if (!r || r.error) { it.scope = was; notify({ text: "Scope change failed", sub: lnErr(r), color: "var(--danger)" }); return lnRefetch(); }
+  if (!r || r.error) { it.scope = was; lnTell(it.id, `Where it counts did not change. ${lnErr(r)}`); return lnRefetch(); }
   if (r.item) Object.assign(it, r.item);
   else await lnRefetch();
   lnPaintCols();
-  toast(`scope → ${scope}`);
 }
 
-// Open a retained record's read-only history from the review collection (an older server may still list deltas here).
-async function lnOpenHistory(it) {
-  _ln.view = "history";
-  if (!_ln.hist) _ln.hist = lnHistFresh();
-  lnPaint();
-  await Promise.all([lnHistoryLoad({ reset: !_ln.hist.items.length }), lnHistoryOpen(it.id)]);
-}
-
-// Ordinary factual source view. It reads the candidate's own saved evidence for Context learning; the
-// historical view never uses this session-keyed `cores` projection as archive evidence.
+// The candidate's own saved evidence for Context learning; the older records never use this session-keyed `cores`
+// projection as their evidence.
 async function lnShowSource(it) {
-  const workspace = lnWorkspace();
+  const workspace = lnWorkspace(), id = it.id;
   let result;
-  try { result = await api(`${lnBase()}/${encodeURIComponent(it.id)}`); }
-  catch (error) { if (workspace === lnWorkspace()) notify({text: 'Source unavailable', sub: error.message, color: 'var(--danger)'}); return; }
+  try { result = await api(`${lnBase()}/${encodeURIComponent(id)}`); }
+  catch (error) { if (workspace === lnWorkspace()) lnTell(id, `Could not open the source. ${lnReason(error)}`); return; }
   if (workspace !== lnWorkspace()) return;
   const data = result?.data || result;
-  if (!data?.cores) { notify({text: 'Source unavailable', color: 'var(--danger)'}); return; }
-  const dialog = document.createElement('dialog');
-  dialog.style.cssText = 'max-width:850px;width:85vw;max-height:80vh;overflow:auto';
-  const title = document.createElement('h2'); title.textContent = 'Learning source';
-  const close = document.createElement('button'); close.textContent = 'Close'; close.onclick = () => dialog.close();
-  dialog.append(title, close);
-  for (const core of Object.values(data.cores)) {
-    const pre = document.createElement('pre'); pre.style.whiteSpace = 'pre-wrap'; pre.textContent = core.markdown || '';
-    dialog.append(pre);
-  }
-  if (!Object.keys(data.cores).length) { const p=document.createElement('p'); p.textContent='Historical source snapshot is unavailable. The saved quotation remains on the learning.'; dialog.append(p); }
-  for (const id of (data.item?.contradicts || []).slice(0, 10)) {
-    const section = document.createElement('p'); section.textContent = 'Loading conflicting learning…'; dialog.append(section);
-    api(`${lnBase()}/${encodeURIComponent(id)}`).then(result => {
-      const item = result?.data?.item || result?.item;
-      section.textContent = item ? `Possible conflict (${item.state}): ${item.text}` : 'Related learning unavailable.';
-    }).catch(() => { section.textContent = 'Related learning unavailable.'; });
-  }
-  dialog.addEventListener('close', () => dialog.remove()); document.body.append(dialog); dialog.showModal();
+  if (!data?.cores) { lnTell(id, 'Could not open the source.'); return; }
+  const cores = Object.values(data.cores);
+  modal({title: 'Where this came from', width: 850, onOpen: el => {
+    const body = el.querySelector('.mbody');
+    body.append(...cores.map(core => elt('pre', 'lnsourcetext', core.markdown || '')));
+    if (!cores.length) body.append(elt('p', '', 'The saved source is no longer there. The quotation on the card is what was kept.'));
+    for (const other of (data.item?.contradicts || []).slice(0, 10)) {
+      const line = elt('p', '', 'Loading a learning that may conflict…'); body.append(line);
+      api(`${lnBase()}/${encodeURIComponent(other)}`).then(answer => {
+        const item = answer?.data?.item || answer?.item;
+        line.textContent = item ? `May conflict with (${lnStateLabel(item.state).toLowerCase()}): ${item.text}` : 'A learning that may conflict is not available.';
+      }).catch(() => { line.textContent = 'A learning that may conflict could not be loaded.'; });
+    }
+  }});
 }

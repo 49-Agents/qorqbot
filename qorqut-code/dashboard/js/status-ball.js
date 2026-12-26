@@ -1,4 +1,4 @@
-// The status ball of a "-" line, shared by the Journal editor (js/notes.js) and the Focus notes (js/focus-text.js).
+// The status ball of a "-" line, used by the Journal's editor (js/lines-editor.js).
 // Only the rules and the markup live here; each editor keeps and saves its own states. Colours: css/status-ball.css.
 const NT_STATUS_ORDER = ["todo", "white", "in_progress", "done"];   // the left-click cycle
 const NT_STATUS_LABEL = { todo: "Open", white: "White", in_progress: "In progress", done: "Done", blocked: "Blocked", cancelled: "Cancelled" };

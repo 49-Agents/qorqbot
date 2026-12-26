@@ -5,7 +5,7 @@
 (() => {
 "use strict";
 const API = "/api/root/files", PAGE = 20, VIEWER = "/files/view";
-const root = document.getElementById("fv"), toastBox = document.getElementById("fv-toast");
+const root = document.getElementById("fv");
 const search = location.search, query = new URLSearchParams(search);
 
 // The Files pane embeds this same reader; its selector stays unchanged (the
@@ -59,35 +59,18 @@ function downloadButton(url) {
   return h('a', {class:'fv-btn fv-icon', href:url, download:'', title:'Download', 'aria-label':'Download'}, icon('download'));
 }
 
-let toastTimer = null;
-function toast(text) {
-  toastBox.textContent = text;
-  toastBox.classList.add("on");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastBox.classList.remove("on"), 2200);
-}
-
 const absolute = url => new URL(url, location.origin).href;
 
-async function copyText(text, anchor, message = "Link copied") {
-  try {
-    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); toast(message); return; }
-  } catch (error) { /* fall through to the selection fallback */ }
-  // The dashboard is served over plain HTTP on the private network, which is not a secure context.
-  const area = h("textarea", { class: "fv-offscreen", readonly: "", "aria-hidden": "true", tabindex: "-1" });
-  area.value = text;
-  document.body.append(area);
-  area.select();
-  let copied = false;
-  try { copied = document.execCommand("copy"); } catch (error) { copied = false; }
-  area.remove();
-  if (copied) { toast(message); return; }
-  const manual = h("textarea", { class: "fv-manual", readonly: "", "aria-label": message === "Link copied" ? "Link to copy" : "Text to copy" });
+// The pressed button shows a tick for two seconds (js/feedback.js). When the browser refuses to copy, the text is put in a
+// selected field under the title, ready for Ctrl+C.
+async function copy(button, text, name) {
+  root.querySelector(".fv-manual")?.remove();
+  if (await copyFrom(button, text)) return;
+  const manual = h("textarea", { class: "fv-manual", readonly: "", "aria-label": name });
   manual.value = text;
-  (anchor?.closest(".fv-head") || root).append(manual);
+  (button.closest(".fv-head") || button.closest("li") || root).append(manual);
   manual.focus();
   manual.select();
-  toast("Press Ctrl+C to copy");
 }
 
 function fmtSize(bytes) {
@@ -298,7 +281,7 @@ async function saveEdit() {
   state.source = null;
   state.editFailure = null;
   await main();     // Reload the file's preview and the hash the next save is checked against.
-  // A short notice, beside the notices of the file as it now is: the viewer's toast is hidden on this page.
+  // A short notice, beside the notices of the file as it now is.
   parts.notices.append(savedNotice(saved));
 }
 
@@ -357,7 +340,7 @@ function renderPageBar() {
   const edit = state.pageEdit;
   if (!edit) return;
   const count = pageEdits().length;
-  if (edit.count) edit.count.textContent = `${count} texts changed`;
+  if (edit.count) edit.count.textContent = count === 1 ? "1 text changed" : `${count} texts changed`;
   if (edit.save) {
     edit.save.disabled = edit.saving || count === 0;
     edit.save.textContent = edit.saving ? "Saving…" : "Save";
@@ -398,6 +381,7 @@ function pageLoaded(frame) {
   style.textContent = ".fv-page-changed{outline:2px solid #c9a064;outline-offset:-2px}";
   (document_.head || document_.documentElement).append(style);
   document_.addEventListener("click", event => pageClicked(event));
+  document_.addEventListener("keydown", saveKey);     // After a click the keyboard is in the framed page.
 }
 
 function pageClicked(event) {
@@ -440,6 +424,7 @@ function openPageEditor(run, x, y) {
   box.style.top = `${Math.max(0, Math.min((y || 0) + 12, Math.max(0, height - 170)))}px`;
   closePageEditor();
   edit.box = box;
+  edit.open = { run, area };
   edit.wrapper.append(box);
   area.focus();
   area.select();
@@ -449,7 +434,7 @@ function closePageEditor() {
   const edit = state.pageEdit;
   if (!edit || !edit.box) return;
   edit.box.remove();
-  edit.box = null;
+  edit.box = edit.open = null;
 }
 
 function changeRunText(run, text) {
@@ -466,6 +451,7 @@ function changeRunText(run, text) {
 async function savePageEdit() {
   const edit = state.pageEdit;
   if (!edit || edit.saving) return;
+  if (edit.open) changeRunText(edit.open.run, edit.open.area.value);     // A text still open in the small editor is saved too.
   const edits = pageEdits();
   if (!edits.length) return;
   edit.saving = true;
@@ -491,7 +477,7 @@ async function savePageEdit() {
 
 function cancelPageEdit() {
   if (!state.pageEdit) return;
-  if (pageEdits().length && !window.confirm("Discard your changes to this page?")) return;
+  if ((pageEdits().length || openTextChanged()) && !window.confirm("Discard your changes to this page?")) return;
   leavePageEdit();
 }
 
@@ -518,22 +504,29 @@ function cancelEdit() {
   leaveEdit();
 }
 
+function openTextChanged() {
+  const open = state.pageEdit && state.pageEdit.open;
+  return Boolean(open) && open.area.value !== open.run.value;
+}
+
+function saveKey(event) {
+  if (!(state.editor || state.pageEdit) || event.altKey || !(event.ctrlKey || event.metaKey) || (event.key || "").toLowerCase() !== "s") return;
+  event.preventDefault();
+  if (state.editor) saveEdit(); else savePageEdit();
+}
+
 function watchEditKeys() {
-  document.addEventListener("keydown", event => {
-    if (!state.editor || event.altKey || !(event.ctrlKey || event.metaKey) || (event.key || "").toLowerCase() !== "s") return;
-    event.preventDefault();
-    saveEdit();
-  });
+  document.addEventListener("keydown", saveKey);
   // Closing the page or navigating away with unsaved text asks first; the browser shows its own wording.
   window.addEventListener("beforeunload", event => {
-    if (!changed() && !pageEdits().length) return;
+    if (!changed() && !pageEdits().length && !openTextChanged()) return;
     event.preventDefault();
     event.returnValue = "Your changes are not saved.";
   });
 }
 
 // ------------------------------------------------------------ The page
-const state = { meta: null, payload: null, mode: "rendered", panel: false, history: null, compare: [], diff: null, drift: null,
+const state = { meta: null, payload: null, mode: "rendered", panel: false, history: null, compare: [], diff: null,
   editor: null, source: null, editFailure: null, saving: false, pageEdit: null };
 const parts = {};
 
@@ -552,9 +545,9 @@ function segment(label, pressed, onclick) {
 
 function renderHead() {
   const { meta } = state, version = isVersion();
-  const copyButton = iconButton('link', version ? 'Copy version link' : 'Copy link', {onclick: event => copyText(absolute(meta.urls.copy), event.currentTarget)});
+  const copyButton = iconButton('link', version ? 'Copy version link' : 'Copy link', {onclick: event => copy(event.currentTarget, absolute(meta.urls.copy), 'Link to copy')});
   const textCopy = state.payload && typeof state.payload.text === 'string'
-    ? iconButton('copy', state.payload.truncated ? 'Copy preview' : 'Copy text', {onclick: event => copyText(state.payload.text, event.currentTarget, 'Text copied')}) : null;
+    ? iconButton('copy', state.payload.truncated ? 'Copy preview' : 'Copy text', {onclick: event => copy(event.currentTarget, state.payload.text, 'Text to copy')}) : null;
   parts.head.replaceChildren(
     h("div", { class: "fv-title" }, h("h1", {}, meta.name), h("div", { class: "fv-path" }, meta.path)),
     h("div", { class: "fv-actions" }, ...editButtons(), copyButton, textCopy,
@@ -663,7 +656,7 @@ async function toggleHistory() {
 async function loadHistory(before) {
   try {
     const data = await call("history", historyQuery(before ? { before_version: before, limit: PAGE } : { limit: PAGE }));
-    if (!before) { state.history = { versions: [], next: null, current: data.current_revision }; noteDrift(data); }
+    if (!before) state.history = { versions: [], next: null };
     state.history.versions.push(...data.versions);
     state.history.next = data.next_before_version;
     state.history.error = null;
@@ -672,12 +665,6 @@ async function loadHistory(before) {
     state.history.error = error.message;
   }
   if (state.panel) renderHistory();
-}
-
-function noteDrift(data) {
-  if (isVersion() || data.current_matches_latest == null) return;
-  state.drift = !data.current_matches_latest;
-  renderHead();
 }
 
 function versionRow(item, latest) {
@@ -696,7 +683,7 @@ function versionRow(item, latest) {
     h("span", { class: "fv-history-actions" },
       h("label", {}, checkbox, "Compare"),
       viewing ? null : h("a", { class: "fv-btn", href: link }, "View"),
-      iconButton('link', 'Copy link', {onclick: event => copyText(absolute(link), event.currentTarget)})));
+      iconButton('link', 'Copy link', {onclick: event => copy(event.currentTarget, absolute(link), 'Link to copy')})));
 }
 
 function renderHistory() {
@@ -735,7 +722,7 @@ async function main() {
   root.replaceChildren(h("p", { class: "fv-loading" }, "Loading file…"));
   let meta;
   try { meta = await call("metadata", search); } catch (error) { showError(error, main); return; }
-  Object.assign(state, { meta, payload: null, mode: "rendered", history: null, panel: false, compare: [], diff: null, drift: null,
+  Object.assign(state, { meta, payload: null, mode: "rendered", history: null, panel: false, compare: [], diff: null,
     editor: null, source: null, editFailure: null, saving: false, pageEdit: null });
   document.title = `${meta.name} · Qorqbot`;
   parts.head = h("header", { class: "fv-head" });

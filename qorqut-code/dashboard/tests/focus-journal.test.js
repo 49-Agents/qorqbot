@@ -37,7 +37,7 @@ async function fixture(t, {rows = [], layouts = {}, carried = [], hold = false, 
     window.rows = ${JSON.stringify(rows)}; window.hold = ${hold}; window.layouts = ${JSON.stringify(layouts)};
     const ls = (k,v) => v === undefined ? stored.get(k) : stored.set(k,v);
     const coreData = x => x;
-    const api = async url => {
+    let api = async url => {
       if (window.hold && !/focus-layout/.test(url)) await new Promise(() => {});   // a server that never answers
       const layout = /\\/root\\/agents\\/([^/]+)\\/focus-layout$/.exec(url);
       if (layout) return structuredClone(window.layouts[layout[1]] || {revision: 0, blocks: [], statuses: {}});
@@ -52,7 +52,7 @@ async function fixture(t, {rows = [], layouts = {}, carried = [], hold = false, 
       window.rows = [made, ...window.rows];
       return made;
     };
-    const toast = () => {}, onChange = () => {}, modal = () => {}, ctxMenu = (x, y, list) => { window.lastMenu = list; };
+    const onChange = () => {}, modal = () => {}, ctxMenu = (x, y, list) => { window.lastMenu = list; };
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-20');
     const sjToday=()=> '2026-11-20', sjDate=s=>s.slice(0,10);
     const esc = s => String(s ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -65,7 +65,7 @@ async function fixture(t, {rows = [], layouts = {}, carried = [], hold = false, 
       window.dispose = focusJournal.mount(window.pane, document.querySelector('#board'));
     };
   `});
-  for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js', 'js/focus-journal.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  for (const file of ['js/feedback.js', 'js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js', 'js/focus-journal.js']) await page.addScriptTag({path: path.join(dashboard, file)});
   return page;
 }
 const settle = page => page.waitForTimeout(250);
@@ -150,4 +150,21 @@ test('the kept notes list paints at once while the server is slow, and a fresh l
   await second.waitForSelector('#ntdoc', {timeout: 3000});
   assert.equal(await second.locator('.nttitlein').inputValue(), 'Notes');
   assert.equal(await second.locator('.nt-loading').count(), 0);
+});
+
+test('a page saved while its text left the screen shows that text after a reload, not the kept copy', browserOnly, async t => {
+  const context = await browser.newContext(); t.after(() => context.close());
+  const page = text => [note('n', 'Daily', '2026-11-19T10:00:00Z', {pinned: true, content: text, revision: text ? 2 : 1})];
+  const first = await fixture(t, {carried: ['ord'], rows: page(''), context});
+  await first.evaluate(() => openNotes('ord'));
+  await first.waitForSelector('#ntdoc'); await first.waitForTimeout(900);   // the empty page is the kept copy
+  const second = await fixture(t, {carried: ['ord'], rows: page('Typed just before'), context});
+  await second.evaluate(() => {
+    // Opening reads the list twice; here the later read answers first, so the earlier one finds nothing new.
+    const read = api; let lists = 0;
+    api = async url => { if (!/focus-layout/.test(url)) await new Promise(done => setTimeout(done, lists++ ? 60 : 160)); return read(url); };
+    openNotes('ord');
+  });
+  await settle(second);
+  assert.match(await second.locator('#ntdoc').innerText(), /Typed just before/);
 });

@@ -142,7 +142,7 @@ class Attempts(base.Fixture):
     def test_a_client_that_cannot_run_fails_the_attempt_naming_it_and_where_to_fix_it(self):
         runner = self.runner("codex")
         with self.assertRaisesRegex(RunnerError, r"^Context filing uses Codex, which is not signed in for Qorqbot\. Sign in under "
-                                                 r"Settings > Model/Provider"):
+                                                 r"Settings > Agents"):
             runner.for_attempt()
         self.located.pop("codex")
         with self.assertRaisesRegex(RunnerError, r"^Context filing uses Codex, which is not installed for Qorqbot\. Download it"):

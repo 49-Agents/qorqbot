@@ -48,7 +48,7 @@ test('hosted move retries the exact failed request and replaces its canonical re
     querySelectorAll(){return this.buttons;}
   }
   const requests=[], events=[];let failure=true,opened=null;
-  const ctx={state:{projects:[]},document:{createElement:()=>new Node(),dispatchEvent:e=>events.push(e)},
+  const ctx={state:{projects:[]},TASK_TYPE_LABELS:{task:'Task'},elt:(tag,className,text)=>Object.assign(new Node(),{textContent:text}),document:{createElement:()=>new Node(),dispatchEvent:e=>events.push(e)},
     Option:class extends Node {constructor(text,value){super();this.textContent=text;this.value=value;}},
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},
     coreData:x=>x,newRequestId:()=> 'key-1',accessLost:()=>false,sourceGone:()=>false,uiFailure:()=> 'error',

@@ -11,25 +11,22 @@ const TASK_OUTCOME_EVIDENCE = {
   owner_waived: 'Waived by owner', owner_reopened: 'Reopened by owner (not verified)',
 };
 
-function taskOutcomesMount(host, project, task) {
+// `onTask(task)`: a recorded decision returns the whole Task, for the page around this section.
+function taskOutcomesMount(host, project, task, {onTask = null} = {}) {
   if (!host || !task?.id) return null;
   let current = task, owner = null, form = null, waiting = false, attempt = null, disposed = false;
   let notice = '';
-  // The editor and the outcome ledger have separate CAS tokens. An outcome
-  // response can include other people's newer Task edits; never adopt its
-  // Task revision into an open editor (or silently rebase a pending save).
-  const editorRevision = task.revision;
+  // The editor around this section and the outcomes have separate revisions. An outcome response can carry other people's newer
+  // edits of the Task, so the page says when it takes a newer copy (`sync` with `adopted`); until then this section says that its
+  // fields are older.
+  let editorRevision = task.revision;
   const editorChanged = () => Number.isInteger(editorRevision) && Number.isInteger(current.revision)
-    && current.revision !== editorRevision;
+    && current.revision > editorRevision;
   const live = () => !disposed && host.isConnected;
-  const node = (tag, text) => {
-    const element = document.createElement(tag);
-    if (text != null) element.textContent = text;
-    return element;
-  };
+  const node = (tag, text) => elt(tag, '', text);
   const button = (text, fn) => {
     const el = node('button', text);
-    el.type = 'button'; el.className = 'quiet'; el.onclick = fn;
+    el.type = 'button'; el.className = 'btn-line btn-sm'; el.onclick = fn;
     return el;
   };
   const ownerOf = session => session?.is_owner === true && session.principal_kind === 'human' && session.principal_id || null;
@@ -37,7 +34,7 @@ function taskOutcomesMount(host, project, task) {
   const status = node('p');
   status.setAttribute('role', 'status');
   status.className = 'muted';
-  const say = text => { notice = text; status.textContent = text; status.hidden = !text; };
+  const tell = text => { notice = text; status.textContent = text; status.hidden = !text; };
   const paint = () => {
     if (!live()) return;
     const outcomes = current.outcomes || [];
@@ -57,7 +54,7 @@ function taskOutcomesMount(host, project, task) {
       row.append(node('p', progress + ' · ' + label + (item.evidence_reference ? ': ' + item.evidence_reference : '')));
       if (item.blocker) row.append(node('p', 'Blocker: ' + item.blocker));
       if (item.due) row.append(node('p', 'Requested deadline: ' + item.due));
-      if (item.next_check_at) row.append(node('p', 'Next verification: ' + new Date(item.next_check_at).toLocaleString()));
+      if (item.next_check_at) row.append(node('p', 'Next verification: ' + sjDateTime(item.next_check_at)));
       if (owner && Number.isInteger(item.revision) && item.revision > 0) {
         const allowed = ['satisfied', 'waived'].includes(item.state) ? ['reopen']
           : ['open', 'blocked'].includes(item.state) ? ['confirm', 'waive'] : [];
@@ -70,19 +67,18 @@ function taskOutcomesMount(host, project, task) {
       }
       host.append(row);
     }
-    say(notice);
+    tell(notice);
   };
   const adopt = fresh => {
     if (fresh?.id !== current.id || !Array.isArray(fresh.outcomes)) throw new Error('The server did not return this Task and its outcomes.');
     current = fresh;
-
   };
   const reload = async () => {
     try { const result = await workCall(project, 'tasks_get', {task_id: current.id, scope: project ? 'project' : 'global'}); if (live()) adopt(result.task); }
     catch (error) {
       if (!live()) return false;
       if (accessLost(error) || sourceGone(error) || error.code === 'record_moved') current = {...current, outcomes: []};
-      say(uiFailure(error, {load: true})); return false;
+      tell(uiFailure(error, {load: true})); return false;
     }
     return true;
   };
@@ -91,38 +87,42 @@ function taskOutcomesMount(host, project, task) {
     const {id, revision, decision, reason, check, responsible, fields, save, cancel} = form;
     if (!attempt) {
       const entered = reason.value.trim();
-      if (!entered) { say('Add a reason or what you verified before recording the decision.'); reason.focus(); return; }
+      if (!entered) { tell('Add a reason or what you verified before recording the decision.'); reason.focus(); return; }
       const args = {task_id: current.id, outcome_id: id, expected_outcome_revision: revision, decision, reason: entered};
       if (decision === 'reopen') {
         const when = new Date(check.value);
-        if (!(when.getTime() > Date.now())) { say('Choose a future time for the next verification.'); check.focus(); return; }
+        if (!(when.getTime() > Date.now())) { tell('Choose a future time for the next verification.'); check.focus(); return; }
         args.next_actor_id = responsible.value;
         args.next_check_at = when.toISOString();
       }
       attempt = {args, key: newRequestId()};
     }
-    waiting = true; fields.disabled = true; save.disabled = true; cancel.disabled = true; say('Recording decision…');
+    waiting = true; fields.disabled = true; save.disabled = true; cancel.disabled = true; tell('Recording decision…');
     try {
       const result = await workCall(project, 'tasks_outcome_decide', attempt.args, {idempotency_key: attempt.key});
       if (!live()) return;
       adopt(result.task);
       form = attempt = null;
-      say('Outcome decision recorded.');
+      tell('Outcome decision recorded.');
+      onTask?.(result.task);
     } catch (error) {
       if (!live()) return;
       if (error.code === 'revision_conflict') {
         form = attempt = null;
         // A stale decision is never rebound to current evidence, even if the
         // desired choice still looks applicable after the read.
-        if (await reload()) say('This outcome changed. Review the latest evidence before choosing again.');
+        if (await reload()) tell('This outcome changed. Review the latest evidence before choosing again.');
+      } else if (error.code === 'signoff_required') {
+        // The decision itself waits for approval; sending it again would ask twice.
+        form = attempt = null; tell('Waiting for approval. The decision is recorded once it is approved.');
       } else if (accessLost(error) || sourceGone(error) || error.code === 'record_moved') {
         form = attempt = null; owner = null; current = {...current, outcomes: []};
-        say(uiFailure(error));
+        tell(uiFailure(error));
       } else if (['validation_error', 'idempotency_conflict', 'unresolved_outcomes'].includes(error.code)) {
-        attempt = null; fields.disabled = false; say(uiFailure(error));
+        attempt = null; fields.disabled = false; tell(uiFailure(error));
       } else {
         save.textContent = 'Retry exact decision';
-        say('Could not confirm the decision. Retry the same request or close and reopen this Task to check.');
+        tell('Could not confirm the decision. Retry the same request or close and reopen this Task to check.');
       }
     } finally {
       waiting = false;
@@ -152,23 +152,23 @@ function taskOutcomesMount(host, project, task) {
       const mine = node('option', 'I will check'); mine.value = owner; responsible.append(mine);
       onus.append(responsible); fields.append(onus, checkLabel);
     }
-    const save = node('button', title); save.type = 'submit'; save.className = 'btn';
+    const save = node('button', title); save.type = 'submit'; save.className = 'btn-main btn-sm';
     const cancel = button('Cancel', () => {
       if (waiting || attempt) return;
-      form = null; say(''); paint();
+      form = null; tell(''); paint();
     });
     element.append(fields, save, cancel);
     element.onsubmit = event => { event.preventDefault(); return submit(); };
     form = {id: item.id, revision: item.revision, decision, element, reason, check, responsible, fields, save, cancel};
-    say(''); paint(); reason.focus();
+    tell(''); paint(); reason.focus();
   }
   paint();
   if (!owner && !state.session && typeof loadSession === 'function') void loadSession().then(session => {
     if (live()) { owner = ownerOf(session); paint(); }
   });
-  return {dispose() { disposed = true; }, sync(fresh) {
-    if (live() && !form && !waiting && fresh?.id === current.id && Array.isArray(fresh.outcomes)) {
-      current = fresh; paint();
-    }
+  return {dispose() { disposed = true; }, sync(fresh, {adopted = false} = {}) {
+    if (!live() || fresh?.id !== current.id) return;
+    if (adopted) editorRevision = fresh.revision;
+    if (!form && !waiting && Array.isArray(fresh.outcomes)) { current = fresh; paint(); }
   }};
 }

@@ -13,7 +13,7 @@ const workBall = task => taskTypeIcon(task.task_type) || `<span class="ball ${es
 async function workCall(project, operation, args = {}, options = {}) {
   const result = await post(project ? `/project/${encodeURIComponent(project)}/operations/${operation}` : `/root/operations/${operation}`, {...args,...options,
     idempotency_key:options.idempotency_key || newRequestId()});
-  if (result?.status === 'signoff_required') throw new Error('This change is awaiting signoff. Your draft is retained.');
+  if (result?.status === 'signoff_required') throw Object.assign(new Error('Waiting for approval. Nothing has changed yet, and what you typed is still here.'), {code: 'signoff_required'});
   return coreData(result);
 }
 
@@ -27,9 +27,7 @@ async function workRelatedChips(host, project, type, id, beforeOpen) {
     return await contextRelatedChips(host, project, workItem(type, id), beforeOpen);
   }catch(error){
     if(!host.isConnected)return;
-    host.textContent="Couldn't load. ";
-    const retry=document.createElement('button');retry.className='quiet';retry.textContent='Retry';
-    retry.onclick=()=>workRelatedChips(host,project,type,id,beforeOpen);host.appendChild(retry);
+    host.replaceChildren(stateBlock('failed','Could not load what is related.',{run:()=>workRelatedChips(host,project,type,id,beforeOpen)}));
   }
 }
 
@@ -37,7 +35,7 @@ async function workRelatedChips(host, project, type, id, beforeOpen) {
 const HISTORICAL_EMAIL_TEXT = 'This is a historical email reference. Mail is no longer shown in the dashboard, so the conversation cannot be opened here.';
 function historicalEmailMount(host) {
   host.replaceChildren();
-  const note = document.createElement('p'); note.className = 'muted'; note.setAttribute('role', 'status'); note.textContent = HISTORICAL_EMAIL_TEXT;
+  const note = elt('p', 'muted', HISTORICAL_EMAIL_TEXT); note.setAttribute('role', 'status');
   host.append(note);
 }
 function historicalEmailOpen(title) {
@@ -99,12 +97,12 @@ function workChooseTasks(project,selected,onChange) {
           if(!more) list.replaceChildren();
           list.querySelector('.work-association-more')?.remove();
           for(const task of data.tasks){
-            const row=document.createElement('label');row.className='work-association-choice';
-            row.innerHTML=`<input type="checkbox" data-task-id="${esc(task.id)}"${chosen.has(task.id)?' checked':''}>${workBall(task)}<span>${esc(task.title)}<small>${esc(workStateLabel(task))}</small></span>`;
+            const row=elt('label','work-association-choice');
+            row.innerHTML=`<input type="checkbox"${chosen.has(task.id)?' checked':''}>${workBall(task)}<span>${esc(task.title)}<small>${esc(workStateLabel(task))}</small></span>`;
             row.querySelector('input').onchange=e=>{if(e.target.checked)chosen.set(task.id,task);else chosen.delete(task.id);};list.appendChild(row);
           }
           cursor=data.next_cursor;
-          if(cursor){const button=document.createElement('button');button.className='quiet work-association-more';button.textContent='More tasks';button.onclick=()=>load(true);list.appendChild(button);}
+          if(cursor){const button=elt('button','btn-line btn-sm work-association-more','More tasks');button.type='button';button.onclick=()=>load(true);list.appendChild(button);}
           if(!data.tasks.length&&!more)list.innerHTML='<p class="muted">No matching tasks.</p>';
         }catch(e){error.hidden=false;error.textContent=uiFailure(e,{load:true});}
       };
@@ -118,37 +116,36 @@ async function taskLinkOpen(link) {
     label:link.label || link.title, task_type:link.task_type});
 }
 
-// The shared chain-link glyph already used for record links; the add control is one icon button with an
-// accessible name, never a second visible label competing with the section heading.
+// The chain-link glyph used for record links.
 const TASK_LINK_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14 14 10M8 16l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0M16 8l1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>';
 
-// `controlHost` puts the one add control in a caller's section heading; without it the control stays in the
-// list, so the existing Task detail callers keep their layout.
-async function taskLinksMount(host,project,task,{open=taskLinkOpen,controlHost=null}={}) {
+// The Tasks linked to one Task. `controlHost` puts the add control, an icon there, in a caller's section heading; without it the
+// worded button "Link a task" ends the list. `onTask(task)` gets the newest whole Task after a link was added.
+async function taskLinksMount(host,project,task,{open=taskLinkOpen,controlHost=null,onTask=null}={}) {
   if(!host)return;
   const token={};host._taskLinks=token;
   host.classList.add('task-links');
-  if(controlHost)controlHost.replaceChildren();
+  controlHost?.replaceChildren();
   let current=task,items=[],cursor=null;
-  // One add control per mount. It opens the unchanged picker and writes against the freshest revision.
-  const add=document.createElement('button');add.type='button';add.className='quiet task-link-add';add.dataset.taskLinkAdd='';
-  add.setAttribute('aria-label','Link task');add.title='Link task';add.innerHTML=TASK_LINK_ICON;
-  add.onclick=()=>taskLinkChoose(current,async target=>{
+  const list=elt('span','task-link-list'),problem=elt('p','ferr task-link-error');problem.setAttribute('role','alert');problem.hidden=true;
+  const alive=()=>host._taskLinks===token && host.isConnected;
+  const button=(cls,text,run)=>{const node=elt('button',cls,text);node.type='button';node.onclick=run;return node;};
+  const failed=(error,options)=>{if(alive()){problem.textContent=uiFailure(error,options);problem.hidden=false;}};
+  const add=button('btn-line btn-sm task-link-add','',()=>taskLinkChoose(current,async target=>{
     const result=await workCall(project,'tasks_update',{task_id:current.id,changes:{related_task:{...target,linked:true}}},{expected_revision:current.revision});
     current=result.task;await load();
-  });
-  if(controlHost)controlHost.append(add);
+  }));
+  add.innerHTML=TASK_LINK_ICON;
+  if(controlHost){add.setAttribute('aria-label','Link a task');add.title='Link a task';}else add.append('Link a task');
   const present=()=>{
-    if(host._taskLinks!==token || !host.isConnected)return;
-    host.replaceChildren();
-    for(const link of items){
-      const wrap=document.createElement('span');wrap.className='task-link-pair';
-      const chip=document.createElement('button');chip.type='button';chip.className='chip task-link-chip';
+    if(!alive())return;
+    problem.hidden=true;
+    list.replaceChildren(...items.map(link=>{
+      const wrap=elt('span','task-link-pair');
+      const chip=button('chip task-link-chip','',()=>Promise.resolve(open(link)).catch(error=>failed(error,{load:true})));
       chip.innerHTML=taskTypeIcon(link.task_type)+esc(link.title)+customerStateChip(link);
       chip.title=link.title+' · '+(link.project_name || 'Global');
-      chip.onclick=()=>Promise.resolve(open(link)).catch(e=>toast(uiFailure(e,{load:true})));
-      const remove=document.createElement('button');remove.type='button';remove.className='quiet task-link-remove';remove.textContent='×';remove.setAttribute('aria-label','Unlink '+link.title);
-      remove.onclick=async()=>{
+      const remove=button('task-link-remove','×',async()=>{
         remove.disabled=true;
         try{
           const origin=link.link_source;
@@ -158,22 +155,25 @@ async function taskLinksMount(host,project,task,{open=taskLinkOpen,controlHost=n
           const target=incoming?{task_id:current.id,project_id:current.project_id}:link;
           await workCall(originProject,'tasks_update',{task_id:origin.task_id,changes:{related_task:{task_id:target.task_id,project_id:target.project_id,linked:false}}},{expected_revision:origin.revision});
           await load();
-        }catch(error){toast(uiFailure(error));remove.disabled=false;}
-      };
-      wrap.append(chip,remove);host.append(wrap);
-    }
-    if(!controlHost)host.append(add);
-    if(cursor){const more=document.createElement('button');more.type='button';more.className='quiet';more.textContent='More links';more.onclick=()=>load(true).catch(e=>toast(uiFailure(e,{load:true})));host.append(more);}
+        }catch(error){failed(error);remove.disabled=false;}
+      });
+      remove.setAttribute('aria-label','Unlink '+link.title);
+      wrap.append(chip,remove);return wrap;
+    }));
+    if(cursor)list.append(button('btn-line btn-sm','More links',()=>load(true).catch(error=>failed(error,{load:true}))));
+    if(!list.isConnected)host.replaceChildren(list,...(controlHost?[]:[add]),problem);
   };
   const load=async(more=false)=>{
     const data=await workCall(project,'tasks_get',{task_id:task.id,...(more&&cursor?{related_cursor:cursor}:{})});
-    if(host._taskLinks!==token || !host.isConnected)return;
+    if(!alive())return;
     current=data.task;items=more?[...items,...(current.related_tasks || [])]:(current.related_tasks || []);cursor=current.related_tasks_next_cursor;
     present();
+    if(!more)onTask?.(current);
   };
+  controlHost?.append(add);
   // Reuse a detail response when available; mutation responses may omit links.
   if(Array.isArray(task.related_tasks)){items=task.related_tasks;cursor=task.related_tasks_next_cursor;present();}
-  else try{await load();}catch(error){if(host.isConnected){host.textContent='';const retry=document.createElement('button');retry.className='quiet';retry.textContent='Retry links';retry.onclick=()=>taskLinksMount(host,project,task,{open,controlHost});host.append(retry);}}
+  else try{await load();}catch(error){if(alive())host.replaceChildren(stateBlock('failed','Could not load the linked tasks.',{run:()=>taskLinksMount(host,project,task,{open,controlHost,onTask})}));}
 }
 
 function taskLinkChoose(source,onChoose) {
@@ -191,13 +191,13 @@ function taskLinkChoose(source,onChoose) {
         list.querySelector('[data-more]')?.remove();
         for(const task of data.tasks){
           if(task.id===source.id && task.project_id===source.project_id)continue;
-          const button=document.createElement('button');button.type='button';button.className='task-link-option';
+          const button=elt('button','task-link-option');button.type='button';
           button.innerHTML=taskTypeIcon(task.task_type)+esc(task.title)+customerStateChip(task);
           button.onclick=async()=>{if(busy)return;busy=true;button.disabled=true;try{await onChoose({task_id:task.id,project_id:task.project_id});el.querySelector('.mx')?.click();}catch(e){error.textContent=uiFailure(e);error.hidden=false;}finally{busy=false;button.disabled=false;}};
           list.append(button);
         }
         cursor=data.next_cursor;
-        if(cursor){const more=document.createElement('button');more.type='button';more.className='quiet';more.dataset.more='';more.textContent='More';more.onclick=()=>load(true);list.append(more);}
+        if(cursor){const more=elt('button','btn-line btn-sm','More');more.type='button';more.dataset.more='';more.onclick=()=>load(true);list.append(more);}
         if(!list.children.length)list.textContent='No matching tasks.';
       }catch(e){if(own===generation){error.textContent=uiFailure(e,{load:true});error.hidden=false;}}
     };

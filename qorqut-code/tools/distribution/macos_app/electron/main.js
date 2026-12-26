@@ -139,7 +139,7 @@ async function offerUpdate() {
   }
   step('Update available');
   const answer = await ask({
-    message: `This app contains Qorqbot ${bundled}. The installed version is ${installed}. Your records stay in place. Running agents are closed first and start again when you next message them. If agents run in terminals (Settings > Model/Provider), close their terminals first.`,
+    message: `This app contains Qorqbot ${bundled}. The installed version is ${installed}. Your records stay in place. Running agents are closed first and start again when you next message them. If agents run in terminals (Settings > Agents), close their terminals first.`,
     buttons: [{ id: 'later', label: 'Later' }, { id: 'update', label: 'Update Now', primary: true }],
   });
   publish({ choice: null });
@@ -361,7 +361,6 @@ ipcMain.handle('qorqbot:action', async (event, action) => {
     case 'show-log': return shell.openPath(engine.logFile);
     case 'reveal-folder': return shell.showItemInFolder(engine.isInstalled() ? engine.root : engine.installParent);
     case 'help': return showHelp();
-    case 'guide': return showGuide();
     default:
       if (typeof action === 'string' && action.startsWith('choice:') && pendingChoice) {
         const resolve = pendingChoice;

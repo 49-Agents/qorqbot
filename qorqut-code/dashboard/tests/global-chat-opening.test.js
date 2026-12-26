@@ -219,7 +219,7 @@ test('a retry after an unconfirmed send keeps its key and stays one bubble: the 
   c.setInputs([inputRow('waiting')]);
   attempts[0].reject(new Error('connection lost'));
   await first;
-  assert.equal(c.calls.banners.at(-1), "Couldn't confirm. Try again");
+  assert.equal(c.calls.banners.at(-1), "Couldn't confirm that your message arrived.");
   assert.equal(c.view.getDraft(), 'hello', 'the text is back, so the owner sends the same message again');
   const second = c.submit('hello');
   await later();

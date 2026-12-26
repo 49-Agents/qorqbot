@@ -20,8 +20,7 @@
 .agfocus-review-open .sg .sg-content-row[data-sg-field="from"] .sg-content-label,
 .agfocus-review-open .sg .sg-content-row[data-sg-field="cc"] .sg-content-label,
 .agfocus-review-open .sg .sg-content-row[data-sg-field="bcc"] .sg-content-label,
-.agfocus-review-open .sg .sg-platform-field > strong { flex:none; color:var(--fg-2); font-size:12px; font-weight:400; }
-.agfocus-review-open .sg .sg-recipient-name { font-weight:400; }
+.agfocus-review-open .sg .sg-platform-field > strong { flex:none; color:var(--fg-2); font-size:var(--text-xs); font-weight:400; }
 .agfocus-review-open .sg .sg-content-row[data-sg-field="subject"] { display:flex; flex-direction:column; gap:4px; margin:12px 0; }
 .agfocus-review-open .sg .sg-content-row[data-sg-field="subject"] .sg-content-value { display:block; width:100%; }
 .agfocus-review-open .sg .sg-email-body-label { margin:0 0 4px; }
@@ -44,7 +43,6 @@
 .agfocus-review-open .agfocus-surface-title{display:block;flex:1 1 auto;order:1;min-width:0;white-space:normal;overflow-wrap:anywhere;color:var(--fg);font-size:17px;font-weight:500;line-height:1.4}
 .agfocus-review-open .agfocus-surface-bar{align-items:flex-start;gap:12px;padding:6px 0 18px}
 .agfocus-review-open .agfocus-surface-title{padding-top:3px}
-.agfocus.agfocus-surface-open .agfocus-review-open .agfocus-close{order:2;margin-left:auto;flex:none;min-height:30px;height:30px;padding:0 10px;border:1px solid var(--line-2);border-radius:var(--r-full);background:none;color:var(--fg-2)}
 .agfocus-review-open .agfocus-surface-body{border:0;border-radius:0;background:none;overflow:hidden}
 .agfocus-review-open .agfocus-expansion-content{padding:0;overflow:hidden}
 .agfocus-review-open .sg-focus.sg-single .sg-rowhead{display:none}
@@ -52,7 +50,7 @@
 .agfocus-review-open .sg-focus.sg-single .sg-detail-body{padding:0 4px 16px 0}
 .agfocus-review-open .sg-focus.sg-single .sg-detail-footer{padding:12px 0 10px}
 .agfocus-review-open .sg .sg-choice-marker{display:none}
-.agfocus-review-open .sg .sg-choice-explanation{display:block;flex:1 1 0;min-width:0;max-height:none;color:var(--fg-2);font-size:12px;font-weight:400}
+.agfocus-review-open .sg .sg-choice-explanation{display:block;flex:1 1 0;min-width:0;max-height:none;color:var(--fg-2);font-size:var(--text-xs);font-weight:400}
 /* A long description wraps beside its label; the button and its circle line up with the first line. */
 .agfocus-review-open .sg .sg-question .sg-choice{align-items:flex-start}
 .agfocus-review-open .sg .sg-question .sg-choice::before{margin-top:2.5px}
@@ -61,18 +59,15 @@
 .agfocus-review-open .sg .sg-question-choices{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 .agfocus-review-open .sg .sg-question legend{font-weight:400}
 .agfocus-review-open .sg .sg-actions,.agfocus-review-open .rem-actions{justify-content:flex-end;gap:8px}
-.agfocus-review-open .sg .sg-actions button,.agfocus-review-open .rem-actions button,.agfocus-review-open .rem-snooze button{min-height:32px;height:32px;padding:0 14px;border:1px solid var(--line-2);border-radius:var(--r-full);font-size:12px;font-weight:500;background:none;color:var(--fg)}
-.agfocus-review-open .sg .sg-actions button:hover,.agfocus-review-open .rem-actions button:hover{background:var(--hover);border-color:var(--fg-3);transform:none}
+.agfocus-review-open .sg .sg-actions button,.agfocus-review-open .rem-actions button{min-height:32px;height:32px;padding:0 14px}
 .agfocus-review-open .sg .sg-actions .sg-approve{order:2}
-.agfocus-review-open .sg .sg-actions .sg-primary-action,.agfocus-review-open .rem-actions .primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent);font-weight:600}
-.agfocus-review-open .rem-actions .primary{order:2}
-.agfocus-review-open .rem-actions .danger,.agfocus-review-open .sg .sg-actions .danger{color:var(--danger);border-color:var(--danger)}
+.agfocus-review-open .rem-actions .btn-main{order:2}
+.agfocus-review-open .rem-actions .danger{color:var(--danger)}
 .agfocus-reminder-open .agfocus-surface-body:has(.rem-detail){flex:1}
 .agfocus-reminder-open .rem-detail{display:flex;flex-direction:column;flex:1;min-height:0;max-width:none}
 .agfocus-reminder-open .rem-text{display:none}
 .agfocus-reminder-open .rem-actions{flex:none;padding:12px 0 0;margin:0}
 .agfocus-reminder-open .rem-fields{grid-template-columns:88px minmax(0,1fr);gap:12px;margin:0}
-.agfocus-reminder-open .rem-snooze{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
 /* Selection persists independently of the unread dot. */
 .agfocus .focus-signoff-queue .focus-signoff-chip{border:1px solid transparent}
 .agfocus .focus-signoff-queue .focus-signoff-chip[aria-current="true"]{border-color:var(--fg);background:var(--hover);color:var(--fg)}
@@ -103,12 +98,11 @@
 .agfocus-review-open .sg .sg-detail-footer .sg-feedback,.agfocus-review-open .sg .sg-question .sg-question-notes{min-height:36px;padding:7px 10px;line-height:20px;resize:none}
 /* Every answer button of an ask is one size; only the primary one is filled. */
 .agfocus-review-open .sg .sg-asks .sg-actions button{min-height:44px;height:44px;padding:0 22px;font-size:14px}
-.agfocus-review-open .sg .sg-asks .sg-actions .sg-approve{background:var(--accent);color:var(--accent-fg);border-color:var(--accent);font-weight:600}
 .agfocus-review-open .sg-focus.sg-single .sg-urgent:has(.sg-asks) > h2{display:none}
 /* A report to read: the back button already says "To read", so no group label, and a lighter title. */
 .agfocus-review-open .sg-focus.sg-single section:has(.sg-read) > h2{display:none}
 .agfocus-review-open:has(.sg-read) .agfocus-surface-title{font-weight:400}
 .agfocus-review-open .sg-focus.sg-single .sg-detail:has(.sg-read) > .sg-detail-footer{box-sizing:border-box;width:100%;max-width:720px;margin-left:auto;margin-right:auto}
-.agfocus-review-open .sg .sg-asks .sg-attention-meta .sg-notice{margin:0 0 6px;color:var(--warn);font-size:12px}
+.agfocus-review-open .sg .sg-asks .sg-attention-meta .sg-notice{margin:0 0 6px;color:var(--warn);font-size:var(--text-xs)}
 /* Every queue symbol is full white, as bright as a request's open circle (an open Task's state). */
 .focus-signoff-chip .attention-signoff{color:var(--fg)}

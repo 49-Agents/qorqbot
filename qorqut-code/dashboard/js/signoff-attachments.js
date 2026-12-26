@@ -10,13 +10,6 @@
 const SG_ATTACH_MAX = 8, SG_ATTACH_ROWS = 50;
 const SG_ATTACH_KIND = {file: 'File', table: 'Table', task: 'Record'};
 
-function sgAttachNode(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text != null) node.textContent = text;
-  return node;
-}
-
 // The in-app references among a Signoff's rendered explanation/rationale links: [{href, kind, label, route}].
 function sgAttachmentRefs(root) {
   const refs = [], seen = new Set();
@@ -85,15 +78,15 @@ function sgAttachRebuild(target, source) {
   }
 }
 function sgAttachMarkdown(html) {
-  const article = sgAttachNode('div', 'sg-report sg-attachment-md');
+  const article = elt('div', 'sg-report sg-attachment-md');
   sgAttachRebuild(article, new DOMParser().parseFromString(String(html), 'text/html').body);
   return article;
 }
 const sgAttachCell = value => value == null ? '' : Array.isArray(value) ? value.map(sgAttachCell).join(', ') : typeof value === 'object' ? JSON.stringify(value) : String(value);
 function sgAttachTable(head, rows) {
-  const wrap = sgAttachNode('div', 'sg-attachment-table'), table = document.createElement('table');
+  const wrap = elt('div', 'sg-attachment-table'), table = document.createElement('table');
   wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', 'Table preview');
-  const tr = (cells, tag) => { const row = document.createElement('tr'); for (const cell of cells) { const c = sgAttachNode(tag, '', sgAttachCell(cell)); if (tag === 'th') c.scope = 'col'; row.append(c); } return row; };
+  const tr = (cells, tag) => { const row = document.createElement('tr'); for (const cell of cells) { const c = elt(tag, '', sgAttachCell(cell)); if (tag === 'th') c.scope = 'col'; row.append(c); } return row; };
   if (head) { const thead = document.createElement('thead'); thead.append(tr(head, 'th')); table.append(thead); }
   const tbody = document.createElement('tbody'); rows.forEach(cells => tbody.append(tr(cells, 'td'))); table.append(tbody);
   wrap.append(table);
@@ -106,7 +99,7 @@ async function sgAttachFileBody(ref, section) {
   section.setSubtitle(typeof meta.name === 'string' && meta.name !== ref.label ? meta.name : '');
   if (meta.preview_kind === 'html') {
     // The owner viewer handles sandboxing, embedded images, source and truncated files.
-    const frame = sgAttachNode('iframe', 'sg-attachment-html');
+    const frame = elt('iframe', 'sg-attachment-html');
     frame.title = ref.label; frame.referrerPolicy = 'no-referrer';
     frame.src = '/files/view' + ref.route.search;
     section.setTall();
@@ -114,15 +107,15 @@ async function sgAttachFileBody(ref, section) {
   }
   if (meta.preview_kind === 'image') {
     const src = safeImageSrc(ref.href);
-    if (!src) return [sgAttachNode('p', 'sg-notice', 'This file cannot be shown here.')];
-    const img = sgAttachNode('img', 'sg-attachment-image');
+    if (!src) return [elt('p', 'sg-notice', 'This file cannot be shown here.')];
+    const img = elt('img', 'sg-attachment-image');
     img.alt = ref.label; img.decoding = 'async'; img.referrerPolicy = 'no-referrer'; img.src = src;
-    img.onerror = () => img.replaceWith(sgAttachNode('p', 'sg-notice', 'This image could not be displayed.'));
+    img.onerror = () => img.replaceWith(elt('p', 'sg-notice', 'This image could not be displayed.'));
     return [img];
   }
   // A PDF shows in the browser's own viewer, from the route that serves only files whose header says PDF.
   if (meta.preview_kind === 'pdf' && typeof meta.urls?.pdf === 'string' && meta.urls.pdf.startsWith('/api/root/files/pdf?')) {
-    const frame = sgAttachNode('iframe', 'sg-attachment-pdf');
+    const frame = elt('iframe', 'sg-attachment-pdf');
     frame.dataset.nativePdf = '';
     frame.title = ref.label; frame.src = meta.urls.pdf;
     section.setTall?.();
@@ -130,18 +123,18 @@ async function sgAttachFileBody(ref, section) {
   }
   // A video plays from the route that serves only files whose own bytes say video, with seeking by byte ranges.
   if (meta.preview_kind === 'video' && typeof meta.urls?.video === 'string' && meta.urls.video.startsWith('/api/root/files/video?')) {
-    const video = sgAttachNode('video', 'sg-attachment-video');
+    const video = elt('video', 'sg-attachment-video');
     video.controls = true; video.preload = 'metadata'; video.playsInline = true; video.src = `${meta.urls.video}#t=0.001`; // The moment makes Safari on a phone show a picture before Play.
-    video.onerror = () => video.replaceWith(sgAttachNode('p', 'sg-notice', 'This video could not be played.'));
+    video.onerror = () => video.replaceWith(elt('p', 'sg-notice', 'This video could not be played.'));
     return [video];
   }
-  if (meta.binary) return [sgAttachNode('p', 'sg-notice', 'This file cannot be shown here.')];
+  if (meta.binary) return [elt('p', 'sg-notice', 'This file cannot be shown here.')];
   const payload = await sgAttachFile('content', ref.route.search), out = [];
-  if (payload.truncated) out.push(sgAttachNode('p', 'sg-notice', 'Only the first part of this file is shown.'));
+  if (payload.truncated) out.push(elt('p', 'sg-notice', 'Only the first part of this file is shown.'));
   if (payload.kind === 'markdown' && payload.html != null) out.push(sgAttachMarkdown(payload.html));
   else if (payload.kind === 'csv' && Array.isArray(payload.rows)) { const [head, ...rows] = payload.rows; out.push(sgAttachTable(head, rows)); }
-  else if (['markdown', 'text'].includes(payload.kind) && typeof payload.text === 'string') out.push(sgAttachNode('pre', 'sg-attachment-text', payload.text));
-  else return [sgAttachNode('p', 'sg-notice', 'This file cannot be shown here.')];
+  else if (['markdown', 'text'].includes(payload.kind) && typeof payload.text === 'string') out.push(elt('pre', 'sg-attachment-text', payload.text));
+  else return [elt('p', 'sg-notice', 'This file cannot be shown here.')];
   return out;
 }
 async function sgAttachTableBody(ref, section) {
@@ -153,7 +146,7 @@ async function sgAttachTableBody(ref, section) {
   const page = await sgAttachCall(scope, crm ? 'crm_entries_list' : 'tables_rows_list', {table_id: table.id || ref.route.tableId, limit: SG_ATTACH_ROWS,
     ...(crm ? {include_archived: false, include_removed: false} : {})});
   if (!Array.isArray(page.items)) throw new Error('invalid');
-  if (!page.items.length) return [sgAttachNode('p', 'sg-notice', 'This table has no rows.')];
+  if (!page.items.length) return [elt('p', 'sg-notice', 'This table has no rows.')];
   const value = (row, column) => row.cells && Object.hasOwn(row.cells, column.id) ? row.cells[column.id] : null;
   const stages = new Map((table.crm_config?.stages || []).map(stage => [stage.id, stage.name]));
   const head = crm ? ['Record', ...table.columns.map(c => c.name), 'Stage', 'Task state'] : table.columns.map(c => c.name);
@@ -162,8 +155,8 @@ async function sgAttachTableBody(ref, section) {
     : [row.record.title || row.record.name || row.record_ref?.id, ...table.columns.map(c => value(row, c)), stages.get(row.stage_id) || '', row.record.status]);
   const out = [sgAttachTable(head, rows)], total = Number.isInteger(table.row_count) ? table.row_count : null;
   if (page.next_cursor || (total != null && total > rows.length)) {
-    const more = sgAttachNode('p', 'sg-notice sg-attachment-more', total != null && total > rows.length ? `${total - rows.length} more rows — ` : 'More rows — ');
-    const open = sgAttachNode('button', 'sg-command', 'Open'); open.type = 'button'; open.onclick = () => section.open();
+    const more = elt('p', 'sg-notice sg-attachment-more', total != null && total > rows.length ? `${total - rows.length} more rows — ` : 'More rows — ');
+    const open = elt('button', 'btn-line btn-sm', 'Open'); open.type = 'button'; open.onclick = () => section.open();
     more.append(open); out.push(more);
   }
   return out;
@@ -174,14 +167,14 @@ async function sgAttachTaskBody(ref, section) {
   if (!task || String(task.id) !== String(ref.route.taskId)) throw Object.assign(new Error('missing'), {code: 'not_found'});
   section.record = {task, slug: scope.slug || null};
   section.setSubtitle(typeof task.title === 'string' && task.title !== ref.label ? task.title : '');
-  const fields = sgAttachNode('dl', 'sg-attachment-fields');
-  const field = (label, value) => { const text = sgAttachCell(value).trim(); if (!text) return; fields.append(sgAttachNode('dt', '', label), sgAttachNode('dd', '', text)); };
+  const fields = elt('dl', 'sg-attachment-fields');
+  const field = (label, value) => { const text = sgAttachCell(value).trim(); if (!text) return; fields.append(elt('dt', '', label), elt('dd', '', text)); };
   field('Title', task.title); field('Task type', task.task_type); field('Task state', task.status);
   const profile = task.customer_profile && typeof task.customer_profile === 'object' ? task.customer_profile : {};
   for (const [key, label] of [['company', 'Company'], ['contact_name', 'Contact name'], ['email', 'Email'], ['phone', 'Phone'], ['website', 'Website']]) field(label, profile[key]);
   const out = [fields];
   if (typeof task.overview === 'string' && task.overview.trim()) {
-    const overview = sgAttachNode('div', 'sg-report sg-attachment-overview');
+    const overview = elt('div', 'sg-report sg-attachment-overview');
     if (typeof chatViewMarkdown === 'function') overview.innerHTML = chatViewMarkdown(task.overview); else overview.textContent = task.overview;
     out.push(overview);
   }
@@ -216,11 +209,11 @@ function sgAttachFace(ref) {
 }
 
 function sgAttachPill(ref) {
-  const face = sgAttachFace(ref), pill = sgAttachNode('button', 'sg-attachment-pill');
+  const face = sgAttachFace(ref), pill = elt('button', 'sg-attachment-pill');
   pill.type = 'button'; pill.dataset.sgAttachment = ref.href; pill.dataset.kind = ref.kind;
   pill.setAttribute('aria-label', `Open ${face.kind}: ${ref.label}`); pill.setAttribute('aria-haspopup', 'dialog');
-  const icon = sgAttachNode('span', 'sg-attachment-pill-icon'); icon.setAttribute('aria-hidden', 'true'); icon.innerHTML = face.icon;
-  pill.append(icon, sgAttachNode('span', 'sg-attachment-pill-name', ref.label), sgAttachNode('span', 'sg-attachment-pill-kind', face.kind));
+  const icon = elt('span', 'sg-attachment-pill-icon'); icon.setAttribute('aria-hidden', 'true'); icon.innerHTML = face.icon;
+  pill.append(icon, elt('span', 'sg-attachment-pill-name', ref.label), elt('span', 'sg-attachment-pill-kind', face.kind));
   pill.title = ref.label;
   pill.onclick = event => { event.stopPropagation(); sgAttachShow(ref, pill, face.kind); };
   return pill;
@@ -230,19 +223,19 @@ function sgAttachPill(ref) {
 // is read now. A read that failed is read again on the next open; one that worked is kept.
 const SG_ATTACH_SHRINK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>';
 function sgAttachCover(ref, kind) {
-  const section = sgAttachNode('section', 'sg sg-attachment sg-attachment-full');
+  const section = elt('section', 'sg sg-attachment sg-attachment-full');
   section.dataset.sgAttachment = ref.href; section.dataset.kind = ref.kind; section.tabIndex = -1;
   section.setAttribute('role', 'dialog'); section.setAttribute('aria-label', `${kind}: ${ref.label}`);
-  const head = sgAttachNode('header', 'sg-attachment-head'), names = sgAttachNode('div', 'sg-attachment-names');
-  const subtitle = sgAttachNode('small', 'sg-attachment-sub');
-  names.append(sgAttachNode('strong', 'sg-attachment-title', ref.label), sgAttachNode('span', 'sg-attachment-kind', kind), subtitle);
-  const open = sgAttachNode('button', 'sg-command sg-attachment-open', 'Open'); open.type = 'button';
+  const head = elt('header', 'sg-attachment-head'), names = elt('div', 'sg-attachment-names');
+  const subtitle = elt('small', 'sg-attachment-sub');
+  names.append(elt('strong', 'sg-attachment-title', ref.label), elt('span', 'sg-attachment-kind', kind), subtitle);
+  const open = elt('button', 'btn-line btn-sm sg-attachment-open', 'Open'); open.type = 'button';
   open.setAttribute('aria-label', `Open ${ref.label} in its own viewer`);
-  const min = sgAttachNode('button', 'sg-attachment-min'); min.type = 'button'; min.innerHTML = SG_ATTACH_SHRINK;
+  const min = elt('button', 'sg-attachment-min'); min.type = 'button'; min.innerHTML = SG_ATTACH_SHRINK;
   min.setAttribute('aria-label', 'Minimize'); min.title = 'Minimize';
   head.append(names, open, min);
-  const body = sgAttachNode('div', 'sg-attachment-body');
-  body.append(sgAttachNode('p', 'sg-notice', 'Loading…'));
+  const body = elt('div', 'sg-attachment-body');
+  body.append(elt('p', 'sg-notice', 'Loading…'));
   section.append(head, body);
   const control = {setSubtitle: text => { subtitle.textContent = text ? `· ${text}` : ''; }, setTall: () => body.classList.add('sg-attachment-body-framed'),
     open: () => sgAttachOpen(ref, control), record: null, section, min, failed: false};
@@ -250,7 +243,7 @@ function sgAttachCover(ref, kind) {
   const reader = ref.kind === 'file' ? sgAttachFileBody : ref.kind === 'table' ? sgAttachTableBody : sgAttachTaskBody;
   const what = ref.kind === 'file' ? 'file' : ref.kind === 'table' ? 'table' : 'record';
   Promise.resolve().then(() => reader(ref, control)).then(nodes => body.replaceChildren(...nodes),
-    error => { control.failed = true; body.replaceChildren(sgAttachNode('p', 'sg-notice sg-attachment-error', sgAttachFailure(error, what))); });
+    error => { control.failed = true; body.replaceChildren(elt('p', 'sg-notice sg-attachment-error', sgAttachFailure(error, what))); });
   return control;
 }
 
@@ -291,9 +284,9 @@ function sgAttachmentsMount(host, source) {
   host.replaceChildren();
   host.hidden = !refs.length;
   if (!refs.length) return;
-  const row = sgAttachNode('div', 'sg-attachment-pills');
+  const row = elt('div', 'sg-attachment-pills');
   row.append(...refs.map(sgAttachPill));
-  host.append(sgAttachNode('h3', 'sg-attachments-heading', 'Attachments'), row);
+  host.append(elt('h3', 'sg-attachments-heading', 'Attachments'), row);
 }
 function sgAttachmentsClear(host) { if (host) { host._sgAttachKey = ''; host.replaceChildren(); host.hidden = true; } }
 

@@ -44,7 +44,7 @@ test('only an update note is shown, and left-click on it runs its handler',async
   const box={children:[],appendChild(n){this.children.push(n)}},calls=[];
   const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:()=>0,clearTimeout(){},Date,Promise};
   vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));const s=source('core.js');vm.runInContext(s.slice(s.indexOf('const NOTE_MAX'),s.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;',ctx);
-  ctx.notify({text:'due',reminder:true,onClick:()=>calls.push('open'),onDismiss:()=>calls.push('write')});ctx.notify({text:'reply',replyAgentId:'a',onClick:()=>calls.push('reply')});
+  ctx.notify({text:'due',reminder:true,onClick:()=>calls.push('open'),onDismiss:()=>calls.push('write')});ctx.notify({text:'reply',onClick:()=>calls.push('reply')});
   assert.equal(box.children.length,0,'reminder and reply notes are dropped: only update cards are shown');
   ctx.notify({update:true,text:'New version',onClick:()=>calls.push('open')});assert.equal(box.children[0].listeners.contextmenu,undefined);box.children[0].listeners.click();await tick();assert.deepEqual(calls,['open']);
 });
@@ -104,7 +104,7 @@ test('a due reminder note offers In 1 hour, Tomorrow and Done wired to snooze an
     loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>`k${writes.length}`,coreData:x=>x,Date,Intl,Map,Set,JSON,Promise,
     setTimeout:()=>0,clearTimeout(){},notify:n=>notes.push(n),
     post:async(url,args)=>{if(url.endsWith('schedules_list')){ctx.listCalls.push({...args});}if(url.endsWith('schedules_list'))return {schedules:[sched(reminder,{due:true})]};writes.push({url,args:{...args}});return {schedule:sched(reminder)};}};
-  vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(source('san-juan-time.js')+source('relative-time.js')+source('reminders.js'),ctx);
+  vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(source('san-juan-time.js')+source('relative-time.js')+source('task-snooze.js')+source('reminders.js'),ctx);
   await tick();await tick();await tick();
   assert.equal(notes.length,1);assert.equal(notes[0].text,'Text Fares.');assert.equal(notes[0].sub,'Reminder · due now');
   assert.deepEqual(Array.from(notes[0].actions,a=>a.label),['In 1 hour','Tomorrow','Done']);

@@ -2,14 +2,14 @@
 // flow can be tested without a browser; mount supplies the same behavior in the composer.
 const chatConversationMenu = (() => {
   const ROWS = [
-    {title: 'Compact conversation', detail: 'Files a handoff, then continues fresh'},
-    {title: 'Clear conversation', detail: 'Starts over; nothing is carried over'},
+    {title: 'Shorten conversation', detail: label => `${label} writes a summary and carries on from it. Use it when a long chat gets slow.`},
+    {title: 'Start over', detail: label => `${label} forgets this chat.`},
   ];
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 
   function availability(session, ownRequest = false, terminal = false) {
     const disabled = session?.compaction != null || ownRequest;
-    return {hidden: terminal, disabled, title: disabled ? 'A compaction is under way' : 'Conversation'};
+    return {hidden: terminal, disabled, title: disabled ? 'This conversation is being shortened' : 'Conversation options'};
   }
 
   function transition(state, event) {
@@ -31,12 +31,12 @@ const chatConversationMenu = (() => {
     return {state};
   }
 
-  const STACK_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="15" height="13" rx="2"/><rect x="6" y="8" width="15" height="13" rx="2"/></svg>';
+  const MORE_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
 
   function mount({label, compact, clear, onError = () => {}, input = null, doc = globalThis.document}) {
     const el = doc.createElement('div');
     el.className = 'gchat-convo-wrap';
-    el.innerHTML = `<button type="button" class="gchat-convo quiet" aria-label="Conversation" title="Conversation" aria-haspopup="menu" aria-expanded="false">${STACK_ICON}</button><div class="gchat-convo-menu" role="menu" aria-label="Conversation actions" hidden></div>`;
+    el.innerHTML = `<button type="button" class="gchat-convo quiet" aria-label="Conversation options" title="Conversation options" aria-haspopup="menu" aria-expanded="false">${MORE_ICON}</button><div class="gchat-convo-menu" role="menu" aria-label="Conversation options" hidden></div>`;
     const button = el.querySelector('.gchat-convo'), menu = el.querySelector('.gchat-convo-menu');
     let state = {open: false, mode: 'items', active: 0, origin: 'button'};
     let session = null, ownRequest = false, confirmationResolve = null, disposed = false;
@@ -55,11 +55,11 @@ const chatConversationMenu = (() => {
       menu.hidden = !state.open;
       if (!state.open) return;
       if (state.mode === 'confirm') {
-        menu.innerHTML = `<p class="gchat-convo-confirm">Clear ${escapeText(label)}’s conversation? Nothing from it is carried over.</p><div class="gchat-convo-actions"><button type="button" class="quiet" role="menuitem" data-convo-action="cancel">Cancel</button><button type="button" class="primary" role="menuitem" data-convo-action="clear">Clear</button></div>`;
+        menu.innerHTML = `<p class="gchat-convo-confirm">Start over? ${escapeText(label)} forgets this chat.</p><div class="gchat-convo-actions"><button type="button" class="quiet" role="menuitem" data-convo-action="cancel">Cancel</button><button type="button" class="primary" role="menuitem" data-convo-action="clear">Start over</button></div>`;
         for (const action of menu.querySelectorAll('[data-convo-action]')) action.disabled = ownRequest;
         return;
       }
-      menu.innerHTML = ROWS.map((row, index) => `<button type="button" class="gchat-convo-item" role="menuitem" data-convo-index="${index}"><span>${row.title}</span><small>${row.detail}</small></button>`).join('');
+      menu.innerHTML = ROWS.map((row, index) => `<button type="button" class="gchat-convo-item" role="menuitem" data-convo-index="${index}"><span>${row.title}</span><small>${escapeText(row.detail(label))}</small></button>`).join('');
       for (const item of menu.querySelectorAll('[role="menuitem"]')) item.disabled = ownRequest;
     }
     function focusActive() { menu.querySelectorAll('[role="menuitem"]')[state.active]?.focus(); }

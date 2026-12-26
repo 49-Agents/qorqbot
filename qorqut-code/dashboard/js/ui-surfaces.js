@@ -44,6 +44,7 @@
     _tipHide();
   };
   const enter = event => {
+    if (event.type === 'focusin' && !event.target.matches?.(':focus-visible')) return;
     const el=event.target.closest?.('[title]');
     if (!el || el === titled || !el.getAttribute('title')) return;
     restore(); titled=el; el._appTitle=el.getAttribute('title'); el.setAttribute('title','');
@@ -55,7 +56,7 @@
     }
     let custom=el;
     while(custom && !custom._tipBound && !custom.hasAttribute?.('data-tip')) custom=custom.parentElement;
-    if (!custom) { tip(el,()=>esc(el._appTitle)); el._tipShow(); }
+    if (!custom) { tip(el,()=>esc(el._appTitle).replaceAll('\n','<br>')); el._tipShow(); }
     else if (custom===el && el._tipShow) el._tipShow();
   };
   document.addEventListener('pointerover',enter);

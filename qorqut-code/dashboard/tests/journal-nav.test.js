@@ -28,7 +28,7 @@ const NOTES = [
 
 const north = {slug: 'north', id: '11111111-1111-4111-8111-111111111111'};
 const south = {slug: 'south', id: '22222222-2222-4222-8222-222222222222'};
-async function fixture(t, {rows = NOTES, selected = null, scope = '/root', focus = false} = {}) {
+async function fixture(t, {rows = NOTES, selected = null, scope = '/root', focus = false, saveMs = 60000} = {}) {
   const page = await browser.newPage({viewport: {width: 1200, height: 800}});
   t.after(() => page.close());
   const errors = [];
@@ -104,7 +104,7 @@ async function fixture(t, {rows = NOTES, selected = null, scope = '/root', focus
       target.unshift(made);
       return structuredClone(made);
     };
-    const notices = [], toast = text => { notices.push(text); }, onChange = () => {}, modal = () => {};
+    const notices = [], onChange = () => {}, modal = () => {};
     const ctxMenu = (x, y, items) => { window.menu = items; };
     const T_DAY=86400000, SJ_ZONE='UTC', tToday=()=>Date.parse('2026-11-20');
     const sjToday=()=> '2026-11-20', sjDate=s=>s.slice(0,10);
@@ -117,7 +117,12 @@ async function fixture(t, {rows = NOTES, selected = null, scope = '/root', focus
       window.mount = journalMount(document.querySelector('#host'), {scope});
     };
   `});
-  for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  for (const file of ['js/feedback.js', 'js/writing.js', 'js/status-ball.js', 'js/lines-editor.js']) await page.addScriptTag({path: path.join(dashboard, file)});
+  await page.evaluate(() => { window.say = (text, options = {}) => { notices.push(text); window.said = {text, ...options}; }; });
+  // The pause before a save by itself is long here, so a test sees only the saves it asks for.
+  const notes = fs.readFileSync(path.join(dashboard, 'js/notes.js'), 'utf8');
+  assert.ok(notes.includes('NT_SAVE_MS = 1000'));
+  await page.addScriptTag({content: notes.replace('NT_SAVE_MS = 1000', `NT_SAVE_MS = ${saveMs}`)});
   if (focus) await page.addScriptTag({path: path.join(dashboard, 'js/focus-journal.js')});
   await page.evaluate(([sel, scope]) => openJournal(sel, scope), [selected, scope]);
   await page.waitForSelector('#ntdoc');
@@ -349,6 +354,67 @@ test('a failed create leaves the previous Journal page writable', browserOnly, a
   assert.deepEqual(result.writes, ['/root/notes', '/root/notes/plan']);
 });
 
+const stored = page => page.evaluate(() => rows.find(row => row.id === 'plan').content);
+
+test('typing is saved by itself, and a word shows only while it is not', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan', saveMs: 600});
+  const word = page.locator('#ntsavestate');
+  assert.equal(await word.innerText(), '');
+  await page.locator('#ntdoc').fill('Typed and left alone');
+  assert.equal(await word.innerText(), 'Saving…');
+  await page.waitForFunction(() => !mount.dirty());
+  assert.equal(await stored(page), 'Typed and left alone');
+  assert.equal(await word.innerText(), '');
+  assert.equal(await page.evaluate(() => posts.length), 1);
+});
+
+test('hiding the page or leaving the Journal saves at once', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  await page.locator('#ntdoc').fill('Before the page is hidden');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden;
+  });
+  await page.waitForFunction(() => !mount.dirty());
+  assert.equal(await stored(page), 'Before the page is hidden');
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<input id="elsewhere">'));
+  await page.locator('#ntdoc').click();
+  await page.locator('#ntdoc').fill('Before the focus leaves');
+  await page.evaluate(() => document.querySelector('#elsewhere').focus());
+  await page.waitForFunction(() => !mount.dirty());
+  assert.equal(await stored(page), 'Before the focus leaves');
+});
+
+test('closing the page asks only while something is unsaved', browserOnly, async t => {
+  const page = await fixture(t, {selected: 'plan'});
+  const asks = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', {cancelable: true})));
+  assert.equal(await asks(), false);
+  await page.locator('#ntdoc').fill('Half a thought');
+  assert.equal(await asks(), true);
+  await page.waitForFunction(() => !mount.dirty());   // and the save had begun with the question
+  assert.equal(await stored(page), 'Half a thought');
+  assert.equal(await asks(), false);
+});
+
+for (const keep of [true, false]) {
+  test(`a page changed somewhere else is not overwritten; the owner keeps ${keep ? 'their text' : 'the other version'}`, browserOnly, async t => {
+    const page = await fixture(t, {selected: 'plan'});
+    await page.evaluate(() => {
+      Object.assign(rows.find(row => row.id === 'plan'), {content: 'From elsewhere', revision: 2, content_hash: 'h2'});
+    });
+    await page.locator('#ntdoc').fill('Mine');
+    assert.equal(await page.evaluate(() => ntSaveNow()), false);
+    assert.equal(await stored(page), 'From elsewhere');
+    assert.equal(await page.locator('#ntsavestate').innerText(), 'Not saved');
+    await page.getByRole('button', {name: keep ? 'Keep my text' : 'Use the other version'}).click();
+    await page.waitForFunction(() => ntEditState && !mount.dirty());
+    assert.equal(await stored(page), keep ? 'Mine' : 'From elsewhere');
+    assert.equal(await page.locator('#ntdoc').innerText(), keep ? 'Mine' : 'From elsewhere');
+    assert.equal(await page.locator('#nterror').isVisible(), false);
+  });
+}
+
 const waiting = page => page.waitForFunction(() => gate.started);
 const resume = page => page.evaluate(() => { gate.resolve(); return pending; });
 async function slowCreate(page, url = '/root/notes') {
@@ -526,9 +592,11 @@ const projectWrite = (project, id, revision, fields) => ({
 
 async function changeRow(page, action, {id = 'plan', title = 'Renamed', wait} = {}) {
   await page.evaluate(({action, id, title, wait}) => {
-    const start = () => {
+    const start = async () => {
       if (action !== 'rename') return ntTogglePin(ntById(id));
       ntStartRename(id);
+      // The text has lost the focus to the row's field, as for an owner who types a name: that is not leaving the Journal.
+      await new Promise(resolve => setTimeout(resolve, 20));
       document.querySelector('.ntrttl-in').value = title;
       return ntFinishRename(true);
     };
@@ -1298,12 +1366,12 @@ test('Journal response to a rejected pin leaves a newer pending toggle alone', b
   await saveFromPage(page, north, {...morning, revision: 2, content_hash: 'north-morning-2'}, 'After unpin');
 });
 
-test('Journal response to a rejected pin on the open page keeps the existing wording', browserOnly, async t => {
+test('Journal response to a rejected pin on the open page names it and leaves the saved text alone', browserOnly, async t => {
   const page = await openPlan(t);
   await changeRow(page, 'pin', {wait: 'write'});
   await rejectPin(page);
-  assert.deepEqual(await page.evaluate(() => [ntById('plan').pinned, notices, ntEditState.error]),
-    [false, ["Couldn't save. Try again"], "Couldn't save. Try again"]);
+  assert.deepEqual(await page.evaluate(() => [ntById('plan').pinned, notices, !!ntEditState.error]),
+    [false, ['Couldn’t pin The plan. Try again.'], false]);
 });
 
 // Invoke the action offered by the row menu. Each held write has its own reply.

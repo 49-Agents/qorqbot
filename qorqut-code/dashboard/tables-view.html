@@ -7,11 +7,11 @@
 <link rel="stylesheet" href="/css/tables-view.css">
 </head>
 <body>
-<main class="tv" aria-live="polite">
-  <header class="tv-head"><h1 id="tv-title">Table</h1><p id="tv-note" class="tv-note"></p></header>
+<main class="tv">
+  <header class="tv-head"><h1 id="tv-title">Table</h1><p id="tv-note" class="tv-note"></p><a id="tv-open" class="tv-open" hidden>Open in Qorqbot</a></header>
   <p id="tv-status" class="tv-status" role="status">Loading…</p>
-  <div class="tv-wrap" id="tv-wrap" hidden><table class="tv-grid"><thead></thead><tbody></tbody></table></div>
-  <footer class="tv-foot" id="tv-foot" hidden><span id="tv-count"></span><button type="button" id="tv-more" hidden>Load more</button></footer>
+  <div class="tv-wrap" id="tv-wrap" tabindex="0" role="region" aria-labelledby="tv-title" hidden><table class="tv-grid"><thead></thead><tbody></tbody></table></div>
+  <footer class="tv-foot" id="tv-foot" hidden><span id="tv-count" role="status"></span><button type="button" id="tv-more" hidden>Load more</button></footer>
 </main>
 <script src="/js/safe-links.js"></script>
 <script src="/js/tables-view.js"></script>

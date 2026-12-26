@@ -1,6 +1,7 @@
 // Context graph: Ordubashy's right-pane view of the Global Context base, read-only. "Everything" is a map of every record and link
 // (js/context-map.js). "Main" is a chart of the most linked records, each under the bigger one it is linked to, on the Explorer's
-// board (js/explorer-chart.js). In both, a click drops down what is known about a record: its text and the records linked to it.
+// board (js/explorer-chart.js). In both, a click drops down what is known about a record: its text, the records linked to it and,
+// when asked, its sources and history.
 //
 // The whole graph comes from one owner read, context_overview: every record as {id, name, type, degree}, most linked
 // first, and every link as {id, from, to, name}. A record's text is read with context_object when it is opened.
@@ -19,6 +20,7 @@ const CBRAIN_LISTED = new Set(['agent', 'note', 'document', 'table', 'directory'
 const CBRAIN_SHOWN = 20, CBRAIN_FOUND = 40, CBRAIN_OPEN = 12;
 const CBRAIN_KEY = 'qorqut.context.chart';
 const CBRAIN_REFRESH_MS = 60000;
+const CBRAIN_SCOPE = {kind: 'root'};   // the published Context the readers of js/context-published.js are asked for
 const cbrainKind = type => (CBRAIN_KINDS.find(([, , types]) => types.includes(type)) || CBRAIN_KINDS.find(([key]) => key === 'other'))[0];
 const cbrainFirst = (attributes, key) => Array.isArray(attributes?.[key]) && attributes[key].length ? String(attributes[key][0]) : '';
 const cbrainPlain = text => String(text || '').replace(/^#+\s*/gm, '').replace(/[*_`>]/g, '').replace(/\s+/g, ' ').trim();
@@ -177,7 +179,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
   const row = (record, said) => `<button type="button" class="agexplorer-row" data-record="${esc(record.id)}"><span class="agexplorer-words"><span class="agexplorer-text">${esc(record.name)}</span>${said ? `<span class="agexplorer-said"><small>${esc(said)}</small></span>` : ''}</span></button>`;
   function fill() {
     const record = store.records.get(open), groups = rowsOf(record), scroll = list.querySelector('.agexplorer-rows')?.scrollTop || 0;
-    const focus = list.contains(document.activeElement) ? document.activeElement : null, again = focus?.dataset.fold ? `[data-fold="${focus.dataset.fold}"]` : focus && focus.dataset.more !== undefined ? '[data-more]' : '';
+    const focus = list.contains(document.activeElement) ? document.activeElement : null, again = focus?.dataset.fold ? `[data-fold="${focus.dataset.fold}"]` : focus && focus.dataset.more !== undefined ? '[data-more]' : focus && focus.dataset.facts !== undefined ? '[data-facts]' : '';
     const words = record.text ? cbrainExcerpt(record.text) : null, from = store.records.get(back[back.length - 1]);
     // A long list starts as its headings; what agents did is always folded.
     const folded = key => !(folds.get(key) ?? (record.count <= CBRAIN_OPEN && key !== 'agent'));
@@ -187,7 +189,9 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
           : record.text === undefined ? '<p class="cbrain-text">Loading…</p>' : record.text === null ? '<p class="cbrain-text">The description could not be read.</p>' : ''}
         ${CBRAIN_KINDS.filter(([key]) => groups.get(key).length).map(([key, label]) => `<button type="button" class="agexplorer-fold" data-fold="${key}" aria-expanded="${!folded(key)}">${agentFilesIcon('chevron')}<span>${label}</span><small>${groups.get(key).length}</small></button>
           ${folded(key) ? '' : groups.get(key).map(({record: other, says}) => row(other, says.join(', '))).join('')}`).join('')}
-        ${record.links.size ? '' : '<p class="agfiles-status">Not linked to anything.</p>'}</div>`;
+        ${record.links.size ? '' : '<p class="agfiles-status">Not linked to anything.</p>'}
+        <button type="button" class="agexplorer-fold" data-facts aria-expanded="${!!facts}">${agentFilesIcon('chevron')}<span>Sources and history</span></button><div class="cbrain-facts"></div></div>`;
+    paintFacts();
     list.querySelector('.agexplorer-rows').scrollTop = scroll;
     if (again) list.querySelector(again)?.focus({preventScroll: true});
     placeList();
@@ -199,7 +203,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
     // What was clicked in the list or the search goes away with this, and the map holds no focus, so the list takes it: Escape
     // still closes it.
     const inside = view === 'all' || list.contains(document.activeElement) || found.contains(document.activeElement) || document.activeElement === input;
-    open = id; lost = false; back = trail; folds = new Map(); more = false;
+    open = id; lost = false; back = trail; folds = new Map(); more = false; facts = null;
     at = view === 'all' || nodes.has(id) ? id : nodes.has(under) ? under : [...record.links.keys()].find(other => nodes.has(other)) || null;
     found.hidden = true; list.hidden = false; list.replaceChildren();
     board.pick(at); fill();
@@ -213,23 +217,103 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
   function close(focus = false) {
     if (!open) return;
     if (focus && at && view === 'main') part(`[data-node="${CSS.escape(at)}"]`)?.focus({preventScroll: true});
-    open = at = null; back = []; list.hidden = true; board.pick(null);
+    open = at = facts = null; back = []; list.hidden = true; board.pick(null);
+  }
+  // ---- where a record came from: its sources and history, read when that part of the list is opened and drawn with the parts of
+  // the Context pages (js/context-published.js). A source shows its text in the same place.
+  let facts = null;   // the open part: {history, source}
+  function openFacts() {
+    const ref = `node:${open}`;
+    facts = {source: null, history: pubCollection({limit: PUB_LIMITS.history, items: data => data.history.items, pageOf: data => data.history.page, keyOf: entry => entry.event_id,
+      read: cursor => pubRead(CBRAIN_SCOPE, 'context_object', {ref, history_limit: PUB_LIMITS.history, ...(cursor ? {history_cursor: cursor} : {})}, reads.signal)})};
+    void readFacts();
+  }
+  async function readFacts(restart = false) {
+    const part = facts, here = () => live() && facts === part;
+    if (restart) part.history.restart();
+    if (!part.history.pages) paintFacts();
+    await part.history.load(here);
+    if (here()) paintFacts();
+  }
+  async function readSource(source) {
+    const part = facts, here = () => live() && facts === part && part.source === source;
+    part.source = source; source.state = 'reading'; paintFacts();
+    try {
+      const data = await pubRead(CBRAIN_SCOPE, 'context_object', {ref: source.ref, history_limit: 1, text_limit: PUB_LIMITS.text,
+        ...(source.next ? {text_cursor: source.next} : {})}, reads.signal);
+      if (!here()) return;
+      if (data.status !== 'ready' || data.object.kind !== 'source') throw new Error('Not a readable source.');
+      Object.assign(source, {state: 'ready', title: data.object.title, when: data.object.created_at, withdrawn: data.object.withdrawn,
+        text: source.text + (data.content?.text || ''), next: data.content?.next_cursor || null});
+    } catch (_) {
+      if (!here()) return;
+      // Read again from the start: the text may have been published anew in between.
+      Object.assign(source, {state: 'failed', text: '', next: null});
+    }
+    paintFacts();
+  }
+  function paintFacts() {
+    const box = list.querySelector('.cbrain-facts');
+    if (!box) return;
+    if (!facts) { box.replaceChildren(); placeList(); return; }
+    const {history, source} = facts;
+    if (source) {
+      const top = box.querySelector('.pub-source-text')?.scrollTop || 0;
+      box.innerHTML = `<div class="cbrain-source-head"><button type="button" class="btn-line btn-sm" data-facts-back>Back</button><strong>${esc(source.title || 'Source')}</strong>${source.when ? `<small>${esc(pubWhen(source.when))}</small>` : ''}</div>
+        ${source.withdrawn ? '<p class="cbrain-text">This source was removed. What it supported keeps its history.</p>' : ''}
+        ${source.text ? `<pre class="pub-source-text" tabindex="0" aria-label="Source text">${esc(source.text)}</pre>` : source.state === 'ready' ? '<p class="cbrain-text">No text is available for this source.</p>' : ''}
+        ${source.state === 'ready' && source.next ? `<button type="button" class="btn-line btn-sm" data-facts-more>${PUB_COPY.loadMore}</button>` : ''}`;
+      if (source.state !== 'ready') box.append(source.state === 'failed' ? stateBlock('failed', 'Could not read this source.', {run: () => readSource(source)}) : stateBlock('loading', 'Reading the source…'));
+      const text = box.querySelector('.pub-source-text');
+      if (text) text.scrollTop = top;
+      box.querySelector('[data-facts-back]').onclick = () => { facts.source = null; paintFacts(); };
+      box.querySelector('[data-facts-more]')?.addEventListener('click', () => readSource(source));
+    } else if (history.status !== 'ready') {
+      box.replaceChildren(history.error || history.status !== 'idle' ? stateBlock('failed', 'Could not read the sources and history.', {run: () => readFacts(true)})
+        : stateBlock('loading', 'Reading sources and history…'));
+    } else {
+      box.innerHTML = pubEvidenceHtml(history.first.support) + pubHistoryHtml(history, 'item');
+      pubWireRefs(box, {go() {}, open: ref => {
+        if (ref.startsWith('source:')) void readSource({ref, text: '', next: null});
+        else go(ref.slice('node:'.length), {under: at, trail: [...back, open]});
+      }});
+      box.querySelectorAll('.pub-history-more, .pub-history-again').forEach(button => button.onclick = () => { button.disabled = true; void readFacts(); });
+      box.querySelectorAll('.pub-history-restart').forEach(button => button.onclick = () => readFacts(true));
+    }
+    placeList();
   }
   function go(id, options) {
     show(id, options);
     if (at) board.reveal(at, !options);
   }
 
-  // ---- search, over every record
+  // ---- search, over every record. When no name holds the words, the server looks in the records' text.
+  let textTimer = 0, textRead = null;
+  const SEARCH_WORDS = {reading: 'No name matches. Searching the text…', failed: 'No name matches, and the text could not be searched.', done: 'No record matches.'};
+  const foundRows = records => records.map(record => row(record, `${cbrainTypeLabel(record.type)}, ${cbrainLinks(record.count)}`)).join('');
+  function searchText(query) {
+    textTimer = setTimeout(async () => {
+      const read = textRead = new AbortController(), here = () => live() && textRead === read && !found.hidden;
+      let state = 'done', hits = [];
+      try {
+        const data = await pubRead(CBRAIN_SCOPE, 'context_find', {query, kind: 'node', limit: 8}, read.signal);
+        if (data.status === 'ready') hits = data.items.map(item => store.records.get(item.id)).filter(Boolean); else state = 'failed';
+      } catch (_) { state = 'failed'; }
+      if (here()) found.innerHTML = `<p class="agfiles-status">${hits.length ? 'No name matches. Found in the text:' : SEARCH_WORDS[state]}</p>` + foundRows(hits);
+    }, 300);
+  }
   function search() {
     const needle = input.value.trim().toLocaleLowerCase();
+    clearTimeout(textTimer); textRead?.abort(); textRead = null;
     found.hidden = !needle || !store;
     if (found.hidden) return;
     close();
     const score = name => name === needle ? 0 : name.startsWith(needle) ? 1 : name.split(/\s+/).some(word => word.startsWith(needle)) ? 2 : name.includes(needle) ? 3 : 9;
     const hits = [...store.records.values()].map(record => [score(record.name.toLocaleLowerCase()), record]).filter(([rank]) => rank < 9).sort((a, b) => a[0] - b[0] || b[1].count - a[1].count);
-    found.innerHTML = hits.slice(0, CBRAIN_FOUND).map(([, record]) => row(record, `${cbrainTypeLabel(record.type)}, ${cbrainLinks(record.count)}`)).join('')
-      + (hits.length > CBRAIN_FOUND ? `<p class="agfiles-status">${hits.length - CBRAIN_FOUND} more. Type more to narrow it down.</p>` : '') || '<p class="agfiles-status">No record matches.</p>';
+    const deeper = !hits.length && needle.length >= 3;
+    found.innerHTML = foundRows(hits.slice(0, CBRAIN_FOUND).map(([, record]) => record))
+      + (hits.length > CBRAIN_FOUND ? `<p class="agfiles-status">${hits.length - CBRAIN_FOUND} more. Type more to narrow it down.</p>` : '') || `<p class="agfiles-status">${SEARCH_WORDS[deeper ? 'reading' : 'done']}</p>`;
+    if (deeper) searchText(input.value.trim());
     found.scrollTop = 0;
   }
   input.addEventListener('input', search);
@@ -246,6 +330,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
     else if (data.retry !== undefined) load();
     else if (data.fold) { folds.set(data.fold, button.getAttribute('aria-expanded') !== 'true'); fill(); }
     else if (data.more !== undefined) { more = !more; fill(); }
+    else if (data.facts !== undefined) { if (facts) { facts = null; paintFacts(); } else openFacts(); button.setAttribute('aria-expanded', String(!!facts)); }
     else if (data.back !== undefined) go(back[back.length - 1], {under: at, trail: back.slice(0, -1)});
     else if (data.record) { if (found.contains(button)) go(data.record); else go(data.record, {under: at, trail: [...back, open]}); }
   });
@@ -286,6 +371,6 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} 
   // A copy without the record asked for may be older than the record, so the graph is read again before saying so.
   if (cbrainCache && (!wanted || cbrainCache.records.has(wanted))) use(cbrainCache); else load();
   const timer = setInterval(() => { if (live() && store && !document.hidden && Date.now() - cbrainCache.at >= CBRAIN_REFRESH_MS) refresh().then(use, () => {}); }, 5000);
-  return () => { dead = true; clearInterval(timer); reads.abort(); observer.disconnect(); charts.all.dispose(); host.replaceChildren(); };
+  return () => { dead = true; clearInterval(timer); clearTimeout(textTimer); textRead?.abort(); reads.abort(); observer.disconnect(); charts.all.dispose(); host.replaceChildren(); };
 }
 if (typeof module !== 'undefined') module.exports = {cbrainStore, cbrainChart, cbrainExcerpt, cbrainKind};

@@ -10,25 +10,16 @@
   --wash: rgba(0,0,0,.022);
   --fg: #17171a;
   --fg-2: #5d5d63;
-  --fg-3: rgba(93,93,99,.72);
+  --fg-3: #69696e;
   --accent: #1b1b1d;
   --accent-fg: #fafafa;
+  --fill-hover: #3a3a3e;
   --nav-selected: rgba(0,0,0,.07);
   --ok: #2e8553;
   --warn: #9b6a17;
   --danger: #c03636;
   --shadow-float: 0 4px 8px rgba(0,0,0,.05), 0 24px 64px -16px rgba(0,0,0,.18);
 }
-
-/* Filled buttons turn white on hover in the dark design; in light that hides the label. */
-:root[data-theme="light"] button:hover, :root[data-theme="light"] button.primary:hover,
-:root[data-theme="light"] .btn:hover, :root[data-theme="light"] button.ghost:hover, :root[data-theme="light"] .ghost:hover {
-  background: #3a3a3e; color: var(--accent-fg); }
-:root[data-theme="light"] button.quiet:hover, :root[data-theme="light"] .btn.quiet:hover {
-  background: var(--hover); color: var(--fg); border-color: var(--fg-3); }
-:root[data-theme="light"] .ttab:hover { background: var(--hover); color: var(--fg); }
-:root[data-theme="light"] .st-choice button:hover { background: var(--hover); color: var(--fg); }
-:root[data-theme="light"] button.cx-link:hover { background: none; color: var(--fg); }
 
 /* Selected tab fill (hard-coded for dark in tasks.css, agent-workspace.css). */
 :root[data-theme="light"] .tind,
@@ -45,26 +36,23 @@
 :root[data-theme="light"] svg.qorqbot-agent { filter: drop-shadow(0 0 .6px rgba(0,0,0,.55)) drop-shadow(0 0 .6px rgba(0,0,0,.35)); }
 
 /* Settings and connectors */
-:root[data-theme="light"] .st-choice button[aria-checked="true"] { box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-:root[data-theme="light"] .envadd:hover { border-color: rgba(0,0,0,.25); }
-:root[data-theme="light"] .cmenu { border-color: var(--line-2); }
 
 /* Floating surfaces drawn dark on purpose (the walkthrough card hard-codes its dark fills): keep them dark in light
    mode by giving them the dark tokens back, so their text and buttons stay legible. */
 :root[data-theme="light"] .onboarding-card {
   --bg: #090909; --surface: #0e0e0e; --elevated: #111111;
   --line: rgba(255,255,255,.06); --line-2: rgba(255,255,255,.09); --hover: rgba(255,255,255,.04); --wash: rgba(255,255,255,.025);
-  --fg: #f7f7f7; --fg-2: #8a8a8a; --fg-3: rgba(138,138,138,.6);
-  --accent: #f5f0e8; --accent-fg: #090909; --ok: #6BAA82; --warn: #C9A064; --danger: #D55A5A;
+  --fg: #f7f7f7; --fg-2: #8a8a8a; --fg-3: #808080;
+  --accent: #f5f0e8; --accent-fg: #090909; --fill-hover: #fff; --ok: #6BAA82; --warn: #C9A064; --danger: #D55A5A;
   color: var(--fg);
 }
-:root[data-theme="light"] .onboarding-card button:hover { background: #fff; color: var(--accent-fg); }
-:root[data-theme="light"] .onboarding-card .ghost:hover { color: var(--fg); background: rgba(255,255,255,.04); }
 
 /* Focus strip chips, the Journal heatmap and Journal rows (hard-coded dark fills). */
 :root[data-theme="light"] .agent-workspace-app .agfocus .attention-chip { background: rgba(0,0,0,.05); color: var(--fg-2); }
 :root[data-theme="light"] .jrheat { background: var(--wash); }
-:root[data-theme="light"] .ntrow:hover { background: rgba(0,0,0,.035); }
-:root[data-theme="light"] .agfocus .focus-queue-list .focus-queue-row:hover { background: rgba(0,0,0,.035); }
+@media (hover:hover) { :root[data-theme="light"] .ntrow:hover { background: rgba(0,0,0,.035); } }
+@media (hover:hover) { :root[data-theme="light"] .agfocus .focus-queue-list .focus-queue-row:hover { background: rgba(0,0,0,.035); } }
 :root[data-theme="light"] .ntrow.on { background: rgba(0,0,0,.06); }
 :root[data-theme="light"] .focus-queue-dot { background: var(--fg); box-shadow: none; }
+/* The browser's own parts of a field (the calendar icon of a date) follow the theme. */
+:root[data-theme="light"] .tasks { color-scheme: light; }

@@ -15,7 +15,7 @@ function setup({embedded=false}={}) {
   parent:{taskCreateProjectOpen(...args){calls.push(['parent',...args]);return 'forwarded';}},
   window:{focusExpansion:{async open(spec){session=fake;cleanup=spec.mount(host,session);return session;}}},
   esc:v=>String(v),taskTypeFields:()=>'',taskTypeMount:()=>({values:()=>({task_type:'task'}),dispose(){disposed++;}}),
-  toast:m=>alerts.push(m),uiFailure:e=>e.message,newRequestId:()=> 'key-1',tGen:0,clearEtagCache:()=>{},refreshTasks:()=>refreshes++,
+  say:m=>alerts.push(m),uiFailure:e=>e.message,newRequestId:()=> 'key-1',tGen:0,clearEtagCache:()=>{},refreshTasks:()=>refreshes++,
   workCall:async(project,op,payload)=>{calls.push([project,op,payload]);if(op==='assignees_list')return {assignees:[{id:'owner',is_owner:true}]};if(lost){lost=false;throw Error('lost');}return {task:{id:'created'}};}};
  vm.createContext(ctx);vm.runInContext(source.slice(start,source.indexOf('// The owner drawer',end)),ctx);
  return {ctx,calls,alerts,title,error,submit,panel,form,cancel,keep,discard,message,origin,get session(){return session;},get refreshes(){return refreshes;},get disposed(){return disposed;},lose(){lost=true;}};
@@ -69,3 +69,11 @@ for(const failure of [{malformed:true},{httpStatus:408,code:'validation_error'},
   await h.form.onsubmit({preventDefault(){}});assert.equal(created,0);assert.equal(h.refreshes,0);assert.equal(h.submit.textContent,'Retry');
   await h.form.onsubmit({preventDefault(){}});assert.equal(created,1);assert.deepEqual(calls[0],calls[1]);assert.equal(calls[0].options.idempotency_key,'key-1');
  });
+test('a create that waits for approval closes without a second request',async()=>{
+ const h=setup(),sent=[];let created=0;
+ h.ctx.workCall=async(project,op,args)=>{if(op==='assignees_list')return {assignees:[]};sent.push(args);throw Object.assign(Error('Waiting for approval.'),{code:'signoff_required'});};
+ const session=await h.ctx.taskCreateProjectOpen({project_id:'p1',project_slug:'project'},()=>created++);
+ h.title.value='Draft';await h.form.onsubmit({preventDefault(){}});
+ assert.equal(sent.length,1);assert.equal(created,0);assert.equal(h.disposed,1);assert.match(h.alerts.at(-1),/Waiting for approval/);
+ assert.equal(await session.close(),true);
+});

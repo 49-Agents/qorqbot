@@ -12,7 +12,6 @@ const agentRuntime = (() => {
   // What the server says while an open session is not yet ready to take a message (the whole opening phase).
   const STARTING_REASONS = new Set(['binding_not_ready', 'capture_not_ready', 'registering']);
   const ACTIVITY_MAX = 160;
-  const SUMMARY_MAX = 600;
   const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const clip = (value, max) => { const text = String(value ?? '').replace(/\s+/g, ' ').trim(); return text.length > max ? text.slice(0, max - 1) + '…' : text; };
 
@@ -62,7 +61,7 @@ const agentRuntime = (() => {
     if (session.state !== 'live') return {key: 'offline', line: session.can_send ? `${label} isn’t running. Sending a message starts it.` : `${label} isn’t available right now.`};
     if (session.reason === 'capture_disabled' && session.compaction == null) return {key: 'disabled', line: ''};
     if (session.reason === 'binding_not_ready' || session.reason === 'capture_not_ready' || managed.phase === 'starting' || (session.can_send && !viewing)) return {key: 'starting', line: `Starting ${label}…`};
-    if (session.compaction != null) return {key: 'compacting', line: `Compacting ${label}’s conversation…`};
+    if (session.compaction != null) return {key: 'compacting', line: `Shortening ${label}’s conversation…`};
     if (working(session, managed)) return {key: 'working', line: ''};
     // An account problem has its own notice above the line (createBar), with the buttons that fix it.
     if (managed.turnError && !managed.accountProblem) return {key: 'error', line: `${label} couldn’t answer: ${managed.turnError}`};
@@ -108,8 +107,8 @@ const agentRuntime = (() => {
     managed_command: 'This command isn’t available when Qorqbot runs the agent.',
     driver_unavailable: 'Couldn’t start. Check in Settings that Claude Code or Codex is connected, then send again.',
     // The server's other refusals when a message opens a closed session (native_chat/chat.py `_OPEN_REFUSALS`).
-    cli_unavailable: 'This agent’s client (Claude Code or Codex) isn’t installed yet. Download it under Settings > Model/Provider, then send again.',
-    cli_not_signed_in: 'This agent’s client (Claude Code or Codex) isn’t signed in yet. Sign in under Settings > Model/Provider, then send again.',
+    cli_unavailable: 'This agent’s client (Claude Code or Codex) isn’t installed yet. Download it under Settings > Agents, then send again.',
+    cli_not_signed_in: 'This agent’s client (Claude Code or Codex) isn’t signed in yet. Sign in under Settings > Agents, then send again.',
     resume_failed: 'Couldn’t continue the earlier conversation, so nothing was started.',
     resume_unavailable: 'The earlier conversation can’t be continued because its file is missing.',
     open_timeout: 'Still starting. Try again in a moment.',
@@ -152,7 +151,7 @@ const agentRuntime = (() => {
       <p class="mchat-card-title">${escapeHtml(label)} has a question</p>
       <div class="mchat-card-body">${body}</div>
       <p class="mchat-card-error" role="alert" hidden></p>
-      <div class="mchat-card-actions"><button type="button" data-answer="submit">Send answer</button></div>
+      <div class="mchat-card-actions"><button type="button" class="btn-main btn-sm" data-answer="submit">Send answer</button></div>
     </section>`;
   }
   // The `decision` for a question card: {answers: {<question text>: <answer>}} with an answer for every question, as the server
@@ -178,10 +177,10 @@ const agentRuntime = (() => {
   function createBar({label, send, binding, onChange, onError, now = Date.now, doc = globalThis.document, stopHere = true, clients = null, clientsOptions = {}, useOther = null}) {
     const el = doc.createElement('div');
     el.className = 'mchat'; el.hidden = true;
-    el.innerHTML = `<div class="mchat-notice" role="alert" hidden><span class="mchat-notice-text"></span><button type="button" class="mchat-notice-action"></button></div>
+    el.innerHTML = `<div class="mchat-notice" role="alert" hidden><span class="mchat-notice-text"></span><button type="button" class="btn-main btn-sm mchat-notice-action"></button></div>
       <div class="mchat-notice mchat-account" role="alert" hidden></div>
       <div class="mchat-cards" role="group" aria-label="Waiting for you"></div>
-      <div class="mchat-activity" role="status" aria-live="polite" hidden><span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="mchat-activity-text"></span><button type="button" class="quiet mchat-stop" hidden>Stop</button></div>`;
+      <div class="mchat-activity" role="status" aria-live="polite" hidden><span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="mchat-activity-text"></span><button type="button" class="btn-line btn-sm mchat-stop" hidden>Stop</button></div>`;
     const notice = el.querySelector('.mchat-notice'), noticeText = el.querySelector('.mchat-notice-text'), noticeAction = el.querySelector('.mchat-notice-action');
     let choose = null;
     const accountBox = el.querySelector('.mchat-account');
@@ -215,7 +214,7 @@ const agentRuntime = (() => {
         acct.shape = shape;
         accountBox.dataset.state = info.key;
         // While a sign-in waits, the notice's buttons (Cancel) belong to the sign-in step, at its bottom right.
-        const buttons = info.actions.map(a => `<button type="button" class="${a.kind === 'quiet' ? 'quiet' : ''}" data-account-action="${escapeHtml(a.id)}" data-provider="${escapeHtml(provider)}"${a.disabled ? ' disabled aria-busy="true"' : ''} aria-label="${escapeHtml(a.busy ? a.label : a.aria)}">${escapeHtml(a.label)}</button>`).join('');
+        const buttons = info.actions.map(a => `<button type="button" class="${a.kind === 'quiet' ? 'btn-line' : 'btn-main'} btn-sm" data-account-action="${escapeHtml(a.id)}" data-provider="${escapeHtml(provider)}"${a.disabled ? ' disabled aria-busy="true"' : ''} aria-label="${escapeHtml(a.busy ? a.label : a.aria)}">${escapeHtml(a.label)}</button>`).join('');
         acct.buttons = buttons;
         accountBox.innerHTML = `<span class="mchat-notice-text">${escapeHtml(info.text)}${info.small ? `<small>${escapeHtml(info.small)}</small>` : ''}${info.error ? `<small class="mchat-notice-error" role="alert">${escapeHtml(info.error)}</small>` : ''}</span>
           <div class="mchat-notice-actions">${info.signin ? '' : buttons}</div>

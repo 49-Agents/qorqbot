@@ -6,6 +6,9 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
   let error, tbody, empty, metaEpoch = 0, stageUndo = null, editingCell = null;
   const view = {query: '', order: '', descending: false, archived: false, removed: false};
   const draft = () => drafts.get(draftKey);
+  // What the grid shows: the server searches and sorts every entry, for the pages and for Export CSV alike.
+  const filter = () => ({include_archived: view.archived, include_removed: view.removed, ...(view.query ? {query: view.query} : {}),
+    ...(view.order ? {order_by: view.order, descending: view.descending} : {})});
   const readonly = () => !!current.archived;
   const stages = () => current.crm_config?.stages || [];
   const activeStages = () => stages().filter(stage => !stage.archived);
@@ -56,7 +59,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
   async function changeStage(entry, next) {
     const previous = entry.stage_id ?? null;
     const restoreFocus = host.contains(document.activeElement) && document.activeElement.classList.contains('crm-stage-cycle');
-    entry._stageSaving = true; saving = true; error.hidden = true; syncDraft(); paint();
+    saving = true; error.hidden = true; syncDraft(); paint();
     try {
       const args = {table_id: current.id, entry_id: entry.id, expected_revision: current.revision, changes: {stage_id: next.id}};
       const result = await crmCall(project, 'crm_entries_update', {...args, idempotency_key: newRequestId()});
@@ -78,7 +81,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       fail(failure, message);
       if (crmConflict(failure)) { await reloadTable(); if (alive && !unavailable) { await load(); fail(failure, message); } }
     } finally {
-      entry._stageSaving = false; saving = false;
+      saving = false;
       if (alive && !unavailable) { paint(); if (restoreFocus) stageButton(entry.id)?.focus(); }
     }
   }
@@ -89,7 +92,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       clearStageUndo('Undo is no longer available because this record changed.'); return;
     }
     const restoreFocus = host.contains(document.activeElement) && document.activeElement.hasAttribute('data-crm-undo');
-    entry._stageSaving = true; saving = true; error.hidden = true; syncDraft(); paint();
+    saving = true; error.hidden = true; syncDraft(); paint();
     try {
       // Confirm the Table revision before using this Undo token. An agent may have changed the same stage since it was shown.
       const fresh = (await crmCall(project, 'tables_get', {table_id: current.id})).table;
@@ -114,19 +117,15 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       fail(failure, message);
       if (crmConflict(failure)) { await reloadTable(); if (alive && !unavailable) { await load(); fail(failure, message); } }
     } finally {
-      entry._stageSaving = false; saving = false;
+      saving = false;
       if (alive && !unavailable) { paint(); if (restoreFocus) stageButton(token.entryId)?.focus(); }
     }
   }
-  const edit = (entry, patch) => {
+  const edit = (entry, column, value, same) => {
     if (!draft()) drafts.set(draftKey, {crm: true, table: current, baseRevision: current.revision, edits: new Map(), attempts: new Map()});
     const record = draft().edits.get(entry.id) || {cells: new Map()};
-    if (patch.stage !== undefined) { if (patch.stage === (entry.stage_id ?? '')) delete record.stage; else record.stage = patch.stage; }
-    if (patch.cell) {
-      const [column, value, same] = patch.cell;
-      if (same) record.cells.delete(column.id); else record.cells.set(column.id, value);
-    }
-    if (!record.cells.size && record.stage === undefined) draft().edits.delete(entry.id); else draft().edits.set(entry.id, record);
+    if (same) record.cells.delete(column.id); else record.cells.set(column.id, value);
+    if (!record.cells.size) draft().edits.delete(entry.id); else draft().edits.set(entry.id, record);
     if (!draft().edits.size) drafts.delete(draftKey);
     syncDraft();
   };
@@ -151,10 +150,9 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       const active = view.order === column.id, sort = sortable(column);
       return `<th scope="col" class="${column.type === 'number' ? 'crm-numeric' : ''}"${active ? ` aria-sort="${view.descending ? 'descending' : 'ascending'}"` : ''}>${sort ? `<button type="button" class="crm-sort" data-crm-sort="${esc(column.id)}" aria-label="Sort by ${esc(column.name)}">${esc(column.name)}</button>` : esc(column.name)}</th>`;
     }).join('')}<th scope="col" class="crm-actions"><span class="crm-sr">Actions</span></th></tr>`;
-    $q('[data-crm-stage-filter]')?.remove();
   }
   function localCell(entry, column) {
-    const td = crmNode('td', column.type === 'number' ? 'crm-numeric' : ''); td.dataset.column = column.id;
+    const td = elt('td', column.type === 'number' ? 'crm-numeric' : ''); td.dataset.column = column.id;
     const record = draft()?.edits.get(entry.id);
     const changed = record?.cells.has(column.id);
     const original = originalLocal(entry, column);
@@ -175,48 +173,52 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       td.append(button); return td;
     }
     if (column.type === 'boolean') {
-      const box = crmNode('input'); box.type = 'checkbox'; box.setAttribute('aria-label', label);
+      const box = elt('input'); box.type = 'checkbox'; box.setAttribute('aria-label', label);
       const value = changed ? record.cells.get(column.id) : original;
       box.checked = value === true; box.indeterminate = value == null; box.disabled = readonly() || saving || !!entry.removed;
-      box.onchange = () => { edit(entry, {cell: [column, box.checked, box.checked === original]}); td.classList.toggle('data-modified', draft()?.edits.get(entry.id)?.cells.has(column.id) || false); };
+      box.onchange = () => { edit(entry, column, box.checked, box.checked === original); td.classList.toggle('data-modified', draft()?.edits.get(entry.id)?.cells.has(column.id) || false); };
       td.append(box); return td;
     }
-    const input = crmNode(column.type === 'text' || column.type === 'json' ? 'textarea' : 'input', 'data-cell-input');
+    const input = elt(column.type === 'text' || column.type === 'json' ? 'textarea' : 'input', 'data-cell-input');
     if (input.tagName === 'INPUT') { input.type = column.type; if (column.type === 'number') input.step = 'any'; }
+    else input.rows = 1;
+    // An open text cell is as tall as its text, up to a point where it scrolls.
+    const grow = () => { if (input.tagName === 'TEXTAREA') { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 320)}px`; } };
     input.setAttribute('aria-label', label); input.dataset.cellInput = column.id;
     const shown = column.type === 'json' && original != null ? JSON.stringify(original) : dataValue(original);
     input.value = changed ? record.cells.get(column.id) : shown;
     input.disabled = readonly() || saving || !!entry.removed;
     input.oninput = () => {
-      input.setCustomValidity('');
+      grow(); input.setCustomValidity('');
       try { dataParseCell(input.value, column, input); } catch (failure) { input.setCustomValidity(failure.message); }
-      edit(entry, {cell: [column, input.value, input.value === shown && !input.validity.badInput]});
+      edit(entry, column, input.value, input.value === shown && !input.validity.badInput);
       td.classList.toggle('data-modified', draft()?.edits.get(entry.id)?.cells.has(column.id) || false);
     };
-    td.append(input); return td;
+    // It is measured once it stands in the table.
+    td.append(input); queueMicrotask(grow); return td;
   }
   function row(entry) {
-    const tr = crmNode('tr'); tr.dataset.entryId = entry.id;
+    const tr = elt('tr'); tr.dataset.entryId = entry.id;
     if (entry.unavailable) {
       // An unavailable record shows nothing but its membership position: no cached title, cells, stage or scope.
       tr.classList.add('crm-unavailable');
-      const td = crmNode('td', 'crm-unavailable-cell', 'This record is unavailable.'); td.colSpan = columns().length + 1 + (stages().length ? 1 : 0);
-      const actions = crmNode('td', 'crm-actions');
+      const td = elt('td', 'crm-unavailable-cell', 'This record is unavailable.'); td.colSpan = columns().length + 1 + (stages().length ? 1 : 0);
+      const actions = elt('td', 'crm-actions');
       actions.append(...(entry.removed ? [] : [removeButton(entry, 'this unavailable entry')]));
       tr.append(td, actions); return tr;
     }
     const record = entry.record || {};
     const ref = crmRecordRef(entry);
-    const name = crmNode('td', 'crm-record-cell');
+    const name = elt('td', 'crm-record-cell');
     const open = crmButton(`Open record ${record.title || ''}`, 'data-cell crm-open', record.title || 'Untitled');
     open.onclick = () => openRecord(entry);
-    const marker = crmNode('span', 'crm-record-marker');
+    const marker = elt('span', 'crm-record-marker');
     marker.innerHTML = taskShowsState(record) ? tDotHtml(record.status || 'open') : taskTypeIcon(record.task_type);
-    const identity = crmNode('div', 'crm-record-identity'); identity.append(marker, open); name.append(identity);
+    const identity = elt('div', 'crm-record-identity'); identity.append(marker, open); name.append(identity);
     tr.append(name);
     tr.classList.toggle('crm-removed', !!entry.removed);
     if (stages().length) {
-      const td = crmNode('td', 'crm-stage');
+      const td = elt('td', 'crm-stage');
       const button = crmButton(`Stage for ${record.title || 'entry'}: ${stageLabel(entry)}`, 'data-cell crm-stage-cycle', stageLabel(entry));
       button.disabled = readonly() || saving || dirty() || !!editingCell || !!entry.removed;
       button.setAttribute('aria-haspopup', 'listbox');
@@ -224,15 +226,15 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     }
     for (const column of columns()) {
       if (column.record_field) {
-        const td = crmNode('td', `crm-shared${column.type === 'number' ? ' crm-numeric' : ''}`); td.dataset.column = column.id;
+        const td = elt('td', `crm-shared${column.type === 'number' ? ' crm-numeric' : ''}`); td.dataset.column = column.id;
         const button = crmButton(`${column.name}: ${crmValue(entry.cells?.[column.id])}. Open record to edit`, 'data-cell', crmValue(entry.cells?.[column.id]).slice(0, 300) || '-');
         button.title = 'Shared field. Opens the record to edit.'; button.onclick = () => openRecord(entry);
         td.append(button); tr.append(td);
       } else tr.append(localCell(entry, column));
     }
-    const actions = crmNode('td', 'crm-actions');
+    const actions = elt('td', 'crm-actions');
     if (entry.removed) {
-      const restore = crmButton(`Restore ${record.title || 'entry'} to CRM`, 'quiet', 'Restore'); restore.dataset.crmRestore = '';
+      const restore = crmButton(`Restore ${record.title || 'entry'} to CRM`, '', 'Restore'); restore.dataset.crmRestore = '';
       restore.onclick = () => runStructural(() => crmCall(project, 'crm_entries_add', {table_id: current.id, expected_revision: current.revision, record: ref, idempotency_key: newRequestId()}));
       actions.append(restore);
     } else {
@@ -248,10 +250,10 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     return tr;
   }
   function removeButton(entry, label) {
-    const button = crmButton(`Remove ${label} from CRM`, 'quiet', ''); button.innerHTML = SVG_X; button.dataset.crmRemove = '';
+    const button = crmButton(`Remove ${label} from CRM`, '', ''); button.innerHTML = SVG_X; button.dataset.crmRemove = '';
     button.title = 'Removes the membership only. The record and its history are unchanged.';
     button.onclick = async () => {
-      if (!await taskConfirm({title: 'Remove from this CRM?', message: 'This removes the entry from this table only. The record, its history and its other tables are unchanged.', confirmLabel: 'Remove from CRM'})) return;
+      if (!await crmConfirmRemove()) return;
       await runStructural(() => crmCall(project, 'crm_entries_remove', {table_id: current.id, entry_id: entry.id, expected_revision: current.revision, idempotency_key: newRequestId()}));
     };
     return button;
@@ -292,9 +294,9 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     // Nothing of the old Table (columns, stages, title) survives as the active reference.
     current = {id: current.id, columns: [], crm_config: null, archived: true, unavailable: true};
     host.replaceChildren();
-    const box = crmNode('div', 'crm-unavailable-state');
-    const text = crmNode('p', 'muted', 'This table is unavailable.'); text.setAttribute('role', 'status');
-    const again = crmButton('Check access again', 'quiet', 'Check again');
+    const box = elt('div', 'crm-unavailable-state');
+    const text = elt('p', 'muted', 'This table is unavailable.'); text.setAttribute('role', 'status');
+    const again = crmButton('Check access again', 'btn-line btn-sm', 'Check again');
     again.onclick = () => retry(again, text);
     box.append(text, again); host.append(box);
     try { onUnavailable?.(); } catch (_) { /* the host keeps its own state */ }
@@ -327,7 +329,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     empty.hidden = entries.length > 0 || loading; empty.textContent = text;
     const count = $q('[data-crm-count]');
     count.hidden = !Number.isFinite(current.row_count);
-    if (!count.hidden) count.textContent = `${current.row_count} records`;
+    if (!count.hidden) count.textContent = `${current.row_count} ${current.row_count === 1 ? 'record' : 'records'}`;
     $q('[data-crm-more]').hidden = !cursor;
     syncDraft();
   }
@@ -337,8 +339,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     const own = ++generation; loading = true;
     const stale = () => !alive || own !== generation || unavailable || !isActive();
     try {
-      const args = after => ({table_id: current.id, limit: CRM_PAGE, include_archived: view.archived, include_removed: view.removed,
-        ...(view.query ? {query: view.query} : {}), ...(view.order ? {order_by: view.order, descending: view.descending} : {}), ...(after ? {cursor: after} : {})});
+      const args = after => ({table_id: current.id, limit: CRM_PAGE, ...filter(), ...(after ? {cursor: after} : {})});
       let after = append ? cursor : null, items = [], data;
       for (;;) {
         data = await crmCall(project, 'crm_entries_list', args(after));
@@ -382,16 +383,14 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     let revision = pending.baseRevision, failed = false;
     try {
       for (const [entryId, record] of [...pending.edits]) {
-        const changes = {};
-        if (record.cells.size) changes.cells = Object.fromEntries([...record.cells].map(([id, value]) => [id, dataParseCell(typeof value === 'boolean' ? value : value, current.columns.find(column => column.id === id))]));
-        if (record.stage !== undefined) changes.stage_id = record.stage === '' ? null : record.stage;
+        const changes = {cells: Object.fromEntries([...record.cells].map(([id, value]) => [id, dataParseCell(value, current.columns.find(column => column.id === id))]))};
         const args = {table_id: current.id, entry_id: entryId, expected_revision: revision, changes};
         const binding = JSON.stringify(args), previous = pending.attempts.get(entryId);
         const attempt = previous?.binding === binding ? previous : {binding, key: newRequestId()};
         pending.attempts.set(entryId, attempt);
         const result = await crmCall(project, 'crm_entries_update', {...args, idempotency_key: attempt.key});
         revision = result.table.revision; pending.baseRevision = revision; pending.edits.delete(entryId); pending.attempts.delete(entryId);
-        const shown = changes.cells && entries.find(entry => entry.id === entryId);
+        const shown = entries.find(entry => entry.id === entryId);
         if (shown) shown.local_cells = {...(shown.local_cells || shown.cells), ...changes.cells};     // seen also when a later edit fails
         adopt(result.table);
       }
@@ -402,7 +401,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
       if (accessLost(failure) || sourceGone(failure)) { saving = false; return invalidate(); }
       if (crmConflict(failure)) {
         fail(failure, 'Changed since you opened it. Your edits are kept. Reload the latest table to continue.');
-        const reload = crmButton('Reload latest table', 'quiet', 'Reload latest'); reload.onclick = async () => { await reloadTable(); if (draft()) draft().baseRevision = current.revision; error.hidden = true; await load(); };
+        const reload = crmButton('Reload latest table', 'btn-line btn-sm', 'Reload latest'); reload.onclick = async () => { await reloadTable(); if (draft()) draft().baseRevision = current.revision; error.hidden = true; await load(); };
         error.append(' ', reload);
       } else fail(failure);
     } finally { saving = false; }
@@ -415,6 +414,7 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     host.innerHTML = `<header class="crm-header"><div class="crm-heading"><h2 class="crm-title">${esc(current.title || '')}</h2><span class="crm-record-count" data-crm-count></span></div>
       ${current.description ? `<details class="crm-description"><summary>About this CRM</summary><p>${esc(current.description)}</p></details>` : ''}
       <div class="crm-tools">${searchField({placeholder: "Search records", className: "crm-search-label", attrs: {"data-crm-query": true}})}
+      <button type="button" class="btn-line btn-sm" data-crm-export>Export CSV</button>
       <details class="crm-options"><summary aria-label="CRM view options" title="View options">⋯</summary><div class="crm-options-body">
         <label><input type="checkbox" data-crm-archived>Show archived records</label>
         <label><input type="checkbox" data-crm-removed>Show removed entries</label>
@@ -423,13 +423,14 @@ function crmTableMount(host, {project, table, onTable, onOpenRecord, draftKey, d
     <p class="data-error" data-crm-error role="alert" hidden></p>
     <div class="data-grid-wrap crm-grid-wrap"><table class="data-grid crm-grid"><thead></thead><tbody></tbody></table></div>
     <p class="data-empty muted" data-crm-empty role="status" hidden></p>
-    <footer class="data-footer"><span data-crm-status role="status" aria-live="polite"></span><button type="button" class="btn crm-undo" data-crm-undo hidden>Undo</button><button type="button" class="btn" data-crm-more hidden>Load more</button>
-      <div class="crm-draft-actions" data-crm-draft hidden><button type="button" class="btn" data-crm-discard>Discard</button><button type="button" class="btn primary" data-crm-save>Save</button></div></footer>`;
+    <footer class="data-footer"><span data-crm-status role="status" aria-live="polite"></span><button type="button" class="btn-sm crm-undo" data-crm-undo hidden>Undo</button><button type="button" class="btn-line btn-sm" data-crm-more hidden>Load more</button>
+      <div class="crm-draft-actions" data-crm-draft hidden><button type="button" class="btn-sm" data-crm-discard>Discard</button><button type="button" class="btn-main btn-sm" data-crm-save>Save</button></div></footer>`;
     error = $q('[data-crm-error]'); tbody = host.querySelector('tbody'); empty = $q('[data-crm-empty]');
     $q('[data-crm-query]').oninput = event => { view.query = event.target.value.trim(); clearTimeout(timer); timer = setTimeout(() => { if (alive) load(); }, 300); };
     $q('[data-crm-archived]').onchange = event => { view.archived = event.target.checked; load(); };
     $q('[data-crm-removed]').onchange = event => { view.removed = event.target.checked; load(); };
     $q('[data-crm-more]').onclick = () => load(true);
+    $q('[data-crm-export]').onclick = event => { void dataExportCsv(project, current, event.currentTarget, filter()); };
     $q('[data-crm-save]').onclick = save;
     $q('[data-crm-discard]').onclick = discard;
     host.querySelectorAll('[data-crm-leading]').forEach(box => { box.onchange = () => {

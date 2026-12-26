@@ -184,7 +184,7 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
   await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', `<div id="xc-refs" hidden>
     <div class="gchat-takeover"><div class="gchat-takeover-head">
       <span class="gchat-takeover-title" data-ref="title">Thread</span>
-      <button class="gchat-thread-details" data-ref="details">Open details</button></div></div></div>`));
+      <button class="btn-line btn-sm gchat-thread-details" data-ref="details">Open details</button></div></div></div>`));
   const styles = shell
     ? ['app.css', 'css/global.css', 'css/agent-workspace.css', 'css/chat-view.css', 'css/global-chat.css', 'css/expert-agents.css']
     : ['app.css', 'css/chat-view.css', 'css/global-chat.css', 'css/expert-agents.css'];
@@ -333,7 +333,7 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
       throw new Error('Unexpected write: ' + url);
     };
   }, screen);
-  const scripts = ['safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat', 'chat-model-picker'];
+  const scripts = ['feedback', 'safe-links', 'chat-view', 'slash-commands', 'agent-runtime', 'global-chat', 'chat-model-picker'];
   // The screen's work folder reuses the Explorer's tree/reader divider (`agentSplitMount`).
   if (screen) scripts.push('agent-files', 'agent-explorer', 'expert-agents');
   scripts.push('expert-chat');
@@ -530,8 +530,10 @@ test('the chat’s head keeps the thread head’s own sizes', {skip: !available}
     });
     for (const [label, pair] of Object.entries(pairs)) {
       assert.equal(pair.ours.size, pair.reference.size, `${label}: font size`);
-      assert.equal(pair.ours.weight, pair.reference.weight, `${label}: font weight`);
     }
+    assert.equal(pairs['the session’s name'].ours.weight, pairs['the session’s name'].reference.weight, 'the session’s name: font weight');
+    // "Open details" is an outlined button and as bold as every button; the class is a plain word beside the name.
+    assert.equal(pairs['its class'].ours.weight, '400', 'its class: font weight');
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -596,7 +598,7 @@ test('the unsent draft is kept per session, a sent message shows at once, and th
     await page.locator('.xchat .gchat-pending', {hasText: 'Sending…'}).waitFor();
     assert.match(await page.locator('.xchat .gchat-pending').textContent(), /Draft the page/);
     assert.equal(await box.inputValue(), '');
-    assert.equal(await page.evaluate(() => xcReadDraft('s1')), '');
+    assert.equal(await page.evaluate(() => xcDraft().read('s1')), '');
     await page.waitForFunction(() => typeof window.release === 'function');
     await page.evaluate(() => window.release());
     await page.waitForFunction(() => !document.querySelector('.xchat .gchat-pending')

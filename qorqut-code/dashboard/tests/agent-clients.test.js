@@ -692,7 +692,7 @@ test('the screen is also dismissed only once: a second press does not resolve ag
 
 // ---- where the component is mounted (the real lines of settings.js and main.js, run with stand-ins)
 
-test('Settings mounts the rows into the Model/Provider section and tells the search filter when they paint', () => {
+test('Settings mounts the rows into the Agents section and tells the search filter when they paint', () => {
   const settings = read('js/settings.js');
   const start = settings.indexOf('function paintAgentClients(pane)');
   const body = settings.slice(start, settings.indexOf('\n}\n', start) + 3);
@@ -891,7 +891,7 @@ test('Switch account sends switch for that product, and the row waits with its o
   const ui = liveRows(view(signedIn(), signedIn()));
   const button = ui.el('codex').querySelector('[data-ac-action="switch"]');
   assert.equal(button.getAttribute('aria-label'), 'Switch the Codex account');
-  assert.ok(button.className.includes('quiet'));
+  assert.ok(button.className.includes('btn-line'));
   click(button);
   assert.deepEqual(ui.server.acts, [{provider: 'codex', action: 'switch'}]);
   await flush();
@@ -968,10 +968,9 @@ test('Codex device code: the code is shown in the code element with a Copy butto
   assert.equal(el.querySelector('[data-ac-code]'), null);
   assert.equal(el.querySelector('[data-ac-finish]'), null);
   const written = [];
-  Object.defineProperty(globalThis, 'navigator', {value: {clipboard: {writeText: async text => { written.push(text); }}}, configurable: true});
-  try { click(el.querySelector('[data-ac-copy]')); } finally { delete globalThis.navigator; }
-  assert.deepEqual(written, ['ABCD-EFGH']);
-  assert.equal(el.querySelector('[data-ac-copy]').textContent, 'Copied');
+  globalThis.copyFrom = async (button, text) => { written.push([button, text]); };
+  try { click(el.querySelector('[data-ac-copy]')); } finally { delete globalThis.copyFrom; }
+  assert.deepEqual(written, [[el.querySelector('[data-ac-copy]'), 'ABCD-EFGH']], 'the pressed button itself says it was copied');
   click(el.querySelector('[data-ac-action="cancel_connect"]'));
   assert.deepEqual(ui.server.acts, [{provider: 'codex', action: 'cancel_connect'}]);
   await flush(); ui.panel.stop();
@@ -1051,16 +1050,16 @@ test('the notice for an account problem: a limit, a lost sign-in, signing in, a 
 
 test('the styles cover the new parts: marks, the code area, the device code, the notice, narrow and light', () => {
   const css = read('css/agent-clients.css'), chat = read('css/managed-chat.css');
-  for (const rule of ['.ac-logo[data-provider="claude"]', '.ac-code input:focus-visible', '.ac-usercode code', '.ac-signin-actions .ac-open:focus-visible', '.ac-signin-actions .ac-connect', '.ac-signin-actions button.quiet']) assert.ok(css.includes(rule), rule);
+  for (const rule of ['.ac-logo[data-provider="claude"]', '.ac-code input:focus-visible', '.ac-usercode code', '.ac-signin-actions .ac-open:focus-visible']) assert.ok(css.includes(rule), rule);
   for (const rule of ['.mchat-notice-actions', '.mchat-notice .ac-code', '.mchat-notice-actions button:focus-visible']) assert.ok(chat.includes(rule), rule);
   assert.match(css, /\.ac-logo \{[^}]*color: var\(--fg\)/);
   assert.ok(!/#[0-9a-f]{3,6}/i.test(css.slice(css.indexOf('.ac-usercode'), css.indexOf('.ac-checking'))), 'the device code uses the app’s colours, so the light theme reads');
 });
 
-test('Settings names the section Model/Provider, keeps its id and finds it by the new words', () => {
+test('Settings names the section Agents, keeps its id and finds it by the old words too', () => {
   const settings = read('js/settings.js');
-  assert.match(settings, /\{id: 'agents', title: 'Model\/Provider',/);
+  assert.match(settings, /\{id: 'agents', title: 'Agents',/);
   assert.match(settings, /data-search="agents model provider account switch client effort claude codex"/);
-  assert.ok(!/title: 'Agents'/.test(settings));
+  assert.ok(!/title: 'Model\/Provider'/.test(settings));
   assert.match(read('js/agent-clients.js'), /model provider install download sign in connect account switch limit usage ready/);
 });

@@ -26,4 +26,3 @@ async function ovOpenLegacy(legacy) {
   history.replaceState(history.state,'',location.pathname+location.search+'#/global/agents');
   return selectGlobal('agents');
 }
-function ovOpen() { return false; }
