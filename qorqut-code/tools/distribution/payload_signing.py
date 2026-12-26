@@ -6,8 +6,6 @@ Developer ID signature, a secure timestamp or (for a program) the hardened runti
 the Electron app, so the files of the shipped Python, git and agent-browser are signed here, before the
 package's checksums are recorded.
 """
-from __future__ import annotations
-
 import io
 import os
 from pathlib import Path
@@ -18,38 +16,32 @@ import subprocess
 import tempfile
 
 CODESIGN = '/usr/bin/codesign'
-# The same hardened-runtime entitlements the desktop app is signed with; only the shipped Python gets them.
 ENTITLEMENTS = Path(__file__).resolve().parent / 'macos_app' / 'entitlements.plist'
-PYTHON_PROGRAM = re.compile(r'python3(\.\d+)?')
-# Files of installed packages were signed inside their wheels (see native_build.strip_wheel).
+# Skipped when signing the shipped Python: these files were signed inside their wheels.
 INSTALLED_PACKAGES = 'site-packages'
-
 MH_EXECUTE = 2
-_THIN = {b'\xcf\xfa\xed\xfe': '<', b'\xce\xfa\xed\xfe': '<', b'\xfe\xed\xfa\xcf': '>', b'\xfe\xed\xfa\xce': '>'}
-_FAT = {b'\xca\xfe\xba\xbe': 20, b'\xca\xfe\xba\xbf': 32}  # bytes per architecture entry
+# Thin Mach-O magic numbers, by the byte order of the header that follows.
+_ORDERS = {magic: order for order, magics in (('<', (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe')),
+                                              ('>', (b'\xfe\xed\xfa\xcf', b'\xfe\xed\xfa\xce')))
+           for magic in magics}
+# Universal binaries: magic -> (bytes per architecture entry, struct format of the slice offset at byte 8).
+_FAT = {b'\xca\xfe\xba\xbe': (20, '>I'), b'\xca\xfe\xba\xbf': (32, '>Q')}
 
 
 def macho_kind(stream):
-    """'program', 'library' or None (not a Mach-O file) for a file opened in binary mode."""
+    """'program', 'library' or None (not Mach-O); reads from a binary stream."""
     magic = stream.read(4)
-    offset = 0
     if magic in _FAT:
-        count = struct.unpack('>I', stream.read(4))[0]
-        if not 0 < count < 16:  # a Java class file starts with the same four bytes
+        size, layout = _FAT[magic]
+        # A Java class file has the same magic; its next word is a large version number.
+        if not 0 < struct.unpack('>I', stream.read(4))[0] < 16:
             return None
-        entry = stream.read(_FAT[magic])
-        # cputype, cpusubtype, then the slice offset (32 bits, or 64 bits in the large form)
-        offset = struct.unpack('>Q', entry[8:16])[0] if _FAT[magic] == 32 else struct.unpack('>I', entry[8:12])[0]
-        stream.seek(offset)
+        stream.seek(struct.unpack_from(layout, stream.read(size), 8)[0])
         magic = stream.read(4)
-    order = _THIN.get(magic)
-    if order is None:
-        return None
-    header = stream.read(12)
+    header = stream.read(12) if magic in _ORDERS else b''
     if len(header) < 12:
         return None
-    filetype = struct.unpack(order + 'I', header[8:12])[0]
-    return 'program' if filetype == MH_EXECUTE else 'library'
+    return 'program' if struct.unpack_from(_ORDERS[magic] + 'I', header, 8)[0] == MH_EXECUTE else 'library'
 
 
 def kind_of_file(path):
@@ -57,13 +49,8 @@ def kind_of_file(path):
         return macho_kind(stream)
 
 
-def sign_command(path, identity, kind):
-    argv = [CODESIGN, '--force', '--timestamp', '--sign', identity]
-    if kind == 'program':
-        argv += ['--options', 'runtime']
-        if PYTHON_PROGRAM.fullmatch(Path(path).name):
-            argv += ['--entitlements', str(ENTITLEMENTS)]
-    return argv + [str(path)]
+def _codesign(*arguments, **options):
+    return subprocess.run([CODESIGN, *arguments], capture_output=True, text=True, **options)
 
 
 def sign_file(path, identity, kind):
@@ -71,61 +58,58 @@ def sign_file(path, identity, kind):
     mode = path.stat().st_mode
     if not mode & stat.S_IWUSR:
         path.chmod(mode | stat.S_IWUSR)
-    subprocess.run(sign_command(path, identity, kind), check=True, capture_output=True, text=True)
+    options = ['--force', '--timestamp', '--sign', identity]
+    if kind == 'program':
+        options += ['--options', 'runtime']
+        if re.fullmatch(r'python3(\.\d+)?', path.name):
+            options += ['--entitlements', str(ENTITLEMENTS)]
+    _codesign(*options, str(path), check=True)
 
 
 def sign_bytes(name, data, identity):
-    """The signed content of one file taken from a wheel; anything that is not a Mach-O file comes back unchanged."""
+    """The bytes after signing; anything that is not Mach-O comes back unchanged."""
     kind = macho_kind(io.BytesIO(data))
     if kind is None:
         return data
     with tempfile.TemporaryDirectory(prefix='qorqbot-sign-') as folder:
-        path = Path(folder) / Path(name).name
-        path.write_bytes(data)
-        sign_file(path, identity, kind)
-        return path.read_bytes()
+        copy = Path(folder, Path(name).name)
+        copy.write_bytes(data)
+        sign_file(copy, identity, kind)
+        return copy.read_bytes()
 
 
-def mach_o_files(root, skip=()):
-    """(path, kind) of every Mach-O file under root, in a fixed order; links are never followed."""
+def _programs(root, skip=()):
+    """[(path, kind)] of the Mach-O files under root, in sorted walk order; links are not followed."""
     found = []
-    for folder, directories, names in os.walk(root, followlinks=False):
-        directories[:] = sorted(d for d in directories if d not in skip)
-        for name in sorted(names):
-            path = Path(folder) / name
-            if path.is_symlink() or not path.is_file():
-                continue
-            kind = kind_of_file(path)
-            if kind:
+    for folder, directories, names in os.walk(root):
+        directories[:] = sorted(set(directories) - set(skip))
+        for path in (Path(folder, name) for name in sorted(names)):
+            if not path.is_symlink() and path.is_file() and (kind := kind_of_file(path)):
                 found.append((path, kind))
     return found
 
 
 def sign_tree(root, identity, skip=()):
-    """Sign every Mach-O file under root; return [(path, kind)] of what was signed."""
-    signed = mach_o_files(root, skip)
+    signed = _programs(root, skip)
     for path, kind in signed:
         sign_file(path, identity, kind)
     return signed
 
 
 def problems_with(path, kind):
-    """What Apple would refuse about one signed file, read back from the file itself."""
-    shown = subprocess.run([CODESIGN, '-dvv', str(path)], capture_output=True, text=True).stderr
-    problems = []
-    if 'Authority=Developer ID Application' not in shown:
-        problems.append('not signed with a Developer ID Application certificate')
-    if not re.search(r'^Timestamp=', shown, re.M):
-        problems.append('no secure timestamp')
-    if kind == 'program' and not re.search(r'flags=0x[0-9a-f]+\([^)]*\bruntime\b', shown):
-        problems.append('hardened runtime is off')
-    checked = subprocess.run([CODESIGN, '--verify', '--strict', str(path)], capture_output=True, text=True)
-    if checked.returncode != 0:
-        problems.append('signature does not verify: ' + checked.stderr.strip())
+    """What Apple would refuse, read back from one signed file."""
+    shown = _codesign('-dvv', str(path)).stderr
+    problems = [problem for wrong, problem in (
+        ('Authority=Developer ID Application' not in shown, 'not signed with a Developer ID Application certificate'),
+        (not re.search(r'(?m)^Timestamp=', shown), 'no secure timestamp'),
+        (kind == 'program' and not re.search(r'flags=0x[0-9a-f]+\([^)]*\bruntime\b', shown), 'hardened runtime is off'))
+        if wrong]
+    verified = _codesign('--verify', '--strict', str(path))
+    if verified.returncode:
+        problems.append('signature does not verify: ' + verified.stderr.strip())
     return problems
 
 
 def check_tree(root):
-    """['path: problem', ...] for every Mach-O file under root that Apple would refuse; empty when all are fine."""
     return [f'{path.relative_to(root)}: {problem}'
-            for path, kind in mach_o_files(root) for problem in problems_with(path, kind)]
+            for path, kind in _programs(root) for problem in problems_with(path, kind)]

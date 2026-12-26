@@ -4,20 +4,20 @@ from pathlib import Path
 import re
 
 DOCS = Path(__file__).resolve().parents[2] / 'docs'
-BACKUP = 'BACKUP-AND-RESTORE'
-LINK = re.compile(r'\[([^\]]+)\]\(\.\./' + BACKUP + r'\.md(?:#([a-z0-9-]+))?\)')
 
 
 def backup_guide():
-    return (DOCS / (BACKUP + '.md')).read_text(encoding='utf-8')
+    return (DOCS / 'BACKUP-AND-RESTORE.md').read_text(encoding='utf-8')
 
 
 def package_guide(name, place):
-    """``docs/distribution/NAME`` for a package that holds the backup guide at ``place``."""
-    parts = {re.sub(r'[^a-z0-9 -]', '', title.lower()).replace(' ', '-'): title
-             for title in re.findall(r'^#+ (.+)$', backup_guide(), re.MULTILINE)}
+    # A Markdown heading's anchor: lowercase, punctuation dropped, spaces to dashes.
+    titles = {re.sub(r'[^a-z0-9 -]', '', title.lower()).replace(' ', '-'): title
+              for title in re.findall(r'(?m)^#+ (.+)$', backup_guide())}
 
-    def told(link):
-        text, anchor = link.groups()
-        return f'{text} ({place}' + (f', part "{parts[anchor]}")' if anchor else ')')
-    return LINK.sub(told, (DOCS / 'distribution' / name).read_text(encoding='utf-8'))
+    def pointer(link):
+        part = f', part "{titles[link[2]]}"' if link[2] else ''
+        return f'{link[1]} ({place}{part})'
+
+    text = (DOCS / 'distribution' / name).read_text(encoding='utf-8')
+    return re.sub(r'\[([^\]]+)\]\(\.\./BACKUP-AND-RESTORE\.md(?:#([a-z0-9-]+))?\)', pointer, text)

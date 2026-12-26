@@ -11,8 +11,6 @@ could not be run, or ran nothing (every test skipped). A skip with an explicit r
 The managed host tests start real host processes that load ``test_managed_host:FakeSession``; the host takes its import path from
 the PYTHONPATH of this process (``-I`` makes the test process itself ignore it), so the tests folder is put there.
 """
-from __future__ import annotations
-
 import argparse
 import json
 import os
@@ -23,164 +21,167 @@ import subprocess
 import sys
 import time
 
-APP_MODULES = (
-    "test_agent_cli_install", "test_agent_cli_sign_in", "test_agent_cli_launch", "test_owner_settings", "test_agent_clients_route",
-    "test_managed_claude_driver", "test_managed_host", "test_managed_host_process", "test_managed_protocol", "test_managed_manager", "test_managed_adapter",
-    "test_managed_session_binding", "test_managed_chat_send", "test_managed_http", "test_managed_end_to_end", "test_managed_end_to_end_close",
-)
-DISTRIBUTION_MODULES = ("test_native_launch_agent_clis",)
-DASHBOARD_FILES = ("agent-clients.test.js", "chat-managed.test.js")
-MODULE_TIMEOUT = 900
+APP_MODULES = tuple('test_' + name for name in (
+    'agent_cli_install', 'agent_cli_sign_in', 'agent_cli_launch', 'owner_settings', 'agent_clients_route',
+    'managed_claude_driver', 'managed_host', 'managed_host_process', 'managed_protocol', 'managed_manager',
+    'managed_adapter', 'managed_session_binding', 'managed_chat_send', 'managed_http', 'managed_end_to_end',
+    'managed_end_to_end_close'))
+DISTRIBUTION_MODULES = ('test_native_launch_agent_clis',)
+DASHBOARD_FILES = ('agent-clients.test.js', 'chat-managed.test.js')
+_TIMEOUT = 900  # seconds for one module
 
-RAN = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s", re.M)
-RESULT = re.compile(r"^(OK|FAILED)(?: \(([^)]*)\))?\s*$", re.M)
-PROBLEM = re.compile(r"^(FAIL|ERROR): (.+)$", re.M)
-SKIPPED = re.compile(r"^(?P<name>.+?) \.\.\. skipped '(?P<reason>.*)'\s*$", re.M)
-SKIPPED_AFTER_DOC = re.compile(r"^(?P<name>test\S* \(.+\))\n.* \.\.\. skipped '(?P<reason>.*)'\s*$", re.M)
-NODE_TOTALS = {key: re.compile(r"^(?:#|ℹ) %s (\d+)" % key, re.M) for key in ("tests", "pass", "fail", "cancelled", "skipped")}
+
+def _signal_group(process, number, ignored=ProcessLookupError):
+    """False when the group could not be signalled."""
+    try:
+        os.killpg(process.pid, number)
+    except ignored:
+        return False
+    return True
 
 
 def run(command, log, *, cwd, env, timeout):
-    """Run ``command`` in its own process group, writing everything to ``log``. Returns (exit code or None, seconds, timed_out)."""
-    started = time.monotonic()
-    with open(log, "wb") as output:
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+    """(exit code or None after a timeout, seconds, timed_out); all output goes to log."""
+    started, code, timed_out = time.monotonic(), None, False
+    with open(log, 'wb') as sink:
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
         try:
             code = process.wait(timeout=timeout)
-            timed_out = False
         except subprocess.TimeoutExpired:
             timed_out = True
             for number in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(process.pid, number)
-                except ProcessLookupError:
+                if not _signal_group(process, number):
                     break
                 try:
                     process.wait(timeout=10)
                     break
                 except subprocess.TimeoutExpired:
-                    continue
-            code = None
-    try:  # anything the test process left in its group
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+                    pass
+    # Whatever the test process left in its group.
+    _signal_group(process, signal.SIGKILL, (ProcessLookupError, PermissionError))
     return code, round(time.monotonic() - started, 1), timed_out
 
 
 def unittest_summary(text):
-    ran = RAN.search(text)
-    result = RESULT.search(text)
-    skips = {match["name"].strip(): match["reason"] for match in SKIPPED.finditer(text)}
-    skips.update({match["name"].strip(): match["reason"] for match in SKIPPED_AFTER_DOC.finditer(text)})
-    detail = dict(part.strip().split("=") for part in (result.group(2) or "").split(",") if "=" in part) if result else {}
-    return {
-        "tests": int(ran.group(1)) if ran else 0, "seconds": float(ran.group(2)) if ran else None,
-        "outcome": result.group(1) if result else "NO RESULT",
-        "failures": int(detail.get("failures", 0)), "errors": int(detail.get("errors", 0)), "skipped": int(detail.get("skipped", 0)),
-        "problems": sorted({f"{kind}: {name}" for kind, name in PROBLEM.findall(text)}),
-        "skips": skips,
-    }
+    ran = re.search(r'(?m)^Ran (\d+) tests? in ([0-9.]+)s', text)
+    result = re.search(r'(?m)^(OK|FAILED)(?: \(([^)]*)\))?\s*$', text)
+    outcome, listed = result.groups('') if result else ('NO RESULT', '')
+    counts = dict(part.strip().split('=') for part in listed.split(',') if '=' in part)
+    # The second form is for a test with a docstring: its name stands on the line above the docstring's.
+    skips = {match['name'].strip(): match['reason']
+             for name in (r'^(?P<name>.+?)', r'^(?P<name>test\S* \(.+\))\n.*')
+             for match in re.finditer('(?m)' + name + r" \.\.\. skipped '(?P<reason>.*)'\s*$", text)}
+    return {'tests': int(ran[1]) if ran else 0, 'seconds': float(ran[2]) if ran else None, 'outcome': outcome,
+            **{key: int(counts.get(key, 0)) for key in ('failures', 'errors', 'skipped')},
+            'problems': sorted({f'{kind}: {name}' for kind, name in re.findall(r'(?m)^(FAIL|ERROR): (.+)$', text)}),
+            'skips': skips}
 
 
-def run_python_module(module, tests_folder, args, env, output):
-    command = [args.python, *(["-I"] if not args.no_isolate else []), "-B", "-m", "unittest", "discover", "-s", str(tests_folder),
-               "-p", module + ".py", "-v"]
-    log = output / "tests" / (module + ".log")
-    code, seconds, timed_out = run(command, log, cwd=args.repository, env=env, timeout=MODULE_TIMEOUT)
-    text = log.read_text(errors="replace")
-    summary = unittest_summary(text)
-    summary.update(module=module, exit_code=code, wall_seconds=seconds, timed_out=timed_out, log=str(log.relative_to(output)))
-    bad = timed_out or code != 0 or summary["outcome"] != "OK" or summary["tests"] == 0 or summary["tests"] == summary["skipped"]
-    summary["status"] = "fail" if bad else "pass"
-    if timed_out:
-        summary["reason"] = f"did not finish in {MODULE_TIMEOUT} seconds"
-    elif summary["tests"] == 0:
-        summary["reason"] = "no tests ran (the module could not be imported?)"
-    elif summary["tests"] == summary["skipped"]:
-        summary["reason"] = "every test was skipped"
+def _python_module(module, tests, options, env, output):
+    log = output / 'tests' / f'{module}.log'
+    command = [options.python, *([] if options.no_isolate else ['-I']), '-B', '-m', 'unittest', 'discover',
+               '-s', str(tests), '-p', module + '.py', '-v']
+    code, seconds, timed_out = run(command, log, cwd=options.repository, env=env, timeout=_TIMEOUT)
+    summary = unittest_summary(log.read_text(errors='replace'))
+    ran, skipped = summary['tests'], summary['skipped']
+    reason = (f'did not finish in {_TIMEOUT} seconds' if timed_out
+              else 'no tests ran (the module could not be imported?)' if ran == 0
+              else 'every test was skipped' if ran == skipped else None)
+    failed = reason or code != 0 or summary['outcome'] != 'OK'
+    summary |= {'module': module, 'exit_code': code, 'wall_seconds': seconds, 'timed_out': timed_out,
+                'log': str(log.relative_to(output)), 'status': 'fail' if failed else 'pass'}
+    if reason:
+        summary['reason'] = reason
     return summary
 
 
-def run_dashboard(node, dashboard, output):
-    log = output / "tests" / "dashboard-node-tests.log"
-    command = [node, "--test", *(str(dashboard / "tests" / name) for name in DASHBOARD_FILES)]
-    code, seconds, timed_out = run(command, log, cwd=dashboard, env=dict(os.environ), timeout=MODULE_TIMEOUT)
-    text = log.read_text(errors="replace")
-    totals = {key: int(pattern.search(text).group(1)) if pattern.search(text) else None for key, pattern in NODE_TOTALS.items()}
-    bad = timed_out or code != 0 or not totals["tests"] or bool(totals["fail"]) or totals["pass"] != totals["tests"] - (totals["skipped"] or 0)
-    return {"module": "dashboard: " + ", ".join(DASHBOARD_FILES), "exit_code": code, "wall_seconds": seconds, "timed_out": timed_out,
-            "tests": totals["tests"] or 0, "failures": totals["fail"] or 0, "errors": 0, "skipped": totals["skipped"] or 0,
-            "outcome": "OK" if not bad else "FAILED", "problems": sorted(set(re.findall(r"^not ok \d+ - (.+)$", text, re.M))),
-            "skips": {}, "log": str(log.relative_to(output)), "status": "fail" if bad else "pass"}
+def _dashboard(node, dashboard, output):
+    log = output / 'tests' / 'dashboard-node-tests.log'
+    command = [node, '--test', *(str(dashboard / 'tests' / name) for name in DASHBOARD_FILES)]
+    code, seconds, timed_out = run(command, log, cwd=dashboard, env=dict(os.environ), timeout=_TIMEOUT)
+    text = log.read_text(errors='replace')
+    totals = {}
+    for key in ('tests', 'pass', 'fail', 'skipped'):
+        found = re.search(rf'(?m)^(?:#|ℹ) {key} (\d+)', text)
+        totals[key] = int(found[1]) if found else None
+    tests, failures, skipped = (totals[key] or 0 for key in ('tests', 'fail', 'skipped'))
+    bad = timed_out or code != 0 or not tests or failures or totals['pass'] != tests - skipped
+    return {'module': 'dashboard: ' + ', '.join(DASHBOARD_FILES), 'exit_code': code, 'wall_seconds': seconds,
+            'timed_out': timed_out, 'tests': tests, 'failures': failures, 'errors': 0, 'skipped': skipped,
+            'outcome': 'FAILED' if bad else 'OK', 'problems': sorted(set(re.findall(r'(?m)^not ok \d+ - (.+)$', text))),
+            'skips': {}, 'log': str(log.relative_to(output)), 'status': 'fail' if bad else 'pass'}
 
 
 def markdown(summaries, machine):
-    lines = ["# Tests of the managed-agent work on " + machine, "",
-             "| module | status | tests | failed | errors | skipped | seconds |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ['# Tests of the managed-agent work on ' + machine, '',
+             '| module | status | tests | failed | errors | skipped | seconds |',
+             '| --- | --- | ---: | ---: | ---: | ---: | ---: |']
+    columns = ('module', 'status', 'tests', 'failures', 'errors', 'skipped')
+    lines += ['| ' + ' | '.join([*(str(item[key]) for key in columns), str(item.get('wall_seconds'))]) + ' |'
+              for item in summaries]
     for item in summaries:
-        lines.append(f"| {item['module']} | {item['status']} | {item['tests']} | {item['failures']} | {item['errors']} | {item['skipped']} "
-                     f"| {item.get('wall_seconds')} |")
-    for item in summaries:
-        if item["status"] == "pass" and not item["skips"]:
-            continue
-        lines += ["", f"## {item['module']}"]
-        if item.get("reason"):
-            lines.append("Reason: " + item["reason"])
-        lines += [f"- {problem}" for problem in item["problems"]]
-        lines += [f"- skipped {name}: {reason}" for name, reason in sorted(item["skips"].items())]
-    return "\n".join(lines) + "\n"
+        if item['status'] != 'pass' or item['skips']:
+            lines += ['', f"## {item['module']}",
+                      *(['Reason: ' + item['reason']] if item.get('reason') else []),
+                      *(f'- {problem}' for problem in item['problems']),
+                      *(f'- skipped {name}: {reason}' for name, reason in sorted(item['skips'].items()))]
+    return '\n'.join(lines) + '\n'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True, help="the Python that runs the tests (the runtime's own)")
-    parser.add_argument("--repository", required=True, type=Path, help="the checkout (its qorqut-code folder holds app/tests)")
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--node", default="node")
-    parser.add_argument("--no-isolate", action="store_true", help="run without -I (a Python that finds qorqut through PYTHONPATH)")
-    parser.add_argument("--only", nargs="*", help="run only these modules (a dry run)")
-    args = parser.parse_args()
-    args.repository = args.repository.resolve()
-    output = args.output.resolve()
-    (output / "tests").mkdir(parents=True, exist_ok=True)
-    code = args.repository / "qorqut-code"
-    app_tests, distribution_tests = code / "app/tests", code / "tools/distribution/tests"
+    parser.add_argument('--python', required=True, help="the Python that runs the tests (the runtime's own)")
+    parser.add_argument('--repository', required=True, type=Path,
+                        help='the checkout (its qorqut-code folder holds app/tests)')
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--node', default='node')
+    parser.add_argument('--no-isolate', action='store_true',
+                        help='run without -I (a Python that finds qorqut through PYTHONPATH)')
+    parser.add_argument('--only', nargs='*', help='run only these modules (a dry run)')
+    options = parser.parse_args()
+    options.repository = options.repository.resolve()
+    output = options.output.resolve()
+    (output / 'tests').mkdir(parents=True, exist_ok=True)
+    code = options.repository / 'qorqut-code'
+    app_tests = code / 'app/tests'
     env = dict(os.environ)
-    path = [str(app_tests)]
-    if args.no_isolate:  # a development checkout: qorqut and its sibling packages are found through the source folders
-        path += [str(code / "app"), str(code / "qorqut-operations"), str(code / "qorqut-context"), str(args.repository / "qorqut-agentic/src"),
-                 str(args.repository / "qorqut-system/src")]
-    env["PYTHONPATH"] = os.pathsep.join(path + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    machine = f"{sys.platform} {os.uname().machine}"
-
-    def wanted(name):
-        return not args.only or name in args.only
+    path = [app_tests]
+    if options.no_isolate:  # a development checkout: the packages are found through their source folders
+        path += [code / 'app', code / 'qorqut-operations', code / 'qorqut-context',
+                 options.repository / 'qorqut-agentic/src', options.repository / 'qorqut-system/src']
+    if env.get('PYTHONPATH'):
+        path.append(env['PYTHONPATH'])
+    # The managed host processes that tests start import a test module by this path.
+    env['PYTHONPATH'] = os.pathsep.join(map(str, path))
 
     summaries = []
-    for module in APP_MODULES:
-        if wanted(module):
-            print("::group::" + module, flush=True)
-            summaries.append(run_python_module(module, app_tests, args, env, output))
-            print(f"{module}: {summaries[-1]['status']} ({summaries[-1]['tests']} tests, {summaries[-1]['seconds']}s)", flush=True)
-            print("::endgroup::", flush=True)
-    for module in DISTRIBUTION_MODULES:
-        if wanted(module):
-            summaries.append(run_python_module(module, distribution_tests, args, env, output))
-            print(f"{module}: {summaries[-1]['status']} ({summaries[-1]['tests']} tests)", flush=True)
-    if wanted("dashboard"):
-        summaries.append(run_dashboard(args.node, code / "dashboard", output))
-        print(f"dashboard: {summaries[-1]['status']} ({summaries[-1]['tests']} tests)", flush=True)
-    (output / "summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
-    text = markdown(summaries, machine)
-    (output / "summary.md").write_text(text)
+
+    def report(label, summary, extra=''):
+        summaries.append(summary)
+        print(f"{label}: {summary['status']} ({summary['tests']} tests{extra})", flush=True)
+
+    def wanted(names):
+        return [name for name in names if not options.only or name in options.only]
+
+    for module in wanted(APP_MODULES):
+        print('::group::' + module, flush=True)
+        summary = _python_module(module, app_tests, options, env, output)
+        report(module, summary, f", {summary['seconds']}s")
+        print('::endgroup::', flush=True)
+    for module in wanted(DISTRIBUTION_MODULES):
+        report(module, _python_module(module, code / 'tools/distribution/tests', options, env, output))
+    if wanted(['dashboard']):
+        report('dashboard', _dashboard(options.node, code / 'dashboard', output))
+    (output / 'summary.json').write_text(json.dumps(summaries, indent=2) + '\n')
+    text = markdown(summaries, f'{sys.platform} {os.uname().machine}')
+    (output / 'summary.md').write_text(text)
     print(text)
-    failed = [item["module"] for item in summaries if item["status"] != "pass"]
+    failed = [item['module'] for item in summaries if item['status'] != 'pass']
     if failed:
-        print("FAILED MODULES: " + ", ".join(failed), flush=True)
+        print('FAILED MODULES: ' + ', '.join(failed), flush=True)
     return 1 if failed else 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

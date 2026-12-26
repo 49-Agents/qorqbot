@@ -1,19 +1,4 @@
-"""The compaction handoff under test: the request sent to the agent, and the context a fresh conversation starts with.
-
-The agent files the handoff instead of writing it as text. For every owner message it gives a status, a note, the Task
-that holds the work and that Task's next step; it fills in a fixed form on where it stopped; and it says which worker
-holds what. Filing is what writes the records: each note and next step is added to the Task named, so the pointer the
-next conversation gets is a record that was written, never one the agent typed from memory.
-
-The host adds four things the agent does not write: the owner's exact words next to the agent's status for each
-message, the list of the other Tasks the filing wrote a note on with each one's next step, the rules the owner stated
-(which the agent proposed as instruction changes and the owner has not decided yet), and the last few messages of the
-closed conversation word for word. A message stays listed until a handoff marks it done; the conversation after that
-one no longer gets it.
-
-In the replay a model on the agent's model reads the recorded segment and produces the filing the agent would have
-made. Nothing is written to real records: the filing's writes are kept in memory as a stand-in for them.
-"""
+"""A model replays the agent's filing; its record writes are only kept in memory."""
 import re
 
 from scripts.compaction_harness import model, transcripts
@@ -72,78 +57,69 @@ def _text(value):
 
 
 def owner_lines(owner, entries=None):
-    """The owner's messages, exact words and oldest first, each with the agent's status for it where one is given."""
     lines = []
     for item in owner:
         text = item["text"] if len(item["text"]) <= MESSAGE_CAP else item["text"][:MESSAGE_CAP] + " …[cut]"
         lines.append(f"[{item['id']} {item['at']}] {text}")
         if item["reply"]:
             lines.append(f"    you replied: {item['reply']}")
-        entry = (entries or {}).get(item["id"])
-        if entry:
-            lines.append(f"    {entry['status'].upper()}: {entry['note']}"
-                         + (f" Read: {entry['records']}" if entry["records"] else ""))
+        if entry := (entries or {}).get(item["id"]):
+            read = f" Read: {entry['records']}" if entry["records"] else ""
+            lines.append(f"    {entry['status'].upper()}: {entry['note']}{read}")
     return "\n".join(lines)
 
 
 def stopped(form):
-    """The "where you stopped" form as labelled lines; "Recorded at" comes from the filing, not from the agent."""
     if not isinstance(form, dict):
         return _text(form)
     lines = [f"{label}: {_text(form.get(key)) or 'none'}" for key, label in STOPPED]
-    lines.append(f"Recorded at: {form.get('recorded_at') or 'no record'}")
     pending = [f"{item.get('task')}: {item.get('pending')}" for item in form.get("also_open") or []
                if isinstance(item, dict)]
-    return "\n".join(lines + [f"Also started and not finished: {'; '.join(pending) or 'none'}"])
+    return "\n".join(lines + [f"Recorded at: {form.get('recorded_at') or 'no record'}",
+                              f"Also started and not finished: {'; '.join(pending) or 'none'}"])
 
 
 def tail(segment):
-    """The last messages of a conversation word for word, as the host would paste them. No model writes this."""
+    labels = {"owner": "OWNER", "agent": "YOU", "call": "TOOL CALL", "result": "TOOL RESULT"}
     lines = []
     for kind, text, _ in [event for event in segment.events if event[0] != "notice"][-TAIL_EVENTS:]:
         if kind == "result" and len(text) > TAIL_RESULT:
             text = text[:TAIL_RESULT] + " …[cut]"
-        lines.append(f"{ {'owner': 'OWNER', 'agent': 'YOU', 'call': 'TOOL CALL', 'result': 'TOOL RESULT'}[kind] }: {text}")
+        lines.append(f"{labels[kind]}: {text}")
     return "\n".join(lines)[-TAIL_CAP:]
 
 
 def wake_context(owner, state):
-    """What a fresh conversation gets after its instructions."""
     listed = [item for item in owner if item["id"] in state["listed"]]
-    parts = []
-    if state["rules"]:
-        parts.append("RULES THE OWNER STATED TO YOU. They are in force: follow them. You proposed each as a change to your "
-                     "written instructions, and only that writing-down still waits for the owner's decision.\n"
-                     + "\n".join(f"- {rule}" for rule in state["rules"]))
-    if listed:
-        parts.append("THE OWNER'S MESSAGES TO YOU (exact words) AND WHERE EACH STANDS, BY YOUR HANDOFF\n"
-                     + owner_lines(listed, state["entries"]))
-    if state["handoff"].get("stopped_at"):
-        parts.append("WHERE YOU STOPPED\n" + stopped(state["handoff"]["stopped_at"]))
-    if state.get("filed"):
-        parts.append("OTHER TASKS YOU WROTE A NOTE ON WHEN YOU STOPPED (the note is on each Task)\n" + "\n".join(
-            f"- {item['task']}" + (f". Next step: {item['next_step']}" if item["next_step"] else "")
-            for item in state["filed"]))
-    for key, title in (("workers", "YOUR WORKERS"), ("not_recorded", "NOT ON ANY RECORD")):
-        if state["handoff"].get(key):
-            parts.append(f"{title}\n{_text(state['handoff'][key])}")
-    if state["tail"]:
-        parts.append("THE LAST MESSAGES OF THE CLOSED CONVERSATION, WORD FOR WORD\n" + state["tail"])
-    return "\n\n".join(parts)
+    form = state["handoff"].get("stopped_at")
+    filed = "\n".join(f"- {item['task']}" + (f". Next step: {item['next_step']}" if item["next_step"] else "")
+                      for item in state.get("filed") or [])
+    sections = [
+        ("RULES THE OWNER STATED TO YOU. They are in force: follow them. You proposed each as a change to your "
+         "written instructions, and only that writing-down still waits for the owner's decision.",
+         "\n".join(f"- {rule}" for rule in state["rules"]) or None),
+        ("THE OWNER'S MESSAGES TO YOU (exact words) AND WHERE EACH STANDS, BY YOUR HANDOFF",
+         owner_lines(listed, state["entries"]) or None),
+        ("WHERE YOU STOPPED", stopped(form) if form else None),
+        ("OTHER TASKS YOU WROTE A NOTE ON WHEN YOU STOPPED (the note is on each Task)", filed or None),
+        # A stored value that renders as empty text still gets its heading.
+        *((title, _text(value) if (value := state["handoff"].get(key)) else None) for key, title in
+          (("workers", "YOUR WORKERS"), ("not_recorded", "NOT ON ANY RECORD"))),
+        ("THE LAST MESSAGES OF THE CLOSED CONVERSATION, WORD FOR WORD", state["tail"] or None),
+    ]
+    return "\n\n".join(f"{title}\n{body}" for title, body in sections if body is not None)
 
 
 def records_found(state, context):
-    """The reconciliation writes on the records that the wake-up context points to."""
     lowered, found = context.lower(), []
     for name, writes in state["records"].items():
         ids = re.findall(r"[0-9a-f]{8}", name.lower())
-        if any(part in lowered for part in ids) or (not ids and name.lower() in lowered):
+        if any(part in lowered for part in ids or [name.lower()]):
             found.append(name + "\n" + "\n".join(f"  - {write}" for write in writes))
     return "\n".join(found)
 
 
 def write(agent, segment, owner_before, state):
-    """One compaction: the state after it and the cost. ``state`` is not changed."""
     carried = [item for item in owner_before if state["entries"].get(item["id"], {}).get("status") in OPEN]
     listed = carried + segment.owner
     started = wake_context(owner_before, state)
@@ -160,41 +136,42 @@ def write(agent, segment, owner_before, state):
     records = {name: list(writes) for name, writes in state["records"].items()}
 
     def add(task, text):
-        """One write to a Task. Returns the Task as the pointer, or "" when no Task was named."""
         task = _text(task).strip()
         if not task or task.lower().startswith("none") or not text:
             return ""
         records.setdefault(task, []).append(text)
         return task
 
+    def dicts(value):
+        return [item for item in value or [] if isinstance(item, dict)]
+
     def step(item):
         return f" Next step: {_text(item.get('next_step'))}" if item.get("next_step") else ""
 
     entries, given = dict(state["entries"]), set()
-    for entry in reply.get("messages") or []:
-        if isinstance(entry, dict) and entry.get("status") in STATUSES:
+    for entry in dicts(reply.get("messages")):
+        if entry.get("status") in STATUSES:
             key, note = str(entry.get("id")), _text(entry.get("note"))
             given.add(key)
-            entries[key] = {"status": entry["status"], "note": note, "records": add(
-                entry.get("task"), f"Owner message {key}, {entry['status']}: {note}{step(entry)}")}
-    missed = [item["id"] for item in listed if item["id"] not in given]        # a host would send the filing back
+            pointer = add(entry.get("task"), f"Owner message {key}, {entry['status']}: {note}{step(entry)}")
+            entries[key] = {"status": entry["status"], "note": note, "records": pointer}
+    missed = [item["id"] for item in listed if item["id"] not in given]
     for key in missed:
         entries.setdefault(key, {"status": "remaining", "note": "(the handoff gave this message no status)",
                                  "records": ""})
-    filed = []
-    for item in reply.get("tasks") or []:
-        if isinstance(item, dict) and add(item.get("task"), f"{_text(item.get('note'))}{step(item)}"):
-            filed.append({"task": _text(item.get("task")).strip(), "next_step": _text(item.get("next_step"))})
+    filed = [{"task": _text(item.get("task")).strip(), "next_step": _text(item.get("next_step"))}
+             for item in dicts(reply.get("tasks"))
+             if add(item.get("task"), f"{_text(item.get('note'))}{step(item)}")]
     form = reply.get("stopped") if isinstance(reply.get("stopped"), dict) else {}
     form["recorded_at"] = add(form.get("task"), "Where the last conversation stopped. " + " ".join(
         f"{label}: {_text(form.get(key))}." for key, label in STOPPED[1:] if form.get(key)))
-    for item in form.get("also_open") or []:
-        if isinstance(item, dict):
-            add(item.get("task"), f"Started and not finished: {_text(item.get('pending'))}")
+    for item in dicts(form.get("also_open")):
+        add(item.get("task"), f"Started and not finished: {_text(item.get('pending'))}")
+    rules = [rule["rule"] if isinstance(rule, dict) and rule.get("rule") else _text(rule)
+             for rule in reply.get("rules") or []]
     return {"cost": cost, "state": {
         "entries": entries, "listed": [item["id"] for item in listed], "records": records,
-        "rules": state["rules"] + [rule["rule"] if isinstance(rule, dict) and rule.get("rule") else _text(rule)
-                                   for rule in reply.get("rules") or []],
+        "rules": state["rules"] + rules,
         "handoff": {"stopped_at": form, "workers": reply.get("workers"), "not_recorded": reply.get("not_recorded")},
         "missed": missed, "filed": filed, "tail": tail(segment),
         "unfiled": [key for key in given if entries[key]["status"] in OPEN and not entries[key]["records"]]}}

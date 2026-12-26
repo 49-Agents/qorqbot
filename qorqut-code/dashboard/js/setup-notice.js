@@ -1,26 +1,23 @@
-// The corner stack of the notices about this installation. They share one stack so they never cover each other or the page's
-// controls; any `.setup-notice` added straight to the body (js/backup-notice.js) is moved into it. It stands above the welcome
-// tour and the first-run screens, which leave it usable.
 const setupNotice = (() => {
-  function stack() {
-    let host = document.querySelector('.setup-notices');
-    if (!host) { host = document.createElement('div'); host.className = 'setup-notices'; document.body.append(host); watchHeight(host); }
-    return host;
-  }
-  // The corner cards (css/app.css `.toasts`) sit in the same corner: they stand above the notices by this much.
-  function watchHeight(host) {
-    const root = document.documentElement;
-    const paint = () => root.style.setProperty('--notices-h', host.offsetHeight ? `${host.offsetHeight + 8}px` : '0px');
+  const create = () => {
+    const host = document.createElement('div');
+    host.className = 'setup-notices';
+    document.body.append(host);
+    // The corner toasts (css/app.css) stand above the stack by --notices-h.
+    const paint = () => document.documentElement.style.setProperty('--notices-h',
+      host.offsetHeight ? `${host.offsetHeight + 8}px` : '0px');
     if (typeof ResizeObserver === 'function') new ResizeObserver(paint).observe(host);
     paint();
-  }
-  function gather() {
+    return host;
+  };
+  const stack = () => document.querySelector('.setup-notices') || create();
+  const gather = () => {
     if (typeof MutationObserver !== 'function' || !document.body) return;
-    const move = () => document.querySelectorAll('body > .setup-notice').forEach(bar => stack().append(bar));
+    const move = () => { for (const bar of document.querySelectorAll('body > .setup-notice')) stack().append(bar); };
     new MutationObserver(move).observe(document.body, {childList: true});
     move();
-  }
+  };
   return {gather};
 })();
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setupNotice.gather);
-else setupNotice.gather();
+if (document.readyState !== 'loading') setupNotice.gather();
+else document.addEventListener('DOMContentLoaded', setupNotice.gather);

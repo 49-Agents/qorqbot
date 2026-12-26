@@ -1,104 +1,65 @@
-// Keeps the dashboard's own files in this browser between loads (see /sw.js). Loaded early in index.html so the worker is
-// registered while the rest of the page arrives; the update check waits until the page is loaded and idle.
-//
-// The way back from a bad copy: set `qorqbot.noShellCache` to "1" in this site's localStorage. This script then removes the
-// worker and its caches instead of registering, and the next load is served by the server alone.
 (() => {
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
-
+  const worker = navigator.serviceWorker;
   let disabled = false;
-  try { disabled = localStorage.getItem('qorqbot.noShellCache') === '1'; } catch (_) { /* storage can be blocked */ }
+  try { disabled = localStorage.getItem('qorqbot.noShellCache') === '1'; } catch {}
+  // The way back from a bad copy: without worker and caches the server answers alone.
   if (disabled) {
-    const unregister = navigator.serviceWorker.getRegistrations()
-      .then(registrations => Promise.all(registrations.map(registration => registration.unregister())))
-      .catch(() => {});
-    const clear = typeof caches === 'undefined' ? Promise.resolve()
-      : caches.keys()
+    worker.getRegistrations().then(all => Promise.all(all.map(one => one.unregister()))).catch(() => {});
+    if (typeof caches !== 'undefined') {
+      caches.keys()
         .then(names => Promise.all(names.filter(name => name.startsWith('qorqbot-shell-')).map(name => caches.delete(name))))
         .catch(() => {});
-    void Promise.all([unregister, clear]);
+    }
     return;
   }
 
-  const AUTO_RELOAD_WINDOW_MS = 15 * 1000;
-  const VISIBILITY_CHECK_AFTER_MS = 60 * 1000;
-  const RELOAD_GENERATION_KEY = 'qorqbot.shellReloadedGeneration';
-  const INTERACTION_EVENTS = ['keydown', 'pointerdown', 'input'];
-
-  let loadedAt = Date.now();
-  let interacted = false;
+  const RELOADED_KEY = 'qorqbot.shellReloadedGeneration';
+  const INPUTS = ['keydown', 'pointerdown', 'input'];
+  let loadedAt = Date.now(), interacted = false, shown = false;
   const markInteracted = () => {
     interacted = true;
-    for (const type of INTERACTION_EVENTS) {
-      document.removeEventListener(type, markInteracted, true);
-    }
+    for (const type of INPUTS) document.removeEventListener(type, markInteracted, true);
   };
-  for (const type of INTERACTION_EVENTS) {
-    document.addEventListener(type, markInteracted, {capture: true, passive: true, once: true});
-  }
+  for (const type of INPUTS) document.addEventListener(type, markInteracted, {capture: true, passive: true, once: true});
 
-  const claimAutoReload = generation => {
+  // At most one automatic reload per generation, so it cannot loop.
+  const claimReload = generation => {
     if (typeof generation !== 'string' || !generation) return false;
     try {
-      if (sessionStorage.getItem(RELOAD_GENERATION_KEY) === generation) return false;
-      sessionStorage.setItem(RELOAD_GENERATION_KEY, generation);
-      return sessionStorage.getItem(RELOAD_GENERATION_KEY) === generation;
-    } catch (_) {
-      return false;
-    }
+      if (sessionStorage.getItem(RELOADED_KEY) === generation) return false;
+      sessionStorage.setItem(RELOADED_KEY, generation);
+      return sessionStorage.getItem(RELOADED_KEY) === generation;
+    } catch { return false; }
   };
 
-  let shown = false;
-  const showUpdateCard = () => {
-    // The app's one remaining notification card, shown once: later checks in this page have nothing new to say.
+  worker.addEventListener('message', ({data}) => {
+    if (data?.type !== 'shell-updated') return;
+    if (Date.now() - loadedAt < 15000 && !interacted && claimReload(data.generation)) return location.reload();
     if (shown || typeof notify !== 'function') return;
     shown = true;
-    notify({update: true, text: 'A new version of the app is ready', sub: 'Update', actions: [
-      {label: 'Reload', run: () => location.reload()},
-      {label: 'Later', run: () => {}},
-    ]});
-  };
-
-  navigator.serviceWorker.addEventListener('message', event => {
-    if (!event.data || event.data.type !== 'shell-updated') return;
-    if (Date.now() - loadedAt < AUTO_RELOAD_WINDOW_MS && !interacted && claimAutoReload(event.data.generation)) {
-      location.reload();
-      return;
-    }
-    showUpdateCard();
+    notify({update: true, text: 'A new version of the app is ready', sub: 'Update',
+      actions: [{label: 'Reload', run: () => location.reload()}, {label: 'Later', run: () => {}}]});
   });
-
-  navigator.serviceWorker.register('/sw.js', {scope: '/', updateViaCache: 'none'}).catch(() => {});
+  worker.register('/sw.js', {scope: '/', updateViaCache: 'none'}).catch(() => {});
 
   const check = () => {
     if (shown) return;
-    navigator.serviceWorker.ready
-      .then(async registration => {
-        // Pick up a replaced sw.js, notably the retiring worker, before asking for the shell update check.
-        try { await registration.update(); } catch (_) { /* a failed update leaves the installed worker in place */ }
-        registration.active?.postMessage({type: 'check'});
-      })
-      .catch(() => {});
+    worker.ready.then(async registration => {
+      // Picks up a replaced sw.js (the retiring worker) before asking for the shell check.
+      try { await registration.update(); } catch {}
+      registration.active?.postMessage({type: 'check'});
+    }).catch(() => {});
   };
-
-  let initialScheduled = false;
-  const scheduleInitialCheck = () => {
-    if (initialScheduled) return;
-    initialScheduled = true;
-    window.setTimeout(check, 2000);
+  // Waits for an idle page so revalidation does not compete with the app's own requests.
+  let scheduled = false;
+  const schedule = () => {
+    if (!scheduled) window.setTimeout(check, 2000);
+    scheduled = true;
   };
-
-  // Idle after the load: the app's own requests have settled, so the check's revalidation does not compete with them.
-  if (document.readyState === 'complete') {
-    scheduleInitialCheck();
-  } else {
-    window.addEventListener('load', () => {
-      loadedAt = Date.now();
-      scheduleInitialCheck();
-    }, {once: true});
-  }
-
+  if (document.readyState === 'complete') schedule();
+  else window.addEventListener('load', () => { loadedAt = Date.now(); schedule(); }, {once: true});
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && Date.now() - loadedAt > VISIBILITY_CHECK_AFTER_MS) check();
+    if (document.visibilityState === 'visible' && Date.now() - loadedAt > 60000) check();
   });
 })();

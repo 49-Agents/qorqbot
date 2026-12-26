@@ -19,30 +19,26 @@ import subprocess
 import sys
 import time
 
-SEMVER_BASE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
-CHANNEL = re.compile(r"[a-z][a-z0-9-]{0,30}")
-
 
 def build_version(base: str, channel: str, commit: str, seconds: float) -> str:
-    if not SEMVER_BASE.fullmatch(base):
-        raise ValueError("BASE must be MAJOR.MINOR.PATCH")
-    if not CHANNEL.fullmatch(channel):
-        raise ValueError("CHANNEL must be lowercase letters, digits and dashes")
-    if not re.fullmatch(r"[0-9a-f]{12,40}", commit):
-        raise ValueError("The commit must be a hexadecimal Git hash")
-    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(seconds))
-    return f"{base}-{channel}.t{stamp}.g{commit[:12]}"
+    for value, pattern, problem in (
+            (base, r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}", "BASE must be MAJOR.MINOR.PATCH"),
+            (channel, r"[a-z][a-z0-9-]{0,30}", "CHANNEL must be lowercase letters, digits and dashes"),
+            (commit, r"[0-9a-f]{12,40}", "The commit must be a hexadecimal Git hash")):
+        if not re.fullmatch(pattern, value):
+            raise ValueError(problem)
+    return f"{base}-{channel}.t{time.strftime('%Y%m%d%H%M%S', time.gmtime(seconds))}.g{commit[:12]}"
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("base")
-    parser.add_argument("channel")
-    parser.add_argument("--commit")
-    parser.add_argument("--time", type=float)
-    args = parser.parse_args(argv)
-    commit = args.commit or subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    print(build_version(args.base, args.channel, commit, time.time() if args.time is None else args.time))
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n\n")[0])
+    for flag, kind in (("base", None), ("channel", None), ("--commit", None), ("--time", float)):
+        parser.add_argument(flag, type=kind)
+    options = parser.parse_args(argv)
+    commit = options.commit or subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True,
+                                              text=True).stdout.strip()
+    seconds = time.time() if options.time is None else options.time
+    print(build_version(options.base, options.channel, commit, seconds))
     return 0
 
 

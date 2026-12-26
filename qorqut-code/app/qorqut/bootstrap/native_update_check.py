@@ -20,42 +20,39 @@ from pathlib import Path
 import yaml
 
 from qorqut.agentic.upgrade import prepare_upgrade
-from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap.initialize import load_prepared
 from qorqut.instance_paths import InstancePaths
+from qorqut_operations.contracts import DomainError
 
-STORE_REFUSAL = 'This update cannot open the existing database with its recorded extension tables: {}. The previous runtime will be restored.'
+STORE_REFUSAL = ('This update cannot open the existing database with its recorded extension tables: {}. '
+                 'The previous runtime will be restored.')
 REFUSAL = ('This update requires managed-instruction adoption or conflict resolution; a qualified managed update is '
            'required. The previous runtime will be restored.')
-# Keys of one packaged source in a catalog's ``source.sources`` list that describe where the bytes came from, not what
-# they are. Per-file digests (``files``, ``snapshot_digest``) are content and are never in this set.
+# Where packaged bytes came from, not what they are.
 PROVENANCE_KEYS = frozenset({'commit', 'tree', 'snapshot_sha256', 'source_manifest_sha256', 'root'})
 
 
 def _without_provenance(document):
-    if not isinstance(document, dict):
-        return document
-    source = document.get('source')
+    source = document.get('source') if isinstance(document, dict) else None
     if not isinstance(source, dict) or not isinstance(source.get('sources'), list):
         return document
-    sources = [{key: value for key, value in item.items() if key not in PROVENANCE_KEYS} if isinstance(item, dict) else item
-               for item in source['sources']]
+    sources = [{key: value for key, value in item.items() if key not in PROVENANCE_KEYS}
+               if isinstance(item, dict) else item for item in source['sources']]
     return {**document, 'source': {**source, 'sources': sources}}
 
 
 def provenance_only(change, agentic_root):
-    """True when one planned change edits a catalog ``agentic.yaml`` and differs from the installed file only in the
-    provenance keys of its packaged sources."""
+    """True when a planned edit of a catalog ``agentic.yaml`` differs only in provenance keys."""
     if not isinstance(change, dict) or change.get('op') != 'edit' or not isinstance(change.get('path'), str):
         return False
     relative = Path(change['path'])
     if relative.is_absolute() or '..' in relative.parts or relative.name != 'agentic.yaml':
         return False
-    current_path = Path(agentic_root) / relative
-    if current_path.is_symlink() or not current_path.is_file():
+    installed = Path(agentic_root) / relative
+    if installed.is_symlink() or not installed.is_file():
         return False
     try:
-        current = yaml.safe_load(current_path.read_text())
+        current = yaml.safe_load(installed.read_text())
         desired = yaml.safe_load(base64.b64decode(change['content_base64'], validate=True).decode())
     except (KeyError, ValueError, UnicodeDecodeError, yaml.YAMLError, OSError):
         return False
@@ -68,17 +65,22 @@ def admissible(plan):
             and not any(item['state'] == 'missing' for item in plan.get('provisioning', {}).get('items', ())))
 
 
-def check_store(paths):
-    """Open the store read-only in this runtime's composition: the instance's selection and the store's own record."""
-    from qorqut.composition.assembly import host_assembly, open_database
-    from qorqut.composition.extension_tables import recorded
+def instance_selection(paths):
+    """The instance's extension selection without the entries that a carry-over removes."""
+    from qorqut.bootstrap.legacy_selection import effective_entries
     from qorqut.extensions import installed_selection
     from qorqut.installation import extensions_configuration
+    configuration = extensions_configuration(paths.instance_root / 'config/extensions.json')
+    return installed_selection({**configuration, 'extensions': effective_entries(configuration.get('extensions'))})
+
+
+def check_store(paths):
+    """Open the store read-only as this runtime composes it."""
+    from qorqut.composition.assembly import host_assembly, open_database
+    from qorqut.composition.extension_tables import recorded
     from qorqut.service.changes import ChangeFeed
-    from qorqut.bootstrap.legacy_selection import effective_entries
     try:
-        configuration = extensions_configuration(paths.instance_root / 'config/extensions.json')
-        selection = installed_selection({**configuration, 'extensions': effective_entries(configuration.get('extensions'))})
+        selection = instance_selection(paths)
         open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
     except DomainError as exc:
         raise RuntimeError(STORE_REFUSAL.format(exc.message)) from exc
@@ -90,20 +92,18 @@ def check(prepared, instance, *, recorded_store=False):
     if recorded_store:
         check_store(paths)
     plan = prepare_upgrade(paths, prepared / 'src')
-    if not admissible(plan):
-        raise RuntimeError(REFUSAL)
     changes = plan.get('changes') or []
+    if not admissible(plan) or not all(provenance_only(change, paths.agentic_root) for change in changes):
+        raise RuntimeError(REFUSAL)
     if not changes:
         return {'applied': False}
-    if not all(provenance_only(change, paths.agentic_root) for change in changes):
-        raise RuntimeError(REFUSAL)
     return {'applied': False, 'retained_provenance': [change['path'] for change in changes]}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--prepared-root', required=True, type=Path)
-    parser.add_argument('--instance-root', required=True, type=Path)
+    for option in ('--prepared-root', '--instance-root'):
+        parser.add_argument(option, required=True, type=Path)
     parser.add_argument('--recorded-store', action='store_true',
                         help='the store holds the record of extension tables; open it with that record')
     args = parser.parse_args(argv)

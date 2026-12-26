@@ -71,40 +71,65 @@ native executable, with equivalent access. Preserve the GPL and all third-party 
 separate application license terms do not apply to this helper/source.
 """
 
+_MAC_README = """# WhatsApp native helper corresponding source — Apple Silicon
+
+The native helper is GPL-3.0-only; third-party modules retain their original licenses. The separate Python adapter/UI is Apache 2.0.
+
+Use an Apple Silicon Mac with macOS 13+, Go 1.27.2, Python 3 and the Xcode command-line tools. Run ./build.sh ../whatsapp-build with a new build directory. The bundled module source and metadata allow a network-free build; no account or service is needed. Docker/Linux cannot cross-build this CGO helper for macOS.
+
+SOURCE-MANIFEST.json records the exact helper and source hashes. Supply this source archive alongside the downloads that carry the matching binary, with equivalent access. A notarized Qorqbot download carries a copy signed for Apple; SOURCE-MANIFEST.json records the unsigned build output that this source rebuilds.
+"""
+
+# (text of BUILD_SCRIPT, what a macOS archive has instead)
+_MAC_EDITS = (
+    ('set -eu', 'set -eu\n[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] '
+                '|| { echo "Build on an Apple Silicon Mac" >&2; exit 1; }'),
+    ('cd "$source_dir"', 'export GOOS=darwin GOARCH=arm64 MACOSX_DEPLOYMENT_TARGET=13.0\n'
+                         'export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=13.0"\n'
+                         'export CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=13.0"\n'
+                         'cd "$source_dir"'),
+    ('sha256sum "$build_dir/whatsapp-personal"',
+     'python3 -c \'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())\' '
+     '"$build_dir/whatsapp-personal"'),
+)
+
 
 def checksum(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def module_records(path):
+    """Yields the concatenated JSON objects that "go list -m -json" writes."""
     decoder = json.JSONDecoder()
-    text = path.read_text()
-    while text.strip():
-        text = text.lstrip()
-        value, offset = decoder.raw_decode(text)
+    text = path.read_text().lstrip()
+    while text:
+        value, end = decoder.raw_decode(text)
         yield value
-        text = text[offset:]
+        text = text[end:].lstrip()
+
+
+def _anonymous(info):
+    info.uid = info.gid = info.mtime = 0
+    info.uname = info.gname = ''
+    return info
 
 
 def build_source_archive(source, native, output, image, *, target="linux-x86_64", module_cache_prefix="/build/modules"):
     version = tomllib.loads((source / 'code/pyproject.toml').read_text())['project']['version']
     if target not in {'linux-x86_64', 'macos-arm64'}:
         raise ValueError('Unsupported helper source target')
+    mac = target == 'macos-arm64'
     name = f'qorqut-whatsapp-{version}-{target}-source'
-    documented = name + '.tar.gz'
-    if documented not in (source / 'SOURCE-AVAILABILITY.md').read_text():
+    if f'{name}.tar.gz' not in (source / 'SOURCE-AVAILABILITY.md').read_text():
         raise ValueError('Update SOURCE-AVAILABILITY.md for the connector version before building')
-    tree = output / name
-    archive = output / (name + '.tar.gz')
+    tree, archive = output / name, output / f'{name}.tar.gz'
     if tree.exists() or archive.exists():
         raise ValueError('Source output already exists; use a fresh output directory')
     output.mkdir(parents=True, exist_ok=True)
-    # First-party developer tests stay out, as README-SOURCE.md states; go build never reads them.
     shutil.copytree(source / 'native', tree, ignore=shutil.ignore_patterns('.git', '__pycache__', '*_test.go'))
     modules = []
     for record in module_records(native / 'modules.json'):
-        # Unfetched graph-only/test-only requirements have metadata but no used source.
-        if record.get('Main') or not record.get('Dir'):
+        if record.get('Main') or not record.get('Dir'):  # without Dir: only in the module graph, no source fetched
             continue
         if record.get('Replace'):
             raise ValueError('Module replacements need explicit corresponding-source handling')
@@ -116,36 +141,24 @@ def build_source_archive(source, native, output, image, *, target="linux-x86_64"
     cache = native / 'modules/cache/download'
     for path in cache.rglob('*'):
         if path.is_file() and path.suffix in {'.mod', '.info', '.ziphash'}:
-            metadata_target = tree / 'GO-MODULE-METADATA' / path.relative_to(cache)
-            metadata_target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, metadata_target)
-    build_script = BUILD_SCRIPT
-    if target == 'macos-arm64':
-        build_script = build_script.replace('set -eu', 'set -eu\n[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo "Build on an Apple Silicon Mac" >&2; exit 1; }', 1)
-        build_script = build_script.replace('cd "$source_dir"', 'export GOOS=darwin GOARCH=arm64 MACOSX_DEPLOYMENT_TARGET=13.0\nexport CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=13.0"\nexport CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=13.0"\ncd "$source_dir"', 1)
-        build_script = build_script.replace('sha256sum "$build_dir/whatsapp-personal"', 'python3 -c \'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())\' "$build_dir/whatsapp-personal"')
-    (tree / 'build.sh').write_text(build_script)
-    (tree / 'build.sh').chmod(0o755)
-    readme = README.replace('all 29 linked Go', f'all {len(modules)} linked Go')
-    old_image = 'golang@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61'
-    if target == 'macos-arm64':
-        readme = ("# WhatsApp native helper corresponding source — Apple Silicon\n\n"
-                  "The native helper is GPL-3.0-only; third-party modules retain their original licenses. "
-                  "The separate Python adapter/UI is Apache 2.0.\n\n"
-                  "Use an Apple Silicon Mac with macOS 13+, Go 1.27.2, Python 3 and the Xcode command-line tools. "
-                  "Run ./build.sh ../whatsapp-build with a new build directory. The bundled module source and "
-                  "metadata allow a network-free build; no account or service is needed. Docker/Linux cannot "
-                  "cross-build this CGO helper for macOS.\n\n"
-                  "SOURCE-MANIFEST.json records the exact helper and source hashes. "
-                  "Supply this source archive alongside the downloads that carry the matching binary, with equivalent access. "
-                  "A notarized Qorqbot download carries a copy signed for Apple; SOURCE-MANIFEST.json records the unsigned "
-                  "build output that this source rebuilds.\n")
+            copy = tree / 'GO-MODULE-METADATA' / path.relative_to(cache)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, copy)
+    script = BUILD_SCRIPT
+    if mac:
+        for old, new in _MAC_EDITS:
+            script = script.replace(old, new, 1)
+        readme = _MAC_README
     else:
-        readme = readme.replace(old_image, image).replace('docker run --rm --network none', 'docker run --rm --platform linux/amd64 --network none')
+        readme = README.replace('all 29 linked Go', f'all {len(modules)} linked Go').replace(
+            'golang@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61', image).replace(
+            'docker run --rm --network none', 'docker run --rm --platform linux/amd64 --network none')
+    (tree / 'build.sh').write_text(script)
+    (tree / 'build.sh').chmod(0o755)
     (tree / 'README-SOURCE.md').write_text(readme)
     manifest = {'format': 1, 'helper_sha256': checksum(native / 'whatsapp-personal'),
                 'first_party_source_license': 'GPL-3.0-only', 'modules': modules,
-                'build': {'platform': 'darwin/arm64' if target == 'macos-arm64' else 'linux/amd64', 'go': '1.27.2', 'CGO_ENABLED': '1',
+                'build': {'platform': 'darwin/arm64' if mac else 'linux/amd64', 'go': '1.27.2', 'CGO_ENABLED': '1',
                           'flags': ['-trimpath', '-buildvcs=false'], 'go_image': image},
                 'files': []}
     for path in sorted(tree.rglob('*')):
@@ -154,18 +167,11 @@ def build_source_archive(source, native, output, image, *, target="linux-x86_64"
         if path.is_file():
             manifest['files'].append({'path': str(path.relative_to(tree)), 'sha256': checksum(path)})
     (tree / 'SOURCE-MANIFEST.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    with archive.open('xb') as stream:
-        with gzip.GzipFile(fileobj=stream, mode='wb', filename='', mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode='w') as tar:
-                for path in [tree, *sorted(tree.rglob('*'))]:
-                    info = tar.gettarinfo(str(path), arcname=str(path.relative_to(output)))
-                    info.uid = info.gid = info.mtime = 0
-                    info.uname = info.gname = ''
-                    if path.is_file():
-                        with path.open('rb') as body:
-                            tar.addfile(info, body)
-                    else:
-                        tar.addfile(info)
+    with (archive.open('xb') as stream,
+          gzip.GzipFile(fileobj=stream, mode='wb', filename='', mtime=0) as compressed,
+          tarfile.open(fileobj=compressed, mode='w') as tar):
+        for path in [tree, *sorted(tree.rglob('*'))]:
+            tar.add(path, str(path.relative_to(output)), recursive=False, filter=_anonymous)
     return archive
 
 
@@ -176,9 +182,11 @@ def main():
     parser.add_argument('--target', choices=['linux-x86_64', 'macos-arm64'], default='linux-x86_64')
     args = parser.parse_args()
     from build import IMAGE
-    archive = build_source_archive(Path(__file__).resolve().parents[1],
-                                   args.native_build.resolve(), args.output.resolve(), IMAGE if args.target == 'linux-x86_64' else None,
-                                   target=args.target, module_cache_prefix='/build/modules' if args.target == 'linux-x86_64' else str(args.native_build.resolve()/'modules'))
+    linux = args.target == 'linux-x86_64'
+    native = args.native_build.resolve()
+    archive = build_source_archive(
+        Path(__file__).resolve().parents[1], native, args.output.resolve(), IMAGE if linux else None,
+        target=args.target, module_cache_prefix='/build/modules' if linux else str(native / 'modules'))
     print(json.dumps({'source_archive': str(archive), 'sha256': checksum(archive)}))
 
 

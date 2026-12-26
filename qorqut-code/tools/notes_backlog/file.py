@@ -12,9 +12,6 @@ Usage:
     python3 file.py --instance-root <path> --approved approved.csv --dry-run   # what would be filed
     python3 file.py --instance-root <path> --approved approved.csv --apply    # upload through the owner API
 """
-from __future__ import annotations
-
-import argparse
 import sys
 from pathlib import Path
 
@@ -25,102 +22,56 @@ REPORT_COLUMNS = ["project", "path", "note_path", "document_id", "outcome", "cod
 
 
 def note_route(slug, document_id):
-    """The dashboard's own upload route for one note: the project the note belongs to, then the note and its upload."""
     return f"/api/project/{slug}/notes/{document_id}/upload"
 
 
 def plan(connection, rows):
-    """The rows marked for Context, with their registered document ids; the rest are reported, never filed."""
     filed, reported = [], []
-    for row in rows:
-        if (row.get("file_to_context") or "").strip().casefold() != "yes":
-            continue
-        outcome = {"row": row, "project": (row.get("project") or "").strip(), "note_path": "", "document_id": ""}
-        project = common.project_of(connection, (row.get("project_id") or "").strip())
-        if project is None:
-            reported.append({**outcome, "outcome": "unknown_project", "code": "", "message":
-                             "no active project of this id"})
-            continue
-        outcome["project"] = project["slug"]
-        note_path = common.note_path(project, (row.get("path") or "").strip())
-        if note_path is None:
-            reported.append({**outcome, "outcome": "outside_project", "code": "", "message":
-                             "path is not below the project's folder"})
-            continue
-        outcome["note_path"] = note_path
+    marked = (row for row in rows if (row.get("file_to_context") or "").strip().casefold() == "yes")
+    for item, project in common.located(connection, marked, reported, document_id=""):
         found = connection.execute(
             "SELECT id, json_extract(metadata_json, '$.upload_id') AS upload_id FROM documents "
-            "WHERE project_id=? AND path=? AND archived=0", (project["id"], note_path)).fetchone()
+            "WHERE project_id=? AND path=? AND archived=0", (project["id"], item["note_path"])).fetchone()
         if found is None:
-            reported.append({**outcome, "outcome": "not_registered", "code": "", "message":
-                             "no documents row holds this path; register it first"})
+            reported.append(common.skipped(item, "not_registered", "no documents row holds this path; register it first"))
         elif found["upload_id"]:
-            reported.append({**outcome, "document_id": found["id"], "outcome": "already_filed", "code": "", "message":
-                             "the note already carries an upload"})
+            reported.append(common.skipped(item | {"document_id": found["id"]}, "already_filed",
+                                           "the note already carries an upload"))
         else:
-            filed.append({**outcome, "document_id": found["id"], "project_id": project["id"]})
+            filed.append(item | {"document_id": found["id"], "project_id": project["id"]})
     return filed, reported
 
 
-def run(filed, reported, api, *, apply, report_path):
-    """Dry-run prints the plan; apply posts one upload per marked note. Both write the report."""
-    outcomes = [outcome_row(item, "planned") for item in filed]
-    for number, item in enumerate(filed):
-        if not apply:
-            continue
-        # A project note names its project: the upload refuses one without target_project_id.
-        status, envelope = api.post(note_route(item["project"], item["document_id"]), {"target_project_id": item["project_id"]})
-        # The dashboard route answers a successful upload with the note's own view (no ``status`` field), and an error
-        # with the usual error envelope.
-        if isinstance(status, int) and 200 <= status < 300 and isinstance(envelope, dict) and envelope.get("status") != "error":
-            ok, payload = True, envelope
-        else:
-            ok, payload = common.envelope_outcome(envelope)
-        code, message = ("", "") if ok else (payload if isinstance(payload, tuple) else ("error", "no message"))
-        # The service refuses a re-submission of the same version with a conflict: that is the filed state.
-        outcome = "filed" if ok else ("already_filed" if code == "conflict" else "error")
-        outcomes[number] = outcome_row(item, outcome, code, message)
-    outcomes += [outcome_row(item, item.get("outcome", "skipped"), item.get("code", ""), item.get("message", ""))
-                 for item in reported]
-    if report_path:
-        common.write_report(report_path, outcomes, REPORT_COLUMNS)
-    counts = {}
-    for outcome in outcomes:
-        counts[outcome["outcome"]] = counts.get(outcome["outcome"], 0) + 1
-    summary = ", ".join(f"{count} {name}" for name, count in sorted(counts.items())) or "nothing marked for Context"
-    mode = "applied through " + api.base if apply else "dry run (nothing was sent)"
-    print(f"{len(filed)} notes to file, {len(reported)} skipped -> {summary} ({mode})")
-    for outcome in outcomes:
-        if outcome["outcome"] not in ("planned", "filed", "already_filed"):
-            print(f"  {outcome['outcome']}: {outcome['path']} — {outcome['message']}")
-    return 0
-
-
 def outcome_row(item, outcome, code="", message=""):
-    row = item["row"]
-    return {"project": item["project"], "path": row.get("path", ""), "note_path": item.get("note_path", ""),
+    return {"project": item["project"], "path": item["row"].get("path", ""), "note_path": item.get("note_path", ""),
             "document_id": item.get("document_id", ""), "outcome": outcome, "code": code, "message": message}
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="File the approved backlog rows into Context through the owner API.",
-                                     epilog=__doc__)
-    common.add_instance_root(parser)
-    parser.add_argument("--approved", required=True, help="The approved backlog CSV")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true", help="Show what would be filed; send nothing")
-    mode.add_argument("--apply", action="store_true", help="Upload through the owner API")
-    parser.add_argument("--api", default=common.DEFAULT_API, help=f"The service origin (default {common.DEFAULT_API})")
-    parser.add_argument("--report", help="A CSV file the full per-row report is written to")
-    arguments = parser.parse_args(argv)
+def run(filed, reported, api, *, apply, report_path):
+    outcomes = [] if apply else [outcome_row(item, "planned") for item in filed]
+    for item in filed if apply else ():
+        # The upload of a project's note is refused without target_project_id.
+        status, envelope = api.post(note_route(item["project"], item["document_id"]),
+                                    {"target_project_id": item["project_id"]})
+        # A successful upload answers with the note's own view, which has no "status"; errors use the usual envelope.
+        accepted = (isinstance(status, int) and 200 <= status < 300 and isinstance(envelope, dict)
+                    and envelope.get("status") != "error")
+        ok, payload = (True, envelope) if accepted else common.envelope_outcome(envelope)
+        if ok:
+            outcomes.append(outcome_row(item, "filed"))
+        else:
+            # "conflict" refuses a second submission of the same version, so the note is filed.
+            outcomes.append(outcome_row(item, "already_filed" if payload[0] == "conflict" else "error", *payload))
+    return common.report(outcomes, reported, outcome_row, heading=f"{len(filed)} notes to file",
+                         idle="nothing marked for Context", settled=("planned", "filed", "already_filed"),
+                         api=api, apply=apply, report_path=report_path, columns=REPORT_COLUMNS)
 
-    connection = common.connect(arguments.instance_root)
-    try:
-        filed, reported = plan(connection, common.read_rows(arguments.approved))
-    finally:
-        connection.close()
-    return run(filed, reported, common.OwnerApi(arguments.api), apply=arguments.apply,
-               report_path=arguments.report)
+
+def main(argv=None):
+    parser = common.script_parser("File the approved backlog rows into Context through the owner API.", __doc__,
+                                  "Show what would be filed; send nothing", "Upload through the owner API")
+    arguments, filed, reported = common.planned_rows(parser, argv, plan)
+    return run(filed, reported, common.OwnerApi(arguments.api), apply=arguments.apply, report_path=arguments.report)
 
 
 if __name__ == "__main__":

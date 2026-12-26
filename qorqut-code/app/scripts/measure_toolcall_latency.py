@@ -5,8 +5,6 @@ No live instance, agents, providers or operational records are opened. Compare
 the same script on both revisions; CPU time and work counts complement wall
 time on a busy host. These microbenchmarks are not production latency claims.
 """
-from __future__ import annotations
-
 import argparse
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -47,9 +45,10 @@ def local_cdp():
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.daemon_threads = True
-    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=.02), daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
     thread.start()
     try:
         yield f'http://127.0.0.1:{server.server_port}'
@@ -60,7 +59,7 @@ def local_cdp():
 
 
 def measure(call, rounds):
-    expected = call()  # cold validation and warmup are excluded
+    expected = call()
     walls, cpus = [], []
     for _ in range(rounds):
         wall, cpu = time.perf_counter(), time.process_time()
@@ -82,8 +81,7 @@ def fixture(directory):
     root, state = directory / "authored", directory / "state"
     layer = AgenticLayer.initialize(root, state)
     shutil.copytree(REPO / "qorqut-agentic/src/qorqut_agentic/resources/defaults", root, dirs_exist_ok=True)
-    # Only the instruction read plumbing is exercised; this is not an authority
-    # fixture. The real catalog, files, validation and host projection all run.
+    # Instruction read plumbing only, not an authority fixture, hence no __init__.
     view = HostAgenticView.__new__(HostAgenticView)
     view._layer = layer
     prefix = "operations/runtime-instructions/"
@@ -95,10 +93,9 @@ def fixture(directory):
 
 
 def config_resolver():
-    data = {"scope": {"kind": "ecosystem",
-                       "global_capabilities": ["read_global_context"]},
-            "project_id": None, "profile_revision": 1, "role": {"id": "worker", "version": "1",
-            "digest": "sha256:" + "a" * 64, "kind": "role"}, "plugins": [],
+    data = {"scope": {"kind": "ecosystem", "global_capabilities": ["read_global_context"]},
+            "project_id": None, "profile_revision": 1,
+            "role": {"id": "worker", "version": "1", "digest": "sha256:" + "a" * 64, "kind": "role"}, "plugins": [],
             "effective_config_id": "synthetic", "preparation": {}, "delivery": None,
             "context_refresh_required": False, "mandatory_context": {"rendered": "instruction\n" * 5000},
             "tools": [{"canonical_operation": f"synthetic_{i}", "available": True,
@@ -107,7 +104,7 @@ def config_resolver():
     resolver = AgentConfigResolver.__new__(AgentConfigResolver)
     resolver._lock, resolver._cache = threading.RLock(), OrderedDict()
     resolver._snapshot = lambda *_: {"cache_key": "synthetic", "registration": None,
-                                    "agentic_catalog_revision": "synthetic"}
+                                     "agentic_catalog_revision": "synthetic"}
     resolver._compose = lambda *_a, **_kw: config
     resolver.check_agentic_revision = lambda *_: None
     return resolver
@@ -124,23 +121,24 @@ def main():
         root, layer, view = fixture(Path(directory))
 
         def inventory():
-            source = DiskSource(SafeTree(root))
-            return tuple(sorted((name, value.sha256) for name, value in source.files.items()))
+            files = DiskSource(SafeTree(root)).files
+            return tuple(sorted((name, value.sha256) for name, value in files.items()))
 
         def snapshot():
             with layer.catalog.read_snapshot() as revision:
-                result = layer.catalog.list()
-            return revision, result
+                listed = layer.catalog.list()
+            return revision, listed
 
         resolver = config_resolver()
+        cases = {
+            "inventory": inventory, "catalog_snapshot": snapshot,
+            "runtime_instruction": lambda: view.runtime_instructions().render("attention-board-transition"),
+            "cached_config": lambda: resolver._resolve_agent_config(None, include_preparation=False).effective_config_id,
+            "browser_health": lambda: cdp_healthy(endpoint),
+        }
         result = {"fixture": "bundled instructions; synthetic 400-tool config; no live data",
                   "instruction_files": len(inventory()), "cases": {}}
-        for name, call in (
-            ("inventory", inventory), ("catalog_snapshot", snapshot),
-            ("runtime_instruction", lambda: view.runtime_instructions().render("attention-board-transition")),
-            ("cached_config", lambda: resolver._resolve_agent_config(None, include_preparation=False).effective_config_id),
-            ("browser_health", lambda: cdp_healthy(endpoint)),
-        ):
+        for name, call in cases.items():
             result["cases"][name] = measure(call, args.rounds)
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output:

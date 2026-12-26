@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Install a checksummed local connector bundle while this folder is stopped."""
-from __future__ import annotations
-
 import argparse
 import ast
 import hashlib
@@ -18,118 +16,146 @@ import zipfile
 
 try:
     import fcntl
-except ImportError:             # Windows has no fcntl; take_lock uses the installed layer's lock there
+except ImportError:  # Windows: take_lock uses the installed layer's lock there
     fcntl = None
 
-
-def take_lock(stream):
-    """Hold the file's exclusive lock without waiting; a holder already there raises ``BlockingIOError``."""
-    if fcntl is None:
-        from qorqut_system import locks
-        locks.acquire(stream, exclusive=True, wait=False)
-    else:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-# Every extension that ships with the app is a built-in extension folder (nothing selects it), so no bundle installs one: no
-# extension id has a factory here until one is released as a bundle of today's kind.
+# Empty: no connector is released as a bundle of this kind today.
 FACTORIES = {}
 
 
+def take_lock(stream):
+    """Non-blocking exclusive lock; BlockingIOError when it is held."""
+    if fcntl:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        from qorqut_system import locks
+        locks.acquire(stream, exclusive=True, wait=False)
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _shared_checks():
-    """The bundle and wheel checks this installer shares with the app, read from the app source beside this file."""
+    """The bundle and wheel checks shared with the app; this file also runs alone as runtime/extension_install.py."""
     here = Path(__file__).absolute().parent
-    for path in (here / 'src/qorqut-code/app/qorqut/bootstrap/extension_bundle.py',  # runtime/extension_install.py
-                 here.parent.parent / 'app/qorqut/bootstrap/extension_bundle.py'):  # tools/distribution in a checkout
+    for base in (here / 'src/qorqut-code', here.parent.parent):
+        path = base / 'app/qorqut/bootstrap/extension_bundle.py'
         if path.is_file():
-            spec = importlib.util.spec_from_file_location('qorqut_extension_bundle_checks', path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
+            return _load('qorqut_extension_bundle_checks', path)
     raise ImportError('The app source with the extension bundle checks is missing')
 
 
 _shared = _shared_checks()
-LIMIT, canonical_name, checksum, unique_object = _shared.LIMIT, _shared.canonical_name, _shared.checksum, _shared.unique_object
-plain, relative, inspect_wheel = _shared.plain, _shared.relative, _shared.inspect_wheel
+LIMIT = _shared.LIMIT
+canonical_name = _shared.canonical_name
+checksum = _shared.checksum
+unique_object = _shared.unique_object
+plain = _shared.plain
+relative = _shared.relative
+inspect_wheel = _shared.inspect_wheel
 
 
 def read_json(path):
     return json.loads(Path(path).read_text(), object_pairs_hook=unique_object)
 
 
+def _matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value)
+
+
+def _digest(stream):
+    return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
 def manifest(value):
-    if not isinstance(value, dict) or set(value) != {'format', 'id', 'version', 'factory', 'wheels'} or type(value['format']) is not int or value['format'] != 1:
+    if not (isinstance(value, dict) and set(value) == {'format', 'id', 'version', 'factory', 'wheels'}
+            and type(value['format']) is int and value['format'] == 1):
         raise ValueError('Unsupported extension manifest')
     if value['id'] not in FACTORIES or value['factory'] != FACTORIES[value['id']]:
         raise ValueError('Unsupported extension factory')
-    if not isinstance(value['version'], str) or not re.fullmatch(r'[A-Za-z0-9.!+_-]{1,64}', value['version']):
+    if not _matches(r'[A-Za-z0-9.!+_-]{1,64}', value['version']):
         raise ValueError('Invalid extension version')
     wheels = value['wheels']
     if not isinstance(wheels, list) or not 1 <= len(wheels) <= 100:
         raise ValueError('Extension bundle must contain 1–100 wheels')
     names = set()
     for wheel in wheels:
-        if (not isinstance(wheel, dict) or set(wheel) != {'filename', 'sha256'}
-                or not isinstance(wheel['filename'], str) or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.whl', wheel['filename'])
-                or len(wheel['filename']) > 255 or wheel['filename'] in names
-                or not isinstance(wheel['sha256'], str) or not re.fullmatch(r'[a-f0-9]{64}', wheel['sha256'])):
+        if not (isinstance(wheel, dict) and set(wheel) == {'filename', 'sha256'}
+                and _matches(r'[A-Za-z0-9_.+-]+\.whl', wheel['filename']) and len(wheel['filename']) <= 255
+                and wheel['filename'] not in names and _matches(r'[a-f0-9]{64}', wheel['sha256'])):
             raise ValueError('Invalid or duplicate wheel declaration')
         names.add(wheel['filename'])
     return value
 
 
 def inspect_bundle(archive, expected, destination=None):
-    """Verify the same open file before reading; extract regular declared files only."""
+    """Verifies the very file it then reads; extracts to destination only the declared regular files."""
     if not re.fullmatch(r'[a-f0-9]{64}', expected):
         raise ValueError('Supply the exact lowercase SHA-256 of the bundle')
     with Path(archive).open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+        if _digest(stream) != expected:
             raise ValueError('Extension bundle checksum mismatch')
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:gz') as tar:
             members = tar.getmembers()
-            if len(members) > 110 or sum(m.size for m in members) > LIMIT:
+            if len(members) > 110 or sum(member.size for member in members) > LIMIT:
                 raise ValueError('Extension bundle exceeds extraction limits')
             indexed = _shared.index_members(members, directories=('wheels',))
             header = indexed.get('EXTENSION.json')
             if header is None or not header.isfile() or header.size > 65536:
                 raise ValueError('Missing or oversized EXTENSION.json')
             value = manifest(json.loads(tar.extractfile(header).read(), object_pairs_hook=unique_object))
-            allowed = {'EXTENSION.json', 'wheels', *('wheels/' + w['filename'] for w in value['wheels'])}
-            if set(indexed) - allowed or not (allowed - {'wheels'}) <= indexed.keys():
+            wheels = {'wheels/' + wheel['filename']: wheel['sha256'] for wheel in value['wheels']}
+            required = {'EXTENSION.json', *wheels}
+            if not required <= indexed.keys() <= required | {'wheels'}:
                 raise ValueError('Archive contents differ from the extension manifest')
-            for wheel in value['wheels']:
-                member = indexed['wheels/' + wheel['filename']]
-                if not member.isfile():
+            for name, declared in wheels.items():
+                if not indexed[name].isfile():
                     raise ValueError('A wheel must be an ordinary file')
-                with tar.extractfile(member) as body:
-                    actual = hashlib.file_digest(body, 'sha256').hexdigest()
-                if actual != wheel['sha256']:
-                    raise ValueError('Wheel checksum mismatch')
+                with tar.extractfile(indexed[name]) as body:
+                    if _digest(body) != declared:
+                        raise ValueError('Wheel checksum mismatch')
             if destination is not None:
                 _shared.extract(tar, indexed, destination)
             return value
 
 
+def _renders(code, site, extension_id, name, parameters):
+    """Whether the definition at the dotted site calls render(_, extension_id, name, **parameters)."""
+    nodes = [code]
+    for symbol in site.split('.'):
+        nodes = [child for node in nodes for child in getattr(node, 'body', ())
+                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == symbol]
+    return any(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'render'
+        and len(call.args) == 3 and {keyword.arg for keyword in call.keywords} == parameters
+        and all(isinstance(argument, ast.Constant) and argument.value == wanted
+                for argument, wanted in zip(call.args[1:], (extension_id, name)))
+        for node in nodes for call in ast.walk(node))
+
+
 def inspect_resources(path, extension_id):
-    """Check the selected wheel's managed instruction contract before installing code."""
+    """Checks the wheel's instruction contract; returns the entries whose prose the host's Agentic library supplies."""
     package = 'qorqut_' + extension_id
-    index_name = package + '/resources/index.json'
+    factory, prefix = package + '/extension.py', package + '/resources/'
     with zipfile.ZipFile(path) as wheel:
         names = set(wheel.namelist())
-        if index_name not in names or package + '/extension.py' not in names:
+        if not {prefix + 'index.json', factory} <= names:
             raise ValueError('Connector wheel lacks its instruction index or factory')
-        raw = wheel.read(index_name)
-        if len(raw) > 1024 * 1024:
+        raw = wheel.read(prefix + 'index.json')
+        if len(raw) > 1 << 20:
             raise ValueError('Instruction index exceeds its limit')
         index = json.loads(raw, object_pairs_hook=unique_object)
-        if (not isinstance(index, dict) or set(index) != {'schema_version', 'entries'}
-                or type(index['schema_version']) is not int or index['schema_version'] not in (1, 2)
-                or not isinstance(index['entries'], list) or not 1 <= len(index['entries']) <= 64):
+        if not (isinstance(index, dict) and set(index) == {'schema_version', 'entries'}
+                and type(index['schema_version']) is int and index['schema_version'] in (1, 2)
+                and isinstance(index['entries'], list) and 1 <= len(index['entries']) <= 64):
             raise ValueError('Invalid connector instruction index')
-        agentic_supplied = index['schema_version'] == 2
-        code = ast.parse(wheel.read(package + '/extension.py').decode())
+        supplied = index['schema_version'] == 2
+        code = ast.parse(wheel.read(factory).decode())
         if not any(isinstance(node, ast.FunctionDef) and node.name == 'create' for node in code.body):
             raise ValueError('Connector factory is missing')
         declared, ids = set(), set()
@@ -137,44 +163,33 @@ def inspect_resources(path, extension_id):
             if not isinstance(entry, dict) or set(entry) != {'id', 'path', 'parameters', 'source_site'}:
                 raise ValueError('Invalid instruction declaration')
             name = entry['path']
-            if (not isinstance(name, str) or not name.startswith(index_name.rsplit('/', 1)[0] + '/') or not name.endswith('.md')
-                    or (name in names if agentic_supplied else name not in names)
-                    or name in declared or not isinstance(entry['id'], str) or entry['id'] in ids
-                    or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', entry['id'])):
+            # A version 2 wheel must not carry the prose itself; a version 1 wheel must.
+            if not (isinstance(name, str) and name.startswith(prefix) and name.endswith('.md')
+                    and (name in names) != supplied and name not in declared and isinstance(entry['id'], str)
+                    and entry['id'] not in ids and re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', entry['id'])):
                 raise ValueError('Missing or duplicate declared instruction resource')
             relative(name)
-            if not agentic_supplied:
+            if not supplied:
                 body = wheel.read(name)
-                if len(body) > 1024 * 1024:
+                if len(body) > 1 << 20:
                     raise ValueError('Instruction resource exceeds its limit')
                 body.decode()
-            parameters = entry['parameters']
-            if (not isinstance(parameters, list) or any(not isinstance(p, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]*', p) for p in parameters)
-                    or len(parameters) != len(set(parameters)) or not isinstance(entry['source_site'], str)
-                    or not entry['source_site'].startswith(package + '/extension.py:')):
+            parameters, site = entry['parameters'], entry['source_site']
+            if not (isinstance(parameters, list) and all(_matches(r'[A-Z][A-Z0-9_]*', item) for item in parameters)
+                    and len(parameters) == len(set(parameters))
+                    and isinstance(site, str) and site.startswith(factory + ':')):
                 raise ValueError('Invalid instruction call-site declaration')
-            nodes = [code]
-            for symbol in entry['source_site'].split(':', 1)[1].split('.'):
-                nodes = [child for node in nodes for child in getattr(node, 'body', ())
-                         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == symbol]
-            calls = [call for node in nodes for call in ast.walk(node) if isinstance(call, ast.Call)
-                     and isinstance(call.func, ast.Name) and call.func.id == 'render' and len(call.args) == 3
-                     and isinstance(call.args[1], ast.Constant) and call.args[1].value == extension_id
-                     and isinstance(call.args[2], ast.Constant) and call.args[2].value == name
-                     and {keyword.arg for keyword in call.keywords} == set(parameters)]
-            if not calls:
+            if not _renders(code, site.split(':', 1)[1], extension_id, name, set(parameters)):
                 raise ValueError('Instruction renderer does not match its declared source site')
-            declared.add(name); ids.add(entry['id'])
-        prefix = index_name.rsplit('/', 1)[0] + '/'
+            declared.add(name)
+            ids.add(entry['id'])
         if any(name.startswith(prefix) and name.endswith('.md') and name not in declared for name in names):
             raise ValueError('Connector has undeclared instruction resources')
-        # Version 2 binds prose supplied by the host's Agentic library. Older
-        # installers reject this index before installing a wheel. The current
-        # installer verifies every binding against its core before any pip write.
-        return index['entries'] if agentic_supplied else []
+        return index['entries'] if supplied else []
 
 
-CHECK_AGENTIC_SOURCES = r'''
+# Run by the runtime's Python. The contract fixes both texts byte for byte: do not reformat them.
+_CHECK_SOURCES = r'''
 import json,sys
 from qorqut_agentic.behavior.sources import seed_bytes
 from qorqut.agentic.text import render_text
@@ -184,9 +199,7 @@ for entry in entries:
     render_text(body.decode('utf-8'),entry['parameters'],{name:'' for name in entry['parameters']})
 print(json.dumps({'verified':len(entries)}))
 '''
-
-
-CHECK_ENVIRONMENT = r'''
+_CHECK_ENVIRONMENT = r'''
 import importlib.metadata as m,json,sys
 from pathlib import Path
 from pip._vendor.packaging.requirements import Requirement
@@ -242,14 +255,31 @@ print(json.dumps({'installed_before':before}))
 
 
 def load_launcher(runtime):
-    spec = importlib.util.spec_from_file_location('qorqbot_native_launcher', runtime / 'launch.py')
-    launcher = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(launcher)
-    return launcher
+    return _load('qorqbot_native_launcher', runtime / 'launch.py')
 
 
-def installation_processes(root):
-    return load_launcher(root / 'runtime').installation_processes(root)
+def _lock_or_refuse(stream, refusal):
+    try:
+        take_lock(stream)
+    except BlockingIOError:
+        raise ValueError(refusal) from None
+
+
+def _private(info):
+    return info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def _configuration(config):
+    if config is None:
+        return {}
+    config = plain(config)
+    info = config.stat()
+    if not (stat.S_ISREG(info.st_mode) and _private(info) and info.st_size <= 65536):
+        raise ValueError('Extension config must be a private JSON file owned by this user')
+    configured = read_json(config)
+    if not isinstance(configured, dict):
+        raise ValueError('Extension config must be a JSON object')
+    return configured
 
 
 def install(root, archive, expected, *, config=None, resume=False):
@@ -258,47 +288,46 @@ def install(root, archive, expected, *, config=None, resume=False):
     value = inspect_bundle(archive, expected)
     launcher = load_launcher(runtime)
     os.umask(0o077)
-    run_dir = plain(root / '.run')
-    run_dir.mkdir(mode=0o700, exist_ok=True)
-    with plain(run_dir / 'app.lock').open('a') as app_lock:
-        try:
-            take_lock(app_lock)
-        except BlockingIOError:
-            raise ValueError('Stop Qorqbot before installing an extension') from None
+    running = plain(root / '.run')
+    running.mkdir(mode=0o700, exist_ok=True)
+    with plain(running / 'app.lock').open('a') as app_lock:
+        _lock_or_refuse(app_lock, 'Stop Qorqbot before installing an extension')
         launcher.require_completed_update(root)
         lifetime = plain(instance / 'operations/.runtime/instance-lifetime.lock')
-        instance_lock = None
+        instance_lock = journal = None
         try:
             if lifetime.parent.is_dir():
                 instance_lock = lifetime.open('a')
-                try:
-                    take_lock(instance_lock)
-                except BlockingIOError:
-                    raise ValueError('Stop the running instance before installing an extension') from None
+                _lock_or_refuse(instance_lock, 'Stop the running instance before installing an extension')
             env = launcher.environment(root, runtime / 'setup-state')
             for key in ('PIP_TARGET', 'PIP_PREFIX', 'PIP_ROOT', 'PIP_USER', 'PYTHONUSERBASE'):
                 env.pop(key, None)
             env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX='1')
             launcher.require_no_terminal_agents(root, env)
             launcher.stop_managed_hosts(root, env)
-            # macOS process inspection uses the verified app environment's
-            # psutil library. A fresh download has no such environment yet.
+            # macOS process inspection needs psutil from the prepared environment, which a fresh download lacks.
             launcher.prepare(root, env)
             launcher.stop_agent_browsers(root)
-            if installation_processes(root):
-                raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before installing an extension')
+            if load_launcher(runtime).installation_processes(root):
+                raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before '
+                                 'installing an extension')
             launcher.initialize(root, env)
             if instance_lock is None:
                 instance_lock = lifetime.open('a')
                 take_lock(instance_lock)
+
             base = plain(runtime / 'optional-install')
             base.mkdir(mode=0o700, exist_ok=True)
-            for pending in base.glob('*/install.json'):
-                pending = plain(pending)
+            for pending in map(plain, base.glob('*/install.json')):
                 if pending.parent.name != expected and read_json(pending).get('phase') not in {'complete', 'refused'}:
                     raise ValueError('Another interrupted extension installation needs recovery first')
             stage = plain(base / expected)
             journal_path = plain(stage / 'install.json')
+
+            def record(**changes):
+                journal.update(changes)
+                launcher.save_json(journal_path, journal)
+
             if stage.exists():
                 if not resume or not journal_path.is_file():
                     raise ValueError('An extension installation already exists; use --resume with the identical bundle')
@@ -313,86 +342,81 @@ def install(root, archive, expected, *, config=None, resume=False):
                     raise ValueError('No interrupted installation exists for this bundle')
                 stage.mkdir(mode=0o700)
                 inspect_bundle(archive, expected, stage)
-                journal = {'format':1, 'bundle_sha256':expected, 'extension':value, 'phase':'staged', 'installed_before':None}
-                launcher.save_json(journal_path, journal)
-            wheels = []
+                journal = {'format': 1, 'bundle_sha256': expected, 'extension': value, 'phase': 'staged',
+                           'installed_before': None}
+                record()
+
+            wheels, staged = [], []
             for declaration in value['wheels']:
-                wheel_path = plain(stage / 'wheels' / declaration['filename'])
-                if checksum(wheel_path) != declaration['sha256']:
+                path = plain(stage / 'wheels' / declaration['filename'])
+                if checksum(path) != declaration['sha256']:
                     raise ValueError('Staged wheel checksum mismatch')
-                wheels.append(inspect_wheel(wheel_path))
-            by_name = {wheel['name']:wheel for wheel in wheels}
-            if len(by_name) != len(wheels) or by_name.get('qorqut-' + value['id'], {}).get('version') != value['version']:
+                staged.append(path)
+                wheels.append(inspect_wheel(path))
+            by_name = {wheel['name']: wheel for wheel in wheels}
+            connector = 'qorqut-' + value['id']
+            if len(by_name) != len(wheels) or by_name.get(connector, {}).get('version') != value['version']:
                 raise ValueError('Bundle has duplicate distributions or lacks its declared connector version')
-            managed_sources = inspect_resources(stage / 'wheels' / by_name['qorqut-' + value['id']]['filename'], value['id'])
-            if managed_sources:
-                check = subprocess.run([runtime / 'venv/bin/python', '-I', '-B', '-c', CHECK_AGENTIC_SOURCES, value['id']],
-                    input=json.dumps(managed_sources), env=env, cwd=root, capture_output=True, text=True)
-                if check.returncode or json.loads(check.stdout) != {'verified': len(managed_sources)}:
-                    raise ValueError('This core lacks the connector’s required Agentic instructions; update the core first')
-            if config is not None:
-                config = plain(config)
-                info = config.stat()
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 65536:
-                    raise ValueError('Extension config must be a private JSON file owned by this user')
-                configured = read_json(config)
-                if not isinstance(configured, dict):
-                    raise ValueError('Extension config must be a JSON object')
-            else:
-                configured = {}
-            config_directory = plain(instance / 'config/extension-inputs')
-            config_directory.mkdir(mode=0o700, exist_ok=True)
-            if config_directory.stat().st_uid != os.getuid() or config_directory.stat().st_mode & 0o077:
-                raise ValueError('Extension configuration directory must be private')
-            config_path = plain(config_directory / (expected + '.json'))
-            adoption_journal = plain(instance / 'config/extension-install.json')
-            if config_path.exists():
-                if read_json(config_path) != configured:
-                    admitted = (adoption_journal.exists() and
-                        read_json(adoption_journal).get('request', {}).get('bundle_sha256') == expected)
-                    if not resume or admitted:
-                        raise ValueError('Resume requires the identical admitted extension configuration')
-                    # Factory validation may reject config before the backend
-                    # records any request. Correcting that input is safe until
-                    # its schema/managed transaction has actually been admitted.
-                    launcher.save_json(config_path, configured)
-            else:
-                launcher.save_json(config_path, configured)
-            request = stage / 'dependency-check.json'
-            launcher.save_json(request, {'wheels':wheels, 'before':journal['installed_before']})
+
             python = runtime / 'venv/bin/python'
-            check = subprocess.run([python, '-I', '-B', '-c', CHECK_ENVIRONMENT, request], env=env, cwd=root, capture_output=True, text=True)
+
+            def isolated(*arguments, **options):
+                return subprocess.run([python, '-I', '-B', *arguments], env=env, cwd=root, **options)
+
+            def logged(name, *commands):
+                with plain(stage / name).open('ab') as log:
+                    for command in commands:
+                        isolated(*command, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+            sources = inspect_resources(stage / 'wheels' / by_name[connector]['filename'], value['id'])
+            if sources:
+                check = isolated('-c', _CHECK_SOURCES, value['id'], input=json.dumps(sources),
+                                 capture_output=True, text=True)
+                if check.returncode or json.loads(check.stdout) != {'verified': len(sources)}:
+                    raise ValueError('This core lacks the connector’s required Agentic instructions; '
+                                     'update the core first')
+            configured = _configuration(config)
+            inputs = plain(instance / 'config/extension-inputs')
+            inputs.mkdir(mode=0o700, exist_ok=True)
+            if not _private(inputs.stat()):
+                raise ValueError('Extension configuration directory must be private')
+            config_path = plain(inputs / f'{expected}.json')
+            adoption = plain(instance / 'config/extension-install.json')
+
+            def admitted():
+                return adoption.exists() and read_json(adoption).get('request', {}).get('bundle_sha256') == expected
+
+            if not config_path.exists():
+                launcher.save_json(config_path, configured)
+            elif read_json(config_path) != configured:
+                if admitted() or not resume:
+                    raise ValueError('Resume requires the identical admitted extension configuration')
+                # A rejected input may be corrected until the backend has recorded a request for it.
+                launcher.save_json(config_path, configured)
+
+            request = stage / 'dependency-check.json'
+            launcher.save_json(request, {'wheels': wheels, 'before': journal['installed_before']})
+            check = isolated('-c', _CHECK_ENVIRONMENT, request, capture_output=True, text=True)
             if check.returncode:
-                journal['phase'] = 'refused'
-                launcher.save_json(journal_path, journal)
+                record(phase='refused')
                 raise ValueError(check.stderr.strip() or 'Offline dependency validation failed')
-            journal['installed_before'] = json.loads(check.stdout)['installed_before']
-            journal['phase'] = 'installing-wheels'
-            launcher.save_json(journal_path, journal)
-            with plain(stage / 'pip.log').open('ab') as log:
-                subprocess.run([python, '-I', '-B', '-m', 'pip', 'install', '--no-index', '--no-deps', '--no-compile', '--force-reinstall',
-                                *(stage / 'wheels' / wheel['filename'] for wheel in wheels)],
-                               env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
-                subprocess.run([python, '-I', '-B', '-m', 'pip', 'check'], env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
-            journal['phase'] = 'applying'
-            launcher.save_json(journal_path, journal)
-            # The app lock remains held; the additive installer owns the instance
-            # lock and its schema/Agentic transaction, backups and resume journal.
-            instance_lock.close(); instance_lock = None
-            command = [python, '-I', '-B', '-m', 'qorqut.bootstrap.extension_install', '--prepared-root', runtime,
-                       '--instance-root', instance, '--factory', value['factory'], '--bundle-sha256', expected, '--config', config_path]
-            if resume and adoption_journal.exists() and read_json(adoption_journal).get('request', {}).get('bundle_sha256') == expected:
-                command.append('--resume')
-            with plain(stage / 'adoption.log').open('ab') as log:
-                subprocess.run(command, env=env, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
-            journal['phase'] = 'complete'
-            launcher.save_json(journal_path, journal)
+            record(installed_before=json.loads(check.stdout)['installed_before'], phase='installing-wheels')
+            logged('pip.log', ('-m', 'pip', 'install', '--no-index', '--no-deps', '--no-compile', '--force-reinstall',
+                               *staged), ('-m', 'pip', 'check'))
+            record(phase='applying')
+            # The additive installer takes the instance lock itself; the app lock stays held.
+            instance_lock.close()
+            instance_lock = None
+            logged('adoption.log', ('-m', 'qorqut.bootstrap.extension_install', '--prepared-root', runtime,
+                                    '--instance-root', instance, '--factory', value['factory'], '--bundle-sha256',
+                                    expected, '--config', config_path,
+                                    *(['--resume'] if resume and admitted() else [])))
+            record(phase='complete')
             print('Extension installed. Start Qorqbot normally; account setup remains explicit.')
             return 0
         except BaseException:
-            if 'journal' in locals() and journal.get('phase') in {'staged', 'refused'}:
-                journal['phase'] = 'refused'
-                launcher.save_json(journal_path, journal)
+            if journal is not None and journal.get('phase') in {'staged', 'refused'}:
+                record(phase='refused')
             raise
         finally:
             if instance_lock is not None:
@@ -405,13 +429,15 @@ def main(argv=None, *, root=None):
     parser.add_argument('--sha256', required=True)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--resume', action='store_true')
-    args = parser.parse_args(argv)
-    return install(root or Path(__file__).resolve().parent.parent, args.bundle, args.sha256, config=args.config, resume=args.resume)
+    options = parser.parse_args(argv)
+    return install(root or Path(__file__).resolve().parent.parent, options.bundle, options.sha256,
+                   config=options.config, resume=options.resume)
 
 
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, SyntaxError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
-        print('Qorqbot extension install: ' + str(error), file=sys.stderr)
+    except (OSError, ValueError, SyntaxError, RuntimeError, subprocess.SubprocessError, tarfile.TarError,
+            zipfile.BadZipFile) as error:
+        print(f'Qorqbot extension install: {error}', file=sys.stderr)
         raise SystemExit(1)

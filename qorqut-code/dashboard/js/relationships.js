@@ -1,164 +1,194 @@
-// Shared context catch-up for every item. Reads never acknowledge a relationship.
+// Shared context catch-up for every item; reading never acknowledges a relationship.
 const contextRoleLabel = role => String(role || 'related to').replace(/_/g, ' ');
-const contextItemType = item => item.material_type ? item.material_type.charAt(0).toUpperCase()+item.material_type.slice(1) : item.subtype === 'conversation' ? 'Conversation' : ({material:'Material',topic:'Topic',task:'Task',table:'Table',product:'Product',person:'Person',agent:'Agent'}[item.type] || item.type);
-const contextMaterialLabel = item => [item.origin,...(item.tags || [])].filter(Boolean).join(' · ');
-
-// Global scope keeps Global scope: items open through the existing Global task/email surfaces, never selectProject(null).
-async function contextOpenGlobalItem(item, beforeOpen) {
-  if (await beforeOpen?.() === false) return;
-  if (item.type === 'task') {
-    return taskOpenReference({id:item.id,project_id:null,label:item.label,task_type:item.task_type});
-  }
-  if (['email_conversations', 'email_messages'].includes(item.resource_type)) return historicalEmailOpen(item.label);
-  modal({title:esc(item.label || 'Related item'),stack:true,body:`<p class="muted">${esc(contextItemType(item))}</p>`,actions:[]});
-}
-
+const contextItemType = item => {
+  const {material_type: material, subtype, type} = item;
+  if (material) return material.charAt(0).toUpperCase() + material.slice(1);
+  if (subtype === 'conversation') return 'Conversation';
+  return {material: 'Material', topic: 'Topic', task: 'Task', table: 'Table', product: 'Product', person: 'Person', agent: 'Agent'}[type] || type;
+};
+// Without a project the item stays in Global scope (existing Global surfaces, never selectProject(null)).
 async function contextOpenItem(project, item, beforeOpen) {
-  if (!project) return contextOpenGlobalItem(item, beforeOpen);
   if (await beforeOpen?.() === false) return;
-  if (item.type === 'task') return taskOpenReference({id:item.id,label:item.label,task_type:item.task_type},project);
-  if (['email_conversations', 'email_messages'].includes(item.resource_type)) return historicalEmailOpen(item.label);
+  const {type, id, label, resource_type, path} = item;
+  if (type === 'task') {
+    return taskOpenReference({id, ...(project ? {} : {project_id: null}), label, task_type: item.task_type}, ...(project ? [project] : []));
+  }
+  if (['email_conversations', 'email_messages'].includes(resource_type)) return historicalEmailOpen(label);
+  if (!project) {
+    modal({title: esc(label || 'Related item'), stack: true, body: `<p class="muted">${esc(contextItemType(item))}</p>`, actions: []});
+    return;
+  }
   if (state.project !== project || state.scope === 'global') await selectProject(project);
-  if (item.type === 'topic' && item.path?.startsWith('context/')) {
-    state.ctx=item.path.slice(8).replace(/\/_topic\.md$/, '');
-    await goTab('context'); return;
+  const folder = type === 'topic' ? ['context/', /\/_topic\.md$/] : type === 'person' ? ['context/_people/', /\.md$/] : null;
+  if (folder && path?.startsWith(folder[0])) {
+    state.ctx = path.slice(8).replace(folder[1], '');
+    await goTab('context');
+  } else if (type === 'person') await editPersonDetails(project, id);
+  else {
+    await workOpenLink({project, error: error => say(error.message, {error: true})}, {resource_type: resource_type === 'context_entities' ? 'entity' : resource_type,
+      resource_id: id, current: {...item, kind: item.kind || item.subtype}, snapshot_json: item});
   }
-  if (item.type === 'person' && item.path?.startsWith('context/_people/')) {
-    state.ctx=item.path.slice(8).replace(/\.md$/, '');
-    await goTab('context'); return;
-  }
-  if (item.type === 'person') { await editPersonDetails(project, item.id); return; }
-  await workOpenLink({project, error:e=>say(e.message,{error:true})}, {resource_type:item.resource_type === 'context_entities' ? 'entity' : item.resource_type,
-    resource_id:item.id, current:{...item, kind:item.kind || item.subtype}, snapshot_json:item});
 }
-
-// Global relationships have no review or acknowledgment: only the authorized canonical links are listed.
-async function contextRelatedGlobal(host, item, beforeOpen) {
-  const edges=[];let cursor=null;
-  try {
-    do {
-      const page=await workCall(null,'relationships_list',{item,direction:'both',include_archived:false,limit:50,scope:'global',...(cursor?{cursor}:{})});
-      edges.push(...page.items);cursor=page.next_cursor;
-    } while(cursor && edges.length<200);
-  } catch(error) {
-    if(!host.isConnected)return;
-    const message=elt('span','muted',error.message);
-    const retry=elt('button','btn-line btn-sm','Try again');retry.type='button';
-    retry.onclick=()=>contextRelatedGlobal(host,item,beforeOpen);
-    host.replaceChildren(message,retry);return;
-  }
-  if(!host.isConnected)return;
-  host.replaceChildren();
-  const label=elt('span','muted',`${edges.length}${cursor?'+':''} related`);
-  if(!edges.length)label.dataset.empty='1';
-  const button=elt('button','btn-line btn-sm','Related context');button.type='button';
-  button.onclick=()=>modal({stack:true,title:'Related context',body:'<div class="context-review-panel"><div class="context-review-rows"></div></div>',onOpen:el=>{
-    const list=el.querySelector('.context-review-rows');
-    if(!edges.length)list.innerHTML='<p class="muted">No related context.</p>';
-    for(const edge of edges){
-      const other=edge.source?.type===item.type && edge.source?.id===item.id ? edge.target_item : edge.source_item;
-      const row=document.createElement('article');row.className='context-relation';
-      row.innerHTML=`<div class="context-relation-heading"><button type="button" class="context-source"${other?'':' disabled'}>${esc(other?.label || 'Unavailable context')}</button></div><div class="context-relation-role">${esc(contextRoleLabel(edge.role))}${other?' · '+esc(contextItemType(other)):''}</div>${edge.context?`<p>${esc(edge.context)}</p>`:''}`;
-      row.querySelector('.context-source').onclick=()=>contextOpenItem(null,other,async()=>{if(await beforeOpen?.()===false)return false;_modal?.close();}).catch(error=>say(error.message,{at:row,error:true}));
-      list.append(row);
-    }
-  }});
-  host.append(label,button);
-}
-
 async function contextRelatedChips(host, project, item, beforeOpen) {
-  if (!project) return contextRelatedGlobal(host, item, beforeOpen);
-  let data;
-  try { data = await workCall(project, 'context_reviews_list', {item, include_reviewed:true, limit:50}); }
-  catch (error) {
+  const again = () => contextRelatedChips(host, project, item, beforeOpen);
+  const button = () => Object.assign(elt('button', 'btn-line btn-sm', 'Related context'), {type: 'button'});
+  // Closes this dialog only once the caller agreed to leave.
+  const leave = async () => {
+    if (await beforeOpen?.() === false) return false;
+    _modal?.close();
+  };
+  let rows = [], next = null;
+  try {
+    if (project) ({items: rows, next_cursor: next} = await workCall(project, 'context_reviews_list', {item, include_reviewed: true, limit: 50}));
+    else {
+      do {
+        const page = await workCall(null, 'relationships_list', {item, direction: 'both', include_archived: false, limit: 50, scope: 'global', ...(next ? {cursor: next} : {})});
+        rows.push(...page.items);
+        next = page.next_cursor;
+      } while (next && rows.length < 200);
+    }
+  } catch (error) {
     if (!host.isConnected) return;
-    const message=elt('span','muted',error.message);
-    const retry=elt('button','btn-line btn-sm','Try again');retry.type='button';
-    retry.onclick=()=>contextRelatedChips(host,project,item,beforeOpen);
-    host.replaceChildren(message,retry);return;
+    const retry = button();
+    retry.textContent = 'Try again';
+    retry.onclick = again;
+    host.replaceChildren(elt('span', 'muted', error.message), retry);
+    return;
   }
   if (!host.isConnected) return;
-  host.replaceChildren();
-  const pending = data.items.filter(row=>row.pending).length;
-  const label = elt('span','muted',`${data.items.length}${data.next_cursor ? '+' : ''} related · ${pending}${data.next_cursor ? '+' : ''} pending`);
-  if (!data.items.length) label.dataset.empty = '1';
-  const button = elt('button','btn-line btn-sm','Related context'); button.type='button';
-  button.onclick=()=>modal({stack:true, title:'Related context', body:'<div class="context-review-panel"></div>',
-    onOpen:el=>contextReviewPanel(el.querySelector('.context-review-panel'),project,item,{beforeOpen:async()=>{
-      if(await beforeOpen?.()===false)return false;
-      _modal?.close();
-    },onChange:()=>contextRelatedChips(host,project,item,beforeOpen)})});
-  host.append(label,button);
+  const more = next ? '+' : '';
+  const pending = project ? ` · ${rows.filter(row => row.pending).length}${more} pending` : '';
+  const count = elt('span', 'muted', `${rows.length}${more} related${pending}`), open = button();
+  if (!rows.length) count.dataset.empty = '1';
+  const panel = '<div class="context-review-panel">';
+  open.onclick = () => modal({stack: true, title: 'Related context',
+    body: project ? `${panel}</div>` : `${panel}<div class="context-review-rows"></div></div>`,
+    onOpen: el => {
+      if (project) return contextReviewPanel(el.querySelector('.context-review-panel'), project, item, {beforeOpen: leave, onChange: again});
+      const list = el.querySelector('.context-review-rows');
+      if (!rows.length) list.innerHTML = '<p class="muted">No related context.</p>';
+      for (const edge of rows) {
+        const other = edge.source?.type === item.type && edge.source?.id === item.id ? edge.target_item : edge.source_item;
+        const article = Object.assign(document.createElement('article'), {className: 'context-relation'});
+        article.innerHTML = `<div class="context-relation-heading"><button type="button" class="context-source"${other ? '' : ' disabled'}>${esc(other?.label || 'Unavailable context')}</button></div><div class="context-relation-role">${esc(contextRoleLabel(edge.role))}${other ? ` · ${esc(contextItemType(other))}` : ''}</div>${edge.context ? `<p>${esc(edge.context)}</p>` : ''}`;
+        article.querySelector('.context-source').onclick = () => contextOpenItem(null, other, leave).catch(error => say(error.message, {at: article, error: true}));
+        list.append(article);
+      }
+    }});
+  host.replaceChildren(count, open);
 }
-
-async function contextReviewPanel(host, project, item, options={}) {
-  let cursor=null, generation=0;
-  host.innerHTML='<div class="context-review-toolbar"><label><input type="checkbox" class="context-reviewed"> Include reviewed</label><button type="button" class="btn-line btn-sm context-refresh">Refresh</button></div><div class="ferr context-review-error" role="alert" hidden></div><div class="context-review-rows"></div><button type="button" class="btn-line btn-sm context-review-more" hidden>More context</button>';
-  const list=host.querySelector('.context-review-rows'),error=host.querySelector('.context-review-error');
-  const reviewed=host.querySelector('.context-reviewed'),moreButton=host.querySelector('.context-review-more');
-  const fail=e=>{if(host.isConnected){error.textContent=e.message || String(e);error.hidden=false;}};
-  const load=async(more=false)=>{
-    const request=++generation;
-    try{
-      const data=await workCall(project,'context_reviews_list',{item,include_reviewed:reviewed.checked,limit:50,...(more&&cursor?{cursor}:{})});
-      if(!host.isConnected || request!==generation)return;
-      cursor=data.next_cursor;error.hidden=true;
-      if(!more)list.replaceChildren();
-      if(!data.items.length&&!more)list.innerHTML='<p class="muted">'+(reviewed.checked?'No related context.':'No pending context.')+'</p>';
-      data.items.forEach(row=>render(row,data.item_revision));
-      moreButton.hidden=!cursor;
-    }catch(e){fail(e);}
+async function contextReviewPanel(host, project, item, options = {}) {
+  let cursor = null, generation = 0;
+  const button = (classes, text, data = '') => `<button type="button" class="btn-${classes}" ${data}>${text}</button>`;
+  host.innerHTML = `<div class="context-review-toolbar"><label><input type="checkbox" class="context-reviewed"> Include reviewed</label>${button('line btn-sm context-refresh', 'Refresh')}</div><div class="ferr context-review-error" role="alert" hidden></div><div class="context-review-rows"></div>${button('line btn-sm context-review-more', 'More context', 'hidden')}`;
+  const find = name => host.querySelector(`.context-${name}`);
+  const list = find('review-rows'), problem = find('review-error'), reviewed = find('reviewed'), moreButton = find('review-more');
+  const fail = error => {
+    if (!host.isConnected) return;
+    problem.textContent = error.message || String(error);
+    problem.hidden = false;
   };
-  function render(row,itemRevision){
-    const source=row.source_item,article=document.createElement('article');article.className='context-relation';
-    article.dataset.relationshipId=row.relationship_id;
-    let pendingRequest;
-    const latest=row.latest_review;
-    article.innerHTML=`<div class="context-relation-heading"><button type="button" class="context-source" ${source?'':'disabled'}>${esc(source?.label || 'Unavailable context')}</button><span class="context-review-state">${row.pending?'Pending':'Reviewed'}</span></div>
-      <div class="context-relation-role">${esc(row.direction==='incoming'?'Incoming':'Outgoing')} · ${esc(contextRoleLabel(row.role))}${source?' · '+esc(contextItemType(source)):''}</div>
-      ${source?.material_type?`<div class="context-relation-role context-material-label">${esc(contextMaterialLabel(source))}</div>`:''}
-      ${row.context?`<p>${esc(row.context)}</p>`:''}${source?.summary?`<p>${esc(source.summary)}</p>`:''}
-      ${latest?`<div class="context-last-review"><strong>${esc(latest.result==='pending'?'Reopened':latest.result==='incorporated'?'Incorporated':'No change needed')}</strong> · ${esc(latest.actor?.name || '')} · ${esc(workDate(latest.created_at))}<p>${esc(latest.explanation)}</p></div>`:''}
-      <label class="context-review-explanation">Explanation<textarea class="inp" rows="2" maxlength="4000" ${row.available?'':'disabled'}></textarea></label>
-      <div class="context-review-actions">${row.pending?'<button type="button" class="btn-main btn-sm" data-result="incorporated">Incorporated</button><button type="button" class="btn-line btn-sm" data-result="no_change">No change needed</button>':'<button type="button" class="btn-line btn-sm" data-result="pending">Reopen</button>'}<button type="button" class="btn-line btn-sm context-history">Review history</button></div><div class="context-review-history" hidden></div>`;
-    article.querySelector('.context-source').onclick=()=>contextOpenItem(project,source,options.beforeOpen).catch(fail);
-    const text=article.querySelector('textarea'),buttons=[...article.querySelectorAll('[data-result]')];
-    const enable=()=>buttons.forEach(button=>button.disabled=!row.available||!text.value.trim());
-    text.oninput=enable;enable();
-    buttons.forEach(button=>button.onclick=async()=>{
-      const explanation=text.value.trim();if(!explanation)return;
-      buttons.forEach(control=>control.disabled=true);text.disabled=true;
-      const observed=Object.fromEntries(['relationship_id','relationship_revision','review_revision','source_token'].map(key=>[key,row[key]]));
-      try{
-        if(await options.beforeReview?.()===false){text.disabled=false;enable();return;}
-        const operation=button.dataset.result==='pending'?'context_review_reopen':'context_review';
-        const args=button.dataset.result==='pending'?{item,...observed,explanation}:{item,items:[{...observed,result:button.dataset.result,explanation}]};
-        const signature=JSON.stringify({operation,args,itemRevision});
-        if(pendingRequest?.signature!==signature)pendingRequest={signature,key:newRequestId()};
-        await workCall(project,operation,args,{expected_revision:itemRevision,idempotency_key:pendingRequest.key});
-        await load();await options.onChange?.();
-      }catch(e){fail(e);text.disabled=false;enable();}
-    });
-    article.querySelector('.context-history').onclick=async()=>{
-      const history=article.querySelector('.context-review-history');history.hidden=!history.hidden;
-      if(history.hidden)return;
-      try{
-        history.replaceChildren();
-        const loadHistory=async(cursor)=>{
-          const data=await workCall(project,'context_reviews_history',{item,relationship_id:row.relationship_id,limit:50,...(cursor?{cursor}:{})});
-          if(!article.isConnected)return;
-          history.insertAdjacentHTML('beforeend',data.reviews.map(review=>`<div><strong>${esc(review.result==='pending'?'Reopened':review.result==='incorporated'?'Incorporated':'No change needed')}</strong> · ${esc(review.actor?.name || '')} · ${esc(workDate(review.created_at))}<p>${esc(review.explanation)}</p></div>`).join('')||'<p class="muted">No previous reviews.</p>');
-          if(data.next_cursor){
-            const more=elt('button','btn-line btn-sm','Older reviews');more.type='button';
-            more.onclick=async()=>{more.disabled=true;try{await loadHistory(data.next_cursor);more.remove();}catch(e){more.disabled=false;fail(e);}};
-            history.appendChild(more);
-          }
-        };
-        await loadHistory();
-      }catch(e){fail(e);}
-    };
-    list.appendChild(article);
+  async function load(more = false) {
+    const mine = ++generation;
+    try {
+      const data = await workCall(project, 'context_reviews_list', {item, include_reviewed: reviewed.checked, limit: 50, ...(more && cursor ? {cursor} : {})});
+      if (!host.isConnected || mine !== generation) return;
+      cursor = data.next_cursor;
+      problem.hidden = true;
+      if (!more) {
+        list.replaceChildren();
+        if (!data.items.length) list.innerHTML = `<p class="muted">${reviewed.checked ? 'No related context.' : 'No pending context.'}</p>`;
+      }
+      for (const row of data.items) list.appendChild(card(row, data.item_revision));
+      moreButton.hidden = !cursor;
+    } catch (error) { fail(error); }
   }
-  reviewed.onchange=()=>load();moreButton.onclick=()=>load(true);host.querySelector('.context-refresh').onclick=()=>load();
+  function reviewLine(review) {
+    const result = {pending: 'Reopened', incorporated: 'Incorporated'}[review.result] || 'No change needed';
+    return `<strong>${esc(result)}</strong> · ${esc(review.actor?.name || '')} · ${esc(workDate(review.created_at))}<p>${esc(review.explanation)}</p>`;
+  }
+  function card(row, itemRevision) {
+    const source = row.source_item, latest = row.latest_review;
+    const article = Object.assign(document.createElement('article'), {className: 'context-relation'});
+    article.dataset.relationshipId = row.relationship_id;
+    const result = (classes, value, text) => button(`${classes} btn-sm`, text, `data-result="${value}"`);
+    const actions = row.pending ? result('main', 'incorporated', 'Incorporated') + result('line', 'no_change', 'No change needed') : result('line', 'pending', 'Reopen');
+    const material = source?.material_type ? `<div class="context-relation-role context-material-label">${esc([source.origin, ...(source.tags || [])].filter(Boolean).join(' · '))}</div>` : '';
+    const paragraph = text => text ? `<p>${esc(text)}</p>` : '';
+    article.innerHTML = `<div class="context-relation-heading"><button type="button" class="context-source" ${source ? '' : 'disabled'}>${esc(source?.label || 'Unavailable context')}</button><span class="context-review-state">${row.pending ? 'Pending' : 'Reviewed'}</span></div>
+<div class="context-relation-role">${esc(row.direction === 'incoming' ? 'Incoming' : 'Outgoing')} · ${esc(contextRoleLabel(row.role))}${source ? ` · ${esc(contextItemType(source))}` : ''}</div>
+${material}
+${paragraph(row.context)}${paragraph(source?.summary)}
+${latest ? `<div class="context-last-review">${reviewLine(latest)}</div>` : ''}
+<label class="context-review-explanation">Explanation<textarea class="inp" rows="2" maxlength="4000" ${row.available ? '' : 'disabled'}></textarea></label>
+<div class="context-review-actions">${actions}${button('line btn-sm context-history', 'Review history')}</div><div class="context-review-history" hidden></div>`;
+    article.querySelector('.context-source').onclick = () => contextOpenItem(project, source, options.beforeOpen).catch(fail);
+    const explanationBox = article.querySelector('textarea'), buttons = [...article.querySelectorAll('[data-result]')];
+    const enable = () => {
+      for (const control of buttons) control.disabled = !row.available || !explanationBox.value.trim();
+    };
+    const unlock = () => {
+      explanationBox.disabled = false;
+      enable();
+    };
+    explanationBox.oninput = enable;
+    enable();
+    let sent;
+    for (const control of buttons) {
+      control.onclick = async () => {
+        const explanation = explanationBox.value.trim();
+        if (!explanation) return;
+        for (const other of buttons) other.disabled = true;
+        explanationBox.disabled = true;
+        const {relationship_id, relationship_revision, review_revision, source_token} = row;
+        const observed = {relationship_id, relationship_revision, review_revision, source_token};
+        try {
+          if (await options.beforeReview?.() === false) return unlock();
+          const value = control.dataset.result, reopen = value === 'pending';
+          const operation = reopen ? 'context_review_reopen' : 'context_review';
+          const args = reopen ? {item, ...observed, explanation} : {item, items: [{...observed, result: value, explanation}]};
+          const signature = JSON.stringify({operation, args, itemRevision});
+          if (sent?.signature !== signature) sent = {signature, key: newRequestId()};
+          await workCall(project, operation, args, {expected_revision: itemRevision, idempotency_key: sent.key});
+          await load();
+          await options.onChange?.();
+        } catch (error) {
+          fail(error);
+          unlock();
+        }
+      };
+    }
+    const history = article.querySelector('.context-review-history');
+    async function loadHistory(from) {
+      const data = await workCall(project, 'context_reviews_history', {item, relationship_id: row.relationship_id, limit: 50, ...(from ? {cursor: from} : {})});
+      if (!article.isConnected) return;
+      history.insertAdjacentHTML('beforeend', data.reviews.map(review => `<div>${reviewLine(review)}</div>`).join('') || '<p class="muted">No previous reviews.</p>');
+      if (!data.next_cursor) return;
+      const older = Object.assign(elt('button', 'btn-line btn-sm', 'Older reviews'), {type: 'button'});
+      older.onclick = async () => {
+        older.disabled = true;
+        try {
+          await loadHistory(data.next_cursor);
+          older.remove();
+        } catch (error) {
+          older.disabled = false;
+          fail(error);
+        }
+      };
+      history.appendChild(older);
+    }
+    article.querySelector('.context-history').onclick = async () => {
+      history.hidden = !history.hidden;
+      if (history.hidden) return;
+      try {
+        history.replaceChildren();
+        await loadHistory();
+      } catch (error) { fail(error); }
+    };
+    return article;
+  }
+  reviewed.onchange = () => load();
+  moreButton.onclick = () => load(true);
+  find('refresh').onclick = () => load();
   await load();
 }

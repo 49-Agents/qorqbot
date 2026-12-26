@@ -1,151 +1,180 @@
-// Read-only progress notes. They never enter the private message state or its unread count.
+// Read-only progress notes of a Task; they never enter message state or unread counts. `project` null is Global.
 function taskActivityMount(host, task, project, adapter = {}) {
   if (!host) return null;
-  host.replaceChildren(); host.classList.add('task-activity');
   const node = conversationEl;
-  const content = node('div', 'task-activity-content');
-  const readerHost = node('div', 'conversation-reference-reader'); readerHost.hidden = true;
-  host.append(content, readerHost);
-  const head = node('div', 'task-activity-head');
-  const count = node('span', 'task-activity-count');
-  const refresh = node('button', 'quiet', 'Refresh'); refresh.type = 'button';
+  const button = text => Object.assign(node('button', 'quiet', text), {type: 'button'});
+  host.replaceChildren();
+  host.classList.add('task-activity');
+  const content = node('div', 'task-activity-content'), readerHost = node('div', 'conversation-reference-reader');
+  const head = node('div', 'task-activity-head'), count = node('span', 'task-activity-count');
+  const refresh = button('Refresh'), older = button('Older activity');
+  const status = node('p', 'task-activity-status muted'), list = node('div', 'task-activity-list');
   head.append(node('h4', '', 'Activity'), count, refresh);
-  const status = node('p', 'task-activity-status muted'); status.setAttribute('role', 'status');
-  const list = node('div', 'task-activity-list'); list.setAttribute('aria-label', 'Task progress notes');
-  const older = node('button', 'quiet', 'Older activity'); older.type = 'button'; older.hidden = true;
+  status.setAttribute('role', 'status');
+  list.setAttribute('aria-label', 'Task progress notes');
   content.append(head, status, list, older);
-  let alive = true, loading = false, generation = 0, referenceGeneration = 0;
+  host.append(content, readerHost);
+  readerHost.hidden = older.hidden = true;
+  let alive = true, loading = false, generation = 0, opening = 0;
   let notes = [], cursor = null, pages = 1, total = 0;
   const opened = new Set();
-  const reader = conversationReferenceMount(readerHost, () => {
-    if (!alive) return;
-    readerHost.hidden = true; content.hidden = false;
-  });
+  const reading = on => {
+    content.hidden = on;
+    readerHost.hidden = !on;
+  };
+  const reader = conversationReferenceMount(readerHost, () => { if (alive) reading(false); });
   const current = () => alive && host.isConnected;
   function clear() {
-    notes = []; cursor = null; total = 0; opened.clear(); referenceGeneration++;
-    reader.dispose(); readerHost.replaceChildren(); readerHost.hidden = true; content.hidden = false;
+    notes = [];
+    cursor = null;
+    total = 0;
+    opened.clear();
+    opening++;
+    reader.dispose();
+    readerHost.replaceChildren();
+    reading(false);
     paint();
   }
   async function openReference(ref) {
     if (ref.unavailable) return;
-    const own = ++referenceGeneration;
+    const mine = ++opening, mineStill = () => current() && mine === opening;
     try {
-      if (ref.type === 'email') {
-        const parsed = conversationEmailRef(ref);
-        if (!parsed) throw new Error('Invalid email reference');
-        if (typeof extensionsLoad === 'function') await extensionsLoad();
-        if (!current() || own !== referenceGeneration) return;
-        if (!CONVERSATION_REFERENCE_READERS.has(parsed.provider)) throw new Error('Email reader unavailable');
-        content.hidden = true; readerHost.hidden = false;
-        reader.open(parsed);
-      } else await (adapter.openReference ? adapter.openReference(ref) : taskProgressOpenReference(project, ref));
+      if (ref.type !== 'email') return void await (adapter.openReference ? adapter.openReference(ref) : taskProgressOpenReference(project, ref));
+      const parsed = conversationEmailRef(ref);
+      if (!parsed) throw new Error('Invalid email reference');
+      if (typeof extensionsLoad === 'function') await extensionsLoad();
+      if (!mineStill()) return;
+      if (!CONVERSATION_REFERENCE_READERS.has(parsed.provider)) throw new Error('Email reader unavailable');
+      reading(true);
+      reader.open(parsed);
     } catch (_) {
-      if (current() && own === referenceGeneration) {
-        readerHost.hidden = true; content.hidden = false;
-        status.textContent = "Couldn't open this reference.";
-      }
+      if (!mineStill()) return;
+      reading(false);
+      status.textContent = "Couldn't open this reference.";
     }
+  }
+  function entry(note) {
+    const row = node('details', 'task-activity-entry'), summary = node('summary'), detail = node('div', 'task-activity-detail');
+    const author = conversationPersonName(note);
+    const time = node('time', 'task-activity-time', sjTime(note.created_at));
+    time.dateTime = note.created_at || '';
+    time.title = sjDateTime(note.created_at);
+    const chevron = node('span', 'task-activity-chevron', '›');
+    chevron.setAttribute('aria-hidden', 'true');
+    row.open = opened.has(note.id);
+    summary.append(node('span', 'task-activity-preview', messagePreview(note.body, note.summary) || 'Progress note'),
+      node('span', 'task-activity-actor', author), time, chevron);
+    const {author_id, recorder_id} = note;
+    if (author_id && recorder_id && author_id !== recorder_id) {
+      const how = note.attribution?.kind === 'owner_intent' ? 'interpreted' : 'recorded';
+      detail.append(node('p', 'muted', `${author} · ${how} by ${note.recorder_name || 'Ordubashy'}`));
+    }
+    const body = node('div', 'task-activity-body');
+    body.innerHTML = chatViewMarkdown(note.body || '');
+    const refs = node('div', 'task-activity-refs');
+    for (const ref of note.refs || []) {
+      const link = button(ref.label || 'Reference');
+      link.disabled = !!ref.unavailable;
+      link.onclick = () => { void openReference(ref); };
+      refs.append(link);
+    }
+    detail.append(body);
+    if (refs.childElementCount) detail.append(refs);
+    row.append(summary, detail);
+    row.ontoggle = () => {
+      if (current() && row.isConnected) opened[row.open ? 'add' : 'delete'](note.id);
+    };
+    return row;
   }
   function paint() {
-    const scroll = host.scrollTop;
+    const {scrollTop} = host;
     list.replaceChildren();
     count.textContent = `${total} ${total === 1 ? 'entry' : 'entries'}`;
-    let previousDay = null;
+    let shown = null;
     for (const note of notes) {
       const day = sjDate(note.created_at);
-      if (day !== previousDay) {
-        list.append(node('h5', 'task-activity-date', day ? sjDayLabel(day, {year: 'numeric'}) : 'Undated'));
-        previousDay = day;
-      }
-      const row = node('details', 'task-activity-entry'); row.open = opened.has(note.id);
-      const summary = node('summary');
-      const label = node('span', 'task-activity-preview', messagePreview(note.body, note.summary) || 'Progress note');
-      const actor = node('span', 'task-activity-actor', conversationPersonName(note));
-      const time = node('time', 'task-activity-time', sjTime(note.created_at)); time.dateTime = note.created_at || '';
-      time.title = sjDateTime(note.created_at);
-      const chevron = node('span', 'task-activity-chevron', '›'); chevron.setAttribute('aria-hidden', 'true');
-      summary.append(label, actor, time, chevron); row.append(summary);
-      const detail = node('div', 'task-activity-detail');
-      if (note.author_id && note.recorder_id && note.author_id !== note.recorder_id) {
-        detail.append(node('p', 'muted', `${conversationPersonName(note)} · ${note.attribution?.kind === 'owner_intent' ? 'interpreted' : 'recorded'} by ${note.recorder_name || 'Ordubashy'}`));
-      }
-      const body = node('div', 'task-activity-body'); body.innerHTML = chatViewMarkdown(note.body || '');
-      detail.append(body);
-      const refs = node('div', 'task-activity-refs');
-      for (const ref of note.refs || []) {
-        const button = node('button', 'quiet', ref.label || 'Reference'); button.type = 'button'; button.disabled = !!ref.unavailable;
-        button.onclick = () => { void openReference(ref); }; refs.append(button);
-      }
-      if (refs.childElementCount) detail.append(refs);
-      row.append(detail);
-      row.ontoggle = () => { if (!current() || !row.isConnected) return; if (row.open) opened.add(note.id); else opened.delete(note.id); };
-      list.append(row);
+      if (day !== shown) list.append(node('h5', 'task-activity-date', day ? sjDayLabel(day, {year: 'numeric'}) : 'Undated'));
+      shown = day;
+      list.append(entry(note));
     }
     older.hidden = !cursor;
-    host.scrollTop = scroll;
+    host.scrollTop = scrollTop;
   }
+  // A plain load reads again as many pages as are shown; `more` reads one further page.
   async function load(more = false) {
     if (!current() || loading) return;
-    loading = true; refresh.disabled = older.disabled = true;
-    const own = ++generation;
+    loading = true;
+    refresh.disabled = older.disabled = true;
+    const mine = ++generation, stale = () => !current() || mine !== generation;
     status.textContent = notes.length ? '' : 'Loading activity…';
     try {
       await adapter.revalidate?.();
-      if (!current() || own !== generation) return;
-      const collected = more ? [...notes] : [];
-      let next = more ? cursor : null, loaded = 0, result;
-      const limit = more ? 1 : pages;
+      if (stale()) return;
+      const found = more ? [...notes] : [], wanted = more ? 1 : pages;
+      const path = project == null ? '/root' : `/project/${encodeURIComponent(project)}`;
+      const scope = project == null ? {scope: 'global'} : {};
+      let next = more ? cursor : null, read = 0, result;
       do {
-        const path = project == null ? '/root' : `/project/${encodeURIComponent(project)}`;
-        const data = coreData(await conversationRequest(post(`${path}/operations/tasks_get`, {
-          ...(project == null ? {scope: 'global'} : {}), task_id: task.id, notes_limit: 10, ...(next ? {notes_cursor: next} : {}),
-        })));
-        if (!current() || own !== generation) return;
+        const args = {...scope, task_id: task.id, notes_limit: 10, ...(next ? {notes_cursor: next} : {})};
+        const data = coreData(await conversationRequest(post(`${path}/operations/tasks_get`, args)));
+        if (stale()) return;
         result = data.task;
         if (!result) throw Object.assign(new Error('Task unavailable'), {code: 'not_found'});
-        collected.push(...(result.notes || [])); loaded++;
-        const previous = next; next = result.notes_next_cursor || null;
-        if (next && next === previous) next = null;
-      } while (next && loaded < limit);
-      notes = [...new Map(collected.map(note => [note.id, note])).values()]
+        found.push(...(result.notes || []));
+        read++;
+        const previous = next;
+        next = result.notes_next_cursor || null;
+        if (next === previous) next = null;
+      } while (next && read < wanted);
+      notes = [...new Map(found.map(note => [note.id, note])).values()]
         .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '') || b.id.localeCompare(a.id));
-      cursor = next; pages = more ? pages + loaded : loaded;
+      cursor = next;
+      pages = more ? pages + read : read;
       total = result.note_count ?? notes.length;
-      paint(); status.textContent = notes.length ? '' : 'No activity yet.';
+      paint();
+      status.textContent = notes.length ? '' : 'No activity yet.';
     } catch (failure) {
-      if (!current() || own !== generation) return;
-      if (CONVERSATION_GONE.includes(failure.code)) {
-        clear(); status.textContent = 'Activity for this task is unavailable.'; adapter.onUnavailable?.(failure);
-      } else if (failure.code === 'record_moved') {
-        clear(); status.textContent = 'This task moved to another project.'; adapter.onMoved?.(failure);
+      if (stale()) return;
+      const gone = CONVERSATION_GONE.includes(failure.code);
+      if (gone || failure.code === 'record_moved') {
+        clear();
+        status.textContent = gone ? 'Activity for this task is unavailable.' : 'This task moved to another project.';
+        adapter[gone ? 'onUnavailable' : 'onMoved']?.(failure);
       } else {
         status.textContent = "Couldn't load activity. ";
-        const retry = node('button', 'quiet', 'Retry'); retry.type = 'button'; retry.onclick = () => { void load(more); }; status.append(retry);
+        const retry = button('Retry');
+        retry.onclick = () => { void load(more); };
+        status.append(retry);
       }
     } finally {
-      if (own === generation) { loading = false; refresh.disabled = older.disabled = false; }
+      if (mine === generation) loading = refresh.disabled = older.disabled = false;
     }
   }
   refresh.onclick = () => { void load(); };
   older.onclick = () => { void load(true); };
   void load();
-  return {refresh: () => load(), dispose() { alive = false; generation++; referenceGeneration++; reader.dispose(); host.replaceChildren(); }};
+  return {
+    refresh: () => load(),
+    dispose() {
+      alive = false;
+      generation++;
+      opening++;
+      reader.dispose();
+      host.replaceChildren();
+    },
+  };
 }
-
-// `beforeOpen`, when given, is asked first; false leaves the reference closed (the chat it came from is gone).
+// `beforeOpen` returning false leaves the reference closed (the chat it came from is gone).
 async function taskProgressOpenReference(project, ref, beforeOpen) {
-  if (ref.unavailable) return;
-  if (ref.type === 'task') {
-    if (await beforeOpen?.() === false) return;
-    return taskOpenReference({id:ref.id,...(project ? {} : {project_id:null}),label:ref.label,task_type:ref.task_type},project || undefined);
+  if (ref.unavailable || await beforeOpen?.() === false) return;
+  const {type, id} = ref;
+  if (type === 'task') {
+    return taskOpenReference({id, ...(project ? {} : {project_id: null}), label: ref.label, task_type: ref.task_type}, project || undefined);
   }
-  if (await beforeOpen?.() === false) return;
-  if (ref.type === 'action') {
-    const {action}=coreData(await post('/root/operations/actions_get',{action_id:ref.id}));
-    return modal({title:'Action',stack:true,width:700,body:`<div class="work-source">${esc(action.text)}</div>`});
+  if (type === 'action') {
+    const {action} = coreData(await post('/root/operations/actions_get', {action_id: id}));
+    return modal({title: 'Action', stack: true, width: 700, body: `<div class="work-source">${esc(action.text)}</div>`});
   }
-  if (ref.type === 'signoff') return sgAttentionNavigate(project || null, ref.id);
-  // Materials (e.g. an email conversation) open through the shared context-item route.
-  if (ref.type === 'material' && project) return contextOpenItem(project,{type:'material',id:ref.id,resource_type:ref.resource_type});
+  if (type === 'signoff') return sgAttentionNavigate(project || null, id);
+  if (type === 'material' && project) return contextOpenItem(project, {type: 'material', id, resource_type: ref.resource_type});
 }

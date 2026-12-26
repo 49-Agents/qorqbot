@@ -1,103 +1,56 @@
-// The working dots always belong to the chat's native session.
-const WORKFLOW_PANEL_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-
-function sessionStartTime(createdAt) {
-  if (!createdAt) return '';
-  const when = new Date(createdAt);
-  if (!Number.isFinite(when.getTime())) return '';
-  const time = when.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
-  if (when.toDateString() === new Date().toDateString()) return time;
-  return `${when.toLocaleDateString([], {month: 'short', day: 'numeric'})}, ${time}`;
-}
-
-function sessionStartMs(item) {
-  const raw = item?.started_at || item?.created_at;
-  return raw ? Date.parse(raw) : NaN;
+function sessionStartTime(value) {
+  const date = new Date(value || NaN);
+  if (Number.isNaN(date.getTime())) return '';
+  const time = date.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  return date.toDateString() === new Date().toDateString() ? time : `${date.toLocaleDateString([], {month: 'short', day: 'numeric'})}, ${time}`;
 }
 
 function sessionDuration(startMs, now = Date.now()) {
   if (!Number.isFinite(startMs)) return '';
-  const minutes = Math.floor(Math.max(0, now - startMs) / 60000);
-  if (minutes < 1) return '<1 min';
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rem = minutes % 60;
-  return rem ? `${hours} h ${rem} min` : `${hours} h`;
+  const minutes = Math.floor(Math.max(0, now - startMs) / 60000), rest = minutes % 60;
+  if (minutes < 60) return minutes ? `${minutes} min` : '<1 min';
+  return `${(minutes - rest) / 60} h${rest ? ` ${rest} min` : ''}`;
 }
 
-const ENDED_SESSION_STATES = new Set(['ended', 'crashed']);
-const SESSION_WORKING_DOTS = '<span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
-
-// The `watcher` key of GET /api/root/sessions (app/qorqut/sessions/view.py) in the strip's words.
-function watcherStateText(watcher) {
-  if (watcher.state === 'queued') return 'starting soon';
-  if (watcher.state === 'off') return 'off';
-  const next = sessionStartTime(watcher.next_run_at);
-  return next ? `next ${next}` : 'waiting';
-}
-function watcherLastRunText(run) {
-  if (!run) return '';
-  const what = run.state !== 'done' ? 'did not finish' : run.items ? `${run.items} item${run.items === 1 ? '' : 's'} sent` : 'nothing found';
-  const when = sessionStartTime(run.finished_at);
-  return `Last run${when ? ` ${when}` : ''}: ${what}`;
-}
-
-// The session list replaces the focus projection in the existing composer strip.
+// The working dots (workingTag) always belong to the chat's native session.
 function chatSessionsPanelMount(composer, {agent, visible, onChange, workingTag, openSession}) {
-  const panel = document.createElement('section');
-  panel.className = 'wfpanel'; panel.setAttribute('aria-label', 'Sessions');
-  panel.innerHTML = '<div class="wfpanel-context-row"><div class="gchat-context" tabindex="0" aria-label="Sessions"><dl><dt class="wfpanel-focus-icon" aria-label="Ordubashy"></dt><dd class="gchat-focus-label">Sessions</dd></dl></div></div>';
+  const el = (tag, className, props) => Object.assign(document.createElement(tag), {className, ...props});
+  const panel = el('section', 'wfpanel', {innerHTML: '<div class="wfpanel-context-row"><div class="gchat-context" tabindex="0" aria-label="Sessions"><dl><dt class="wfpanel-focus-icon" aria-label="Ordubashy"></dt><dd class="gchat-focus-label">Sessions</dd></dl></div></div>'});
+  panel.setAttribute('aria-label', 'Sessions');
   const contextRow = panel.querySelector('.wfpanel-context-row');
-  const head = document.createElement('button');
-  head.type = 'button'; head.className = 'quiet wfpanel-head';
-  const chevron = document.createElement('span'); chevron.className = 'wfpanel-chevron'; chevron.innerHTML = WORKFLOW_PANEL_ICON;
-  head.append(chevron); contextRow.append(head);
-  const expanded = document.createElement('div'); expanded.className = 'wfpanel-expanded'; expanded.tabIndex = 0;
-  const sessions = document.createElement('section'); sessions.className = 'wfpanel-agents'; sessions.setAttribute('aria-label', 'Sessions');
-  expanded.append(sessions); panel.append(expanded);
-  composer.prepend(panel);
+  const head = el('button', 'quiet wfpanel-head', {type: 'button'});
+  head.append(el('span', 'wfpanel-chevron', {innerHTML: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>'}));
+  contextRow.append(head);
+  const expanded = el('div', 'wfpanel-expanded', {tabIndex: 0});
+  const list = el('section', 'wfpanel-agents');
+  list.setAttribute('aria-label', 'Sessions');
+  expanded.append(list); panel.append(expanded); composer.prepend(panel);
 
   const mobile = matchMedia('(max-width: 700px)');
   const workingHost = workingTag.parentElement;
   const primary = (agent?.role?.id || agent?.role_id) === 'ordubashy';
   const identity = primary ? agent : {display_name: 'Ordubashy', role: {id: 'ordubashy'}};
   panel.querySelector('.wfpanel-focus-icon').innerHTML = identityAvatar('agent', identity.display_name || identity.name || 'Ordubashy', identity);
-  let open = true, disposed = false, last = 0, version = 0, pending = false;
-  let activityLine = null, activityHome = null;
+  const meter = el('span', 'wfpanel-usage');
+  let open = true, disposed = false, pending = false, last = 0, version = 0;
+  let activity = null, activityHome = null;
   const active = () => !disposed && !mobile.matches && !document.hidden && visible();
+
   const placeActivity = () => {
-    if (!activityLine) return;
-    const here = !mobile.matches && primary;
-    if (here && activityLine.parentNode !== panel) panel.insertBefore(activityLine, expanded);
-    else if (!here && activityLine.parentNode !== activityHome) activityHome.append(activityLine);
+    if (!activity) return;
+    const inPanel = !mobile.matches && primary;
+    if (inPanel && activity.parentNode !== panel) panel.insertBefore(activity, expanded);
+    else if (!inPanel && activity.parentNode !== activityHome) activityHome.append(activity);
   };
   const placeWorkingTag = () => {
     if (mobile.matches || !primary) workingHost.prepend(workingTag);
     else contextRow.insertBefore(workingTag, head);
     placeActivity();
   };
-  const meter = document.createElement('span');
-  meter.className = 'wfpanel-usage';
-  const thousands = count => Math.round(count / 1000).toLocaleString('en-US') + 'k';
-  const paintUsage = usage => {
-    if (!primary || !Number.isSafeInteger(usage?.tokens) || usage.tokens <= 0
-        || !Number.isSafeInteger(usage.window) || usage.window <= 0) {
-      meter.remove(); return;
-    }
-    const dots = activityLine && !activityLine.hidden && activityLine.querySelector('.mchat-dots');
-    const anchor = dots || (!mobile.matches && workingTag);
-    if (!anchor) { meter.remove(); return; }
-    meter.textContent = thousands(usage.tokens) + ' / ' + thousands(usage.window);
-    meter.title = 'Context used / model window (tokens)';
-    if (anchor.nextElementSibling !== meter) anchor.after(meter);
-  };
   const paintDurations = () => {
-    if (!active() || !open) return;
+    if (!open || !active()) return;
     const now = Date.now();
-    for (const el of sessions.querySelectorAll('.wfpanel-session-duration')) {
-      const startMs = Number(el.dataset.startedMs);
-      if (Number.isFinite(startMs)) el.textContent = sessionDuration(startMs, now);
-    }
+    list.querySelectorAll('.wfpanel-session-duration').forEach(node => node.textContent = sessionDuration(Number(node.dataset.startedMs), now));
   };
   const paint = () => {
     head.setAttribute('aria-expanded', String(open));
@@ -105,123 +58,134 @@ function chatSessionsPanelMount(composer, {agent, visible, onChange, workingTag,
     panel.classList.toggle('wfpanel-collapsed', !open);
     expanded.hidden = !open;
     panel.hidden = false;
-    if (open) paintDurations();
+    paintDurations();
     onChange();
   };
-  const sep = () => {
-    const dot = document.createElement('span');
-    dot.className = 'wfpanel-session-sep'; dot.setAttribute('aria-hidden', 'true'); dot.textContent = ' · ';
+
+  const separator = () => {
+    const dot = el('span', 'wfpanel-session-sep', {textContent: ' · '});
+    dot.setAttribute('aria-hidden', 'true');
     return dot;
   };
-  // A row's mark and name; the name opens the conversation read-only.
-  const rowStart = (item, meta) => {
-    const row = document.createElement('div'); row.className = 'wfpanel-agent'; row.dataset.sessionId = item.id;
-    const avatar = document.createElement('span'); avatar.className = 'wfpanel-agent-mark';
-    avatar.innerHTML = identityAvatar('agent', item.title, meta, item.title);
-    const title = document.createElement('button'); title.type = 'button'; title.className = 'quiet wfpanel-session-title';
-    title.textContent = item.title; title.addEventListener('click', event => { event.stopPropagation(); openSession(item); });
-    row.append(avatar, title, sep());
-    return {row, title};
-  };
-  const stateMark = running => {
-    const state = document.createElement('span');
-    state.className = 'wfpanel-session-state';
+  // Returns the row and its state mark, which the caller fills and appends.
+  const startRow = (item, meta, tip, running) => {
+    const node = el('div', 'wfpanel-agent');
+    node.dataset.sessionId = item.id;
+    const name = el('button', 'quiet wfpanel-session-title', {type: 'button', textContent: item.title, title: tip});
+    name.addEventListener('click', event => { event.stopPropagation(); openSession(item); });
+    node.append(el('span', 'wfpanel-agent-mark', {innerHTML: identityAvatar('agent', item.title, meta, item.title)}), name, separator());
+    const state = el('span', 'wfpanel-session-state');
     if (running) {
-      state.setAttribute('aria-label', 'running');
-      state.title = 'running';
-      state.innerHTML = SESSION_WORKING_DOTS;
+      state.setAttribute('aria-label', 'running'); state.title = 'running';
+      state.innerHTML = '<span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
     }
-    return state;
+    return {node, state};
   };
-  // The Watcher's fixed row, above the sessions; its name's tooltip tells the last run.
+  // `watcher` is that key of GET /api/root/sessions.
   const watcherRow = watcher => {
-    const {row, title} = rowStart({id: watcher.id, title: 'Watcher', watcher: true}, {agent_id: watcher.id, role: {id: 'watcher'}});
-    title.title = watcherLastRunText(watcher.last_run);
-    const state = stateMark(watcher.state === 'running');
-    if (watcher.state !== 'running') state.textContent = watcherStateText(watcher);
-    row.append(state);
-    return row;
+    const run = watcher.last_run, running = watcher.state === 'running';
+    let tip = '';
+    if (run) {
+      const when = sessionStartTime(run.finished_at);
+      const outcome = run.state !== 'done' ? 'did not finish' : run.items ? `${run.items} item${run.items === 1 ? '' : 's'} sent` : 'nothing found';
+      tip = `Last run${when && ' ' + when}: ${outcome}`;
+    }
+    const {node, state} = startRow({id: watcher.id, title: 'Watcher', watcher: true}, {agent_id: watcher.id, role: {id: 'watcher'}}, tip, running);
+    if (!running) {
+      const next = sessionStartTime(watcher.next_run_at);
+      state.textContent = watcher.state === 'queued' ? 'starting soon' : watcher.state === 'off' ? 'off' : next ? `next ${next}` : 'waiting';
+    }
+    node.append(state);
+    return node;
   };
   const sessionRow = (item, now) => {
-    const name = item.title || 'Session';
-    const {row, title} = rowStart({...item, title: name}, {agent_id: item.id, seed: item.id});
-    title.title = name;
-    const started = sessionStartTime(item.created_at);
-    const state = stateMark(item.state === 'running');
-    if (item.state !== 'running') {
+    const title = item.title || 'Session', running = item.state === 'running';
+    const {node, state} = startRow({...item, title}, {agent_id: item.id, seed: item.id}, title, running);
+    if (!running) {
       state.textContent = item.state.replaceAll('_', ' ');
       if (item.reason) state.title = item.reason;
     }
-    if (started) {
-      const time = document.createElement('span'); time.className = 'wfpanel-session-time'; time.textContent = started;
-      row.append(time, sep());
+    const started = sessionStartTime(item.created_at);
+    if (started) node.append(el('span', 'wfpanel-session-time', {textContent: started}), separator());
+    node.append(state);
+    const startMs = Date.parse(item.started_at || item.created_at || ''), duration = sessionDuration(startMs, now);
+    if (duration) {
+      const span = el('span', 'wfpanel-session-duration', {textContent: duration});
+      span.dataset.startedMs = String(startMs);
+      node.append(span);
     }
-    row.append(state);
-    const startMs = sessionStartMs(item);
-    const durationText = sessionDuration(startMs, now);
-    if (durationText) {
-      const duration = document.createElement('span');
-      duration.className = 'wfpanel-session-duration';
-      duration.dataset.startedMs = String(startMs);
-      duration.textContent = durationText;
-      row.append(duration);
-    }
-    return row;
+    return node;
   };
   const paintSessions = (items, watcher) => {
-    const scrollTop = expanded.scrollTop;
-    const date = item => Date.parse(item.created_at) || 0;
-    const ordered = items.filter(item => !ENDED_SESSION_STATES.has(item.state)).sort((a, b) => date(b) - date(a));
-    const now = Date.now();
-    const rows = ordered.map(item => sessionRow(item, now));
+    const {scrollTop} = expanded, now = Date.now();
+    const created = item => Date.parse(item.created_at) || 0;
+    const rows = items.filter(item => item.state !== 'ended' && item.state !== 'crashed')
+      .sort((a, b) => created(b) - created(a)).map(item => sessionRow(item, now));
+    if (!rows.length) rows.push(el('div', 'wfpanel-none', {textContent: watcher ? 'No other sessions' : 'No active sessions'}));
     if (watcher) rows.unshift(watcherRow(watcher));
-    if (!ordered.length) {
-      const none = document.createElement('div'); none.className = 'wfpanel-none';
-      none.textContent = watcher ? 'No other sessions' : 'No active sessions';
-      rows.push(none);
-    }
     // A repaint keeps the keyboard on the row it was on.
-    const held = sessions.contains(document.activeElement) && document.activeElement.closest('.wfpanel-agent')?.dataset.sessionId;
-    sessions.replaceChildren(...rows);
-    if (held) sessions.querySelector(`[data-session-id="${CSS.escape(held)}"] .wfpanel-session-title`)?.focus({preventScroll: true});
+    const held = list.contains(document.activeElement) && document.activeElement.closest('.wfpanel-agent')?.dataset.sessionId;
+    list.replaceChildren(...rows);
+    if (held) list.querySelector(`[data-session-id="${CSS.escape(held)}"] .wfpanel-session-title`)?.focus({preventScroll: true});
     expanded.scrollTop = scrollTop;
     onChange();
   };
-  const refresh = (force = false) => {
-    if (!active() || !open || pending || (!force && Date.now() - last < 12000)) return Promise.resolve();
+  const refresh = async (force = false) => {
+    if (!active() || !open || pending || (!force && Date.now() - last < 12000)) return;
     last = Date.now(); pending = true;
-    const mine = ++version;
-    return api('/root/sessions?state=active').then(response => {
-      if (mine !== version || !active() || !open) return;
-      const {sessions: items, watcher} = coreData(response) || {};
-      if (!Array.isArray(items)) throw Error('Invalid sessions response');
-      paintSessions(items, watcher);
-    }).catch(() => {
-      if (mine === version && active() && open) { sessions.textContent = 'Sessions unavailable'; onChange(); }
-    }).finally(() => { if (mine === version) pending = false; });
+    const mine = ++version, stale = () => mine !== version || !active() || !open;
+    try {
+      const response = await api('/root/sessions?state=active');
+      if (stale()) return;
+      const {sessions, watcher} = coreData(response) || {};
+      if (!Array.isArray(sessions)) throw Error('Invalid sessions response');
+      paintSessions(sessions, watcher);
+    } catch {
+      if (stale()) return;
+      list.textContent = 'Sessions unavailable'; onChange();
+    } finally {
+      if (mine === version) pending = false;
+    }
   };
+
   placeWorkingTag(); paint();
   panel.onclick = event => {
-    const selection = window.getSelection();
     if (event.target.closest('.mchat-activity, .wfpanel-session-title')) return;
+    // Selecting text in the strip must not toggle it; the chevron button always does.
+    const selection = window.getSelection();
     if (!event.target.closest('.wfpanel-head') && selection && !selection.isCollapsed && panel.contains(selection.anchorNode)) return;
-    open = !open; version++; pending = false; paint(); if (open) void refresh(true);
+    open = !open; version++; pending = false;
+    paint(); refresh(true);
   };
-  queueMicrotask(() => { void refresh(); });
-  const timer = setInterval(() => { void refresh(); }, 12000);
-  const durationTimer = setInterval(paintDurations, 15000);
-  const onVisible = () => { if (!document.hidden) { paintDurations(); void refresh(); } };
-  const onResize = () => { placeWorkingTag(); onChange(); if (!mobile.matches) void refresh(true); };
+  queueMicrotask(() => refresh());
+  const timers = [setInterval(() => refresh(), 12000), setInterval(paintDurations, 15000)];
+  const onVisible = () => { if (!document.hidden) { paintDurations(); refresh(); } };
+  const onResize = () => { placeWorkingTag(); onChange(); refresh(true); };
   document.addEventListener('visibilitychange', onVisible);
   mobile.addEventListener('change', onResize);
   return {
-    refresh, show() { panel.hidden = false; },
-    hostActivity(line) { if (disposed || activityLine === line) return; activityLine = line; activityHome = line.parentNode; placeActivity(); },
-    paintActivity(usage) { if (!disposed) paintUsage(usage); },
+    refresh,
+    show() { panel.hidden = false; },
+    hostActivity(line) {
+      if (disposed || activity === line) return;
+      activity = line; activityHome = line.parentNode; placeActivity();
+    },
+    // usage: {tokens, window}; only the primary chat shows the meter.
+    paintActivity(usage) {
+      if (disposed) return;
+      const counts = [usage?.tokens, usage?.window];
+      const dots = activity && !activity.hidden && activity.querySelector('.mchat-dots');
+      const anchor = dots || (!mobile.matches && workingTag);
+      if (!primary || !anchor || !counts.every(n => Number.isSafeInteger(n) && n > 0)) return meter.remove();
+      meter.textContent = counts.map(n => Math.round(n / 1000).toLocaleString('en-US') + 'k').join(' / ');
+      meter.title = 'Context used / model window (tokens)';
+      if (anchor.nextElementSibling !== meter) anchor.after(meter);
+    },
     dispose() {
       disposed = true; version++; meter.remove();
-      if (activityLine && activityLine.parentNode === panel) activityHome.append(activityLine);
-      clearInterval(timer); clearInterval(durationTimer); document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize);
+      if (activity?.parentNode === panel) activityHome.append(activity);
+      timers.forEach(clearInterval);
+      document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize);
       workingHost.prepend(workingTag); panel.remove();
     },
   };

@@ -26,14 +26,13 @@ function loadStatusHelpers() {
   return context.sgItemStatus;
 }
 
-function renderExecutionNotice(s, { executionOption = true } = {}) {
-  const start = source.indexOf('if (s.category === "platform_action" && s.state !== "pending")');
-  const endMarker = 'controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;\n    }';
+function renderExecutionNotice(s) {
+  const start = source.indexOf('const note = text => `<p class="sg-notice">${text}</p>`;');
+  const endMarker = 'controls += note(esc(s.execution.error.message));\n    }';
   const end = source.indexOf(endMarker, start) + endMarker.length;
   assert.ok(start > 0 && end > start, 'Expected execution notice block in signoffs.js');
   const block = source.slice(start, end);
   const context = {
-    options: { execution: executionOption },
     s,
     verified: true,
     owner: () => true,
